@@ -14,5 +14,6 @@
   "packages/litellm-messages": "1.2.0",
   "packages/typesafe": "1.0.3",
   "packages/bedrock-agents": "0.2.0",
-  "packages/bedrock-messages": "0.2.0"
+  "packages/bedrock-messages": "0.2.0",
+  "packages/google-adk-agents": "0.1.0"
 }

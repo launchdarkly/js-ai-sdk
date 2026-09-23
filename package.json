@@ -42,6 +42,7 @@
     "@launchdarkly/ai-bedrock-messages": "*",
     "@launchdarkly/ai-claude-agents": "*",
     "@launchdarkly/ai-claude-messages": "*",
+    "@launchdarkly/ai-google-adk-agents": "*",
     "@launchdarkly/ai-langchain-agents": "*",
     "@launchdarkly/ai-langchain-messages": "*",
     "@launchdarkly/ai-litellm-agents": "*",
