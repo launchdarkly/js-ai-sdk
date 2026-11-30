@@ -1212,6 +1212,14 @@ describe('shadow event keys', () => {
   const OUTCOMES: Outcome[] = ['success', 'failure', 'timeout'];
   const sorted = (names: string[]) => [...names].sort();
   const servedVariation = () => withJudge(variationA(undefined, { b: withJudge(variationB()) }));
+  /** The events one successful model call sends, as `config().invoke()` sends them. */
+  const MODEL_CALL_KEYS = [
+    '$ld:ai:duration:total',
+    '$ld:ai:generation:success',
+    '$ld:ai:tokens:total',
+    '$ld:ai:tokens:input',
+    '$ld:ai:tokens:output',
+  ];
 
   function shadowHandler(outcome: Outcome) {
     if (outcome === 'success') {
@@ -1241,7 +1249,7 @@ describe('shadow event keys', () => {
     const b = shadowHandler(outcome);
     const judge = judgeRecorder();
     const tasks: ShadowTask[] = [];
-    await shadowConfig({
+    const response = await shadowConfig({
       key: 'flag',
       handler: [a.handler, b.handler, judge.handler],
       shadowTimeoutMs: outcome === 'timeout' ? 20 : undefined,
@@ -1256,7 +1264,7 @@ describe('shadow event keys', () => {
     if (outcome === 'timeout') {
       await new Promise((r) => setTimeout(r, 150));
     }
-    return { client, deferredCalls: client.track.mock.calls.slice(before) };
+    return { client, response, deferredCalls: client.track.mock.calls.slice(before) };
   }
 
   it('maps every key into the shadow namespace', () => {
@@ -1301,22 +1309,16 @@ describe('shadow event keys', () => {
     });
   });
 
-  it("sends a shadow judge's own model-call events under $ld:ai-shadow: with the shadow fields", async () => {
-    const { client } = await runOnce('background', 'success');
+  it.each([
+    'background',
+    'deferred',
+  ] as const)("sends a shadow judge's own model-call events under $ld:ai-shadow: with the shadow fields (%s)", async (mode) => {
+    const { client } = await runOnce(mode, 'success');
     const judgeCalls = events(client).filter((e) => e[1].configKey === JUDGE_KEY);
     const shadowCalls = judgeCalls.filter((e) => e[0].startsWith(SHADOW_PREFIX));
     const servedCalls = judgeCalls.filter((e) => !e[0].startsWith(SHADOW_PREFIX));
 
-    expect(sorted(shadowCalls.map((e) => e[0]))).toEqual(
-      sorted([
-        '$ld:ai-shadow:duration:total',
-        '$ld:ai-shadow:generation:success',
-        '$ld:ai-shadow:tokens:total',
-        '$ld:ai-shadow:tokens:input',
-        '$ld:ai-shadow:tokens:output',
-      ]),
-    );
-    const shadowRunId = shadowCalls[0][1].runId;
+    expect(sorted(shadowCalls.map((e) => e[0]))).toEqual(sorted(MODEL_CALL_KEYS.map(shadowEventKey)));
     for (const [, data] of shadowCalls) {
       expect(data).toMatchObject({
         configKey: JUDGE_KEY,
@@ -1327,28 +1329,57 @@ describe('shadow event keys', () => {
         ownerKind: 'member',
         ownerId: 'member-1',
       });
-      // The judge call keeps its own run id, as on the served call.
-      expect(data.runId).toBe(shadowRunId);
     }
-    const shadowRun = shadowEvents(client).find(
-      (e) => e[0] === '$ld:ai-shadow:generation:success' && e[1].configKey === 'flag',
-    );
-    expect(shadowRunId).not.toBe(shadowRun?.[1].runId);
 
-    expect(sorted(servedCalls.map((e) => e[0]))).toEqual(
-      sorted([
-        '$ld:ai:duration:total',
-        '$ld:ai:generation:success',
-        '$ld:ai:tokens:total',
-        '$ld:ai:tokens:input',
-        '$ld:ai:tokens:output',
-      ]),
-    );
+    expect(sorted(servedCalls.map((e) => e[0]))).toEqual(sorted(MODEL_CALL_KEYS));
     for (const [, data] of servedCalls) {
       for (const field of SHADOW_FIELDS) {
         expect(data).not.toHaveProperty(field);
       }
     }
+  });
+
+  it.each([
+    'background',
+    'deferred',
+  ] as const)("puts B's identity and A's run id on B's events, and the judge call's own on the judge call's (%s)", async (mode) => {
+    const { client, response } = await runOnce(mode, 'success');
+    const servedRunId = response.trackData?.runId;
+    expect(servedRunId).toBeTruthy();
+    const shadow = shadowEvents(client);
+
+    // B's run events and the judge's score: B's configKey and variationKey, A's runId.
+    const runEvents = shadow.filter((e) => e[1].configKey === 'flag' && e[1].judgeConfigKey === undefined);
+    expect(sorted(runEvents.map((e) => e[0]))).toEqual(sorted(MODEL_CALL_KEYS.map(shadowEventKey)));
+    const scores = shadow.filter((e) => e[0] === '$ld:ai-shadow:quality');
+    expect(scores).toHaveLength(1);
+    expect(scores[0][1].judgeConfigKey).toBe(JUDGE_KEY);
+    for (const [, data] of [...runEvents, ...scores]) {
+      expect(data).toMatchObject({ configKey: 'flag', variationKey: 'b', runId: servedRunId });
+    }
+
+    // The judge call's own events: the judge config's configKey and the judge call's own runId.
+    const judgeCalls = shadow.filter((e) => e[1].configKey === JUDGE_KEY);
+    expect(sorted(judgeCalls.map((e) => e[0]))).toEqual(sorted(MODEL_CALL_KEYS.map(shadowEventKey)));
+    const judgeRunId = judgeCalls[0][1].runId;
+    expect(judgeRunId).toBeTruthy();
+    for (const [, data] of judgeCalls) {
+      expect(data).toMatchObject({ configKey: JUDGE_KEY, variationKey: 'judge-v', runId: judgeRunId });
+      expect(data.runId).not.toBe(servedRunId);
+      expect(data.variationKey).not.toBe('b');
+    }
+    // Every event of the shadow is one of the three groups above.
+    expect(runEvents.length + scores.length + judgeCalls.length).toBe(shadow.length);
+
+    // The served judge's call has a run id of its own too.
+    const servedJudgeRunIds = new Set(
+      primaryEvents(client)
+        .filter((e) => e[1].configKey === JUDGE_KEY)
+        .map((e) => e[1].runId),
+    );
+    expect(servedJudgeRunIds.size).toBe(1);
+    expect(servedJudgeRunIds.has(judgeRunId)).toBe(false);
+    expect(servedJudgeRunIds.has(servedRunId)).toBe(false);
   });
 
   it.each([
