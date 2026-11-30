@@ -124,6 +124,16 @@ function events(client: FakeClient): Event[] {
     .filter((c) => !BOOKKEEPING.has(c[0]))
     .map((c) => [c[0], (c[2] ?? {}) as Record<string, unknown>, c[3]]);
 }
+/**
+ * Events from two runs, made comparable. `runId` is fresh on every run, and a duration is wall-clock
+ * milliseconds, so it is compared only as a number. Every other field and value must match.
+ */
+const comparable = (es: Event[]) =>
+  es.map(([name, { runId: _r, ...data }, value]) => [
+    name,
+    data,
+    name.endsWith(':duration:total') ? typeof value : value,
+  ]);
 const shadowEvents = (client: FakeClient) => events(client).filter((e) => e[1].isShadow);
 const primaryEvents = (client: FakeClient) => events(client).filter((e) => !e[1].isShadow);
 const usageHelpers = (client: FakeClient) =>
@@ -244,8 +254,7 @@ describe('shadowConfig', () => {
     const { response } = await invoke(client);
     expect(response.response).toBe(plain.response);
     expect(response.usage).toEqual(plain.usage);
-    const strip = (es: Event[]) => es.map(([name, { runId: _r, ...data }, value]) => [name, data, value]);
-    expect(strip(primaryEvents(client))).toEqual(strip(events(plainClient)));
+    expect(comparable(primaryEvents(client))).toEqual(comparable(events(plainClient)));
   });
 
   it('starts shadows only after the primary handler returns', async () => {
@@ -1185,10 +1194,9 @@ describe('judges on a shadow', () => {
   });
 
   it('emits the same judge events in the background and deferred', async () => {
-    const strip = (es: Event[]) => es.map(([name, { runId: _r, ...data }, value]) => [name, data, value]);
     const backgroundClient = judgingClient(variationA(undefined, { b: withJudge(variationB()) }));
     await invokeJudged(backgroundClient);
-    const background = strip(shadowEvents(backgroundClient));
+    const background = comparable(shadowEvents(backgroundClient));
 
     await shutdown();
     const tasks: ShadowTask[] = [];
@@ -1201,7 +1209,7 @@ describe('judges on a shadow', () => {
     }).invoke('question', CONTEXT);
     expect(structuredClone(tasks[0])).toEqual(tasks[0]);
     await runShadow(tasks[0], [recorder('ShadowProvider', 'shadow answer').handler, judgeRecorder().handler]);
-    expect(strip(shadowEvents(deferredClient))).toEqual(background);
+    expect(comparable(shadowEvents(deferredClient))).toEqual(background);
     expect(background.some(([name]) => name === '$ld:ai-shadow:quality')).toBe(true);
   });
 });
