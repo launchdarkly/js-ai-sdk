@@ -49,6 +49,7 @@ No other `@launchdarkly/ai-*` package may define or duplicate these. They import
 | `src/trajectory.ts` | Tool-call trajectory capture and rendering — `TrajectoryRecorder` (one per online invocation in `tracking.ts`, one per evaluation row offline), `exposedToolKeys`, and `renderTrajectory`, the text a judge reads in `message_history`. `HANDOFF_TOOL_PREFIX` is defined here once and used by `tracking.ts` and `graph.ts` |
 | `src/safe-fs.ts` | Symlink-refusing filesystem primitives. Knows nothing about skills; owns the single interceptable rename and unlink call sites |
 | `src/index.ts` | Public barrel — the package root, and the only surface handler packages import from |
+| `src/shadow-requests.ts` | Shadow requests (experimental) — `shadowConfig`, `runShadow`, the `$ld:ai-shadow:*` key mapping, sampling, timeouts, and judges on the shadow |
 | `src/experimental.ts` | Experimental barrel — `@launchdarkly/ai-server/experimental`. Exports shadow requests (`shadowConfig`, `runShadow`) |
 
 The Agent Skills module dependencies run **one way only**:
@@ -375,8 +376,9 @@ The stage rules, which every change here must keep:
 - **Core reaches feature state only through an internal hook**, and a failure there is caught and
   logged, never thrown into the core call. `lifecycle.ts` never imports a feature module: the module
   registers its cleanup with `registerShutdownHook` (`src/shutdown-hooks.ts`) when it loads, and
-  `shutdown()` runs whatever is registered. Today the one hook is Agent Skills', registered by
-  `skills-core.ts` under the name `Agent Skills`; the root loads it, and a test asserts so.
+  `shutdown()` runs whatever is registered. Agent Skills registers one from `skills-core.ts` under the
+  name `Agent Skills` (the root loads it, and a test asserts so), and shadow requests register
+  `Shadow requests` from `shadow-requests.ts` when the experimental entry point loads.
 - **Both entry points are in the API report.** `etc/ai-server.api.md` (root) and
   `etc/ai-server-experimental.api.md` are checked in; CI runs
   `yarn api:check` for every package. After an intended surface change run

@@ -75,8 +75,8 @@ const result = await langchainMessages(
 - Template placeholders (`{{variable}}`) in the prompt are substituted using `variables` before the call.
 - If tools are defined in the flag config, binds them to the model and executes them as requested, feeding results back until the model produces a final response.
 - Emits an OTel span and LaunchDarkly telemetry for every call.
-- `maxRetries` sets how many times the model the handler builds retries a failed request; it throws when combined with a model you pass, so set the retry count on that model instead.
-- For a Bedrock variation, the model the handler builds gets the variation's `model.region` (`us`, `global`, ...) as a prefix on its model id, unless the id already starts with it.
+- `maxRetries` (in the options, the second argument: `createLangChainMessagesHandler(undefined, { maxRetries: 5 })`, or `langchainMessages(key, input, context, { maxRetries: 5 })`) sets how many times the model the handler builds retries a failed request. It throws when combined with a model or factory you pass, so set the retry count on that model instead.
+- For a Bedrock variation, the variation's `model.region` (`us`, `global`, ...) is added as a prefix on the model id, unless the id already starts with it. The model the handler builds gets the prefixed id, and so does `config.model.name` passed to a `(config) => model` factory, so don't add the region again there. A model instance you pass is used as is.
 
 ## Environment Variables
 

@@ -51,7 +51,7 @@ const result = await openaiMessages(
 - Template placeholders (`{{variable}}`) in the prompt are substituted using `variables` before the call.
 - If tools are defined in the flag config, executes them as the model requests and feeds results back until the model produces a final response.
 - Emits an OTel span and LaunchDarkly telemetry for every call.
-- `maxRetries` sets how many times the `OpenAI` client retries a failed request (a rate limit, a timeout, a 5xx); omit it to keep the client's default of 2.
+- `maxRetries`, a factory option (`createOpenAIMessagesHandler({ maxRetries: 5 })`, not a `model.parameters` key), sets how many times the `OpenAI` client retries a failed request (a rate limit, a timeout, a 5xx); omit it to keep the client's default of 2.
 
 ## Environment Variables
 

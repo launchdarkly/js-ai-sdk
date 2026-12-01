@@ -686,7 +686,7 @@ Import every name in this section from `@launchdarkly/ai-server` (or `@launchdar
 
 An evaluation from code runs a dataset through your own code and reports the results to LaunchDarkly. One `run()` call:
 
-1. reconciles a **stable evaluation** by `key` (1.2.0 or later) on `…/offline-evaluations`, then creates a new run;
+1. reconciles a **stable evaluation** by `key` (`@launchdarkly/ai-server` 1.2.0 or later) on `…/offline-evaluations`, then creates a new run;
 2. **generates**: calls your handler once per dataset row;
 3. **evaluates**: scores each generated output against your criteria, LaunchDarkly AI Judges and local scorer functions, if you pass any;
 4. waits for LaunchDarkly to account for every row, and returns the outcome.

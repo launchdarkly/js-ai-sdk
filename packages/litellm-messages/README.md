@@ -4,7 +4,8 @@
 
 LiteLLM messages integration for `@launchdarkly/ai-server`. It uses the OpenAI
 chat-completions client while requiring a user-owned OpenAI-compatible LiteLLM
-proxy. Evaluated LaunchDarkly model names are passed through unchanged.
+proxy. Evaluated LaunchDarkly model names are passed through unchanged, except that a Bedrock model
+gets the variation's `model.region` prefix (see below).
 
 ## Installation
 
