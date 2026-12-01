@@ -81,3 +81,4 @@ console.log(result.answers);
 - Uses native structured messages, JSON Schema output, tools, and streaming.
 - Maps text and image history into AI SDK model messages.
 - Emits LaunchDarkly-correlated OpenTelemetry spans. Content capture follows the `configure()` default, which is on; pass `captureContent: false` to turn it off for this handler.
+- Sets `gen_ai.provider.name` to the configured provider name lower-cased (`unknown` when empty); Bedrock is `aws.bedrock`.
