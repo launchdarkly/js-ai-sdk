@@ -2,7 +2,7 @@
 
 Node.js convenience wrapper for the LaunchDarkly AI SDK.
 
-This package re-exports the full public API of [`@launchdarkly/ai-server`](../client/README.md) and carries `@launchdarkly/node-server-sdk` as a **hard dependency**. For standard Node.js applications, installing this single package is all that is needed — no peer dependency wiring required.
+This package re-exports the full public API of [`@launchdarkly/ai-server`](../client/README.md) and carries `@launchdarkly/node-server-sdk` as a **hard dependency**. For standard Node.js applications, installing this single package is all that is needed. This package and `@launchdarkly/ai-server` require `@opentelemetry/api` as a peer dependency, which npm 7+ and pnpm 8+ install automatically; with Yarn or older package managers, add it yourself (`yarn add @opentelemetry/api`).
 
 ## When to use this package
 

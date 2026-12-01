@@ -100,13 +100,14 @@ function warnIfOtelApiUnreadable(owned?: OtelGlobals): boolean {
   if (version === undefined) return false;
   if (!warnedAboutUnreadableOtelApi) {
     warnedAboutUnreadableOtelApi = true;
-    // biome-ignore lint/suspicious/noConsole: OTel's own refusal goes to its diag logger, which is unset by default
+    // biome-ignore lint/suspicious/noConsole: OTel reports neither refusal anywhere a user would see
     console.warn(
       `[LaunchDarkly] The OpenTelemetry globals were registered by @opentelemetry/api ${version}, ` +
-        "which this SDK's copy of the API cannot use, so its spans and their feature_flag events are " +
-        'dropped and AI Configs will show no traces from this process. A copy only reads globals ' +
-        'registered by the same minor version or newer. Run `npm ls @opentelemetry/api` to find ' +
-        'the other copy, and make the application resolve a single version.',
+        "and this SDK's copy of the API cannot use them, so its spans and their feature_flag events " +
+        'are dropped and AI Configs will show no traces from this process. A copy of the API reads ' +
+        'the globals only when they were registered by the same minor version or newer, and adds ' +
+        'its own only when the versions match exactly. Run `npm ls @opentelemetry/api` to find the ' +
+        'other copy, and make the application resolve a single version.',
     );
   }
   return true;
@@ -682,6 +683,10 @@ export const extractVariation = async (
   userContext: LDContext,
 ): Promise<{ config: AiConfigRep; meta: VariationMeta }> => {
   await initClient();
+  // `setupTelemetry` can only check the globals that exist when it runs. Checked again here, ahead
+  // of the spans this evaluation leads to, so a library that registers its tracing later is
+  // reported too. After the first warning this returns without reading the registry.
+  if (!warnedAboutUnreadableOtelApi) warnIfOtelApiUnreadable(tracerProvider ? ownedOtelGlobals : undefined);
   const variation = await getClient().variation(key, userContext, { enabled: false });
   // biome-ignore lint/suspicious/noExplicitAny: _ldMeta is LaunchDarkly private metadata not in public variation type
   if (!(variation as any)?._ldMeta?.enabled) {

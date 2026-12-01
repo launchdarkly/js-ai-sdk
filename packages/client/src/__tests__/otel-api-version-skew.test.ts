@@ -81,8 +81,8 @@ describe('initClient when another copy of @opentelemetry/api holds the OTel glob
     const { shutdown } = await import('../lifecycle.js');
     await shutdown();
     warn.mockRestore();
-    // Our own copy's `disable()` only clears the registry when it can read it, so a stale
-    // registry is removed by hand.
+    // `disable()` removes only the entry for its own type, so the stale registry object, with its
+    // version, is removed by hand.
     trace.disable();
     context.disable();
     delete registry[OTEL_API_REGISTRY];
@@ -113,7 +113,10 @@ describe('initClient when another copy of @opentelemetry/api holds the OTel glob
       const { initClient } = await import('../lifecycle.js');
       await initClient();
 
-      expect(warnings(warn).some((message) => message.includes('go wherever that provider sends them'))).toBe(false);
+      const messages = warnings(warn);
+      expect(messages.some((message) => message.includes('go wherever that provider sends them'))).toBe(false);
+      // So the test cannot pass by the old message merely being reworded.
+      expect(messages.some((message) => message.includes('npm ls @opentelemetry/api'))).toBe(true);
     });
 
     it('warns when the older copy registered only a context manager', async () => {
@@ -146,15 +149,21 @@ describe('initClient when another copy of @opentelemetry/api holds the OTel glob
     // The factory's setup in AIC-4040: observability-node supplies tracing, so the app has none of
     // `@opentelemetry/sdk-trace-node` and friends. With API 1.10 it cannot have them: OTel SDK 2.x
     // peers on `@opentelemetry/api <1.10.0`. `setupTelemetry` returns early on the failed import.
+    let lifecycle: typeof import('../lifecycle.js') | undefined;
     const withoutOtelSdk = async () => {
       vi.resetModules();
       vi.doMock('@opentelemetry/sdk-trace-node', () => {
         throw new Error('Cannot find module @opentelemetry/sdk-trace-node');
       });
-      return import('../lifecycle.js');
+      lifecycle = await import('../lifecycle.js');
+      return lifecycle;
     };
 
-    afterEach(() => {
+    // Runs before the outer `afterEach`, which imports the module afresh and so would shut down an
+    // instance this test never used.
+    afterEach(async () => {
+      await lifecycle?.shutdown();
+      lifecycle = undefined;
       vi.doUnmock('@opentelemetry/sdk-trace-node');
       vi.resetModules();
     });
@@ -171,6 +180,22 @@ describe('initClient when another copy of @opentelemetry/api holds the OTel glob
       expect(skew).toHaveLength(1);
       expect(skew[0]).toContain(STALE_API_VERSION);
       expect(messages.some((message) => message.includes('npm install @launchdarkly/ai-otel'))).toBe(false);
+    });
+
+    it('warns when the other copy registers after initClient, at the next config evaluation', async () => {
+      // Nothing is registered at init, so there is nothing to check yet. A library that starts its
+      // tracing later would otherwise drop every span with no warning at all.
+      const { initClient, extractVariation } = await withoutOtelSdk();
+      await initClient();
+      expect(warnings(warn).some((message) => message.includes('npm ls @opentelemetry/api'))).toBe(false);
+
+      registerFromStaleApiCopy({ trace: new BasicTracerProvider() });
+      // The mock client serves no AI Config, so the evaluation itself fails; the check runs first.
+      await extractVariation('my-ai-config', { kind: 'user', key: 'user-1' }).catch(() => {});
+
+      const skew = warnings(warn).filter((message) => message.includes('npm ls @opentelemetry/api'));
+      expect(skew).toHaveLength(1);
+      expect(skew[0]).toContain(STALE_API_VERSION);
     });
 
     it('keeps the install hint, and says nothing about versions, under a readable provider', async () => {
