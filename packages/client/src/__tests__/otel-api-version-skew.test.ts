@@ -142,6 +142,49 @@ describe('initClient when another copy of @opentelemetry/api holds the OTel glob
     });
   });
 
+  describe("when this SDK's optional OTel SDK packages are not installed", () => {
+    // The factory's setup in AIC-4040: observability-node supplies tracing, so the app has none of
+    // `@opentelemetry/sdk-trace-node` and friends. With API 1.10 it cannot have them: OTel SDK 2.x
+    // peers on `@opentelemetry/api <1.10.0`. `setupTelemetry` returns early on the failed import.
+    const withoutOtelSdk = async () => {
+      vi.resetModules();
+      vi.doMock('@opentelemetry/sdk-trace-node', () => {
+        throw new Error('Cannot find module @opentelemetry/sdk-trace-node');
+      });
+      return import('../lifecycle.js');
+    };
+
+    afterEach(() => {
+      vi.doUnmock('@opentelemetry/sdk-trace-node');
+      vi.resetModules();
+    });
+
+    it('warns about the unreadable globals instead of asking for @launchdarkly/ai-otel', async () => {
+      // Installing it would not help: the spans would still be dropped.
+      registerFromStaleApiCopy({ trace: new BasicTracerProvider() });
+
+      const { initClient } = await withoutOtelSdk();
+      await initClient();
+
+      const messages = warnings(warn);
+      const skew = messages.filter((message) => message.includes('npm ls @opentelemetry/api'));
+      expect(skew).toHaveLength(1);
+      expect(skew[0]).toContain(STALE_API_VERSION);
+      expect(messages.some((message) => message.includes('npm install @launchdarkly/ai-otel'))).toBe(false);
+    });
+
+    it('keeps the install hint, and says nothing about versions, under a readable provider', async () => {
+      trace.setGlobalTracerProvider(new BasicTracerProvider());
+
+      const { initClient } = await withoutOtelSdk();
+      await initClient();
+
+      const messages = warnings(warn);
+      expect(messages.some((message) => message.includes('npm install @launchdarkly/ai-otel'))).toBe(true);
+      expect(messages.some((message) => message.includes('npm ls @opentelemetry/api'))).toBe(false);
+    });
+  });
+
   describe('from a copy this SDK can read', () => {
     it('keeps the existing foreign-provider warning and says nothing about versions', async () => {
       // Our own copy registers, so the versions match: spans really do reach the host provider.
