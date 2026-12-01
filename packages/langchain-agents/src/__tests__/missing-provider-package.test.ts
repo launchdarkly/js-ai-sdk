@@ -3,7 +3,8 @@ import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The provider packages are optional peers, so a config for a provider whose package is not
-// installed must fail with an error that names the package to install.
+// installed must fail with an error that names the package to install, keeps the import error as
+// its cause, and ends the root span as an error.
 
 vi.mock('@langchain/google-genai', () => {
   throw new Error("Cannot find package '@langchain/google-genai'");
@@ -32,6 +33,18 @@ const expectFailedRootSpan = (install: string) => {
   exporter.reset();
 };
 
+const expectInstallErrorWithCause = (error: unknown, install: string, pkg: string) => {
+  expect(error).toBeInstanceOf(Error);
+  expect((error as Error).message).toContain(install);
+  expect((error as Error).cause).toBeInstanceOf(Error);
+  // The test runner wraps a throwing mock factory, so the import error may sit one cause deeper.
+  const causeMessages: string[] = [];
+  for (let cause = (error as Error).cause; cause instanceof Error; cause = cause.cause) {
+    causeMessages.push(cause.message);
+  }
+  expect(causeMessages.join('\n')).toContain(`Cannot find package '${pkg}'`);
+};
+
 describe('createLangChainAgentsHandler: missing provider package', () => {
   beforeAll(() => {
     trace.setGlobalTracerProvider(tracerProvider);
@@ -46,17 +59,25 @@ describe('createLangChainAgentsHandler: missing provider package', () => {
   });
 
   it.each([
-    ['Gemini', 'gemini-3.1-pro-preview', 'npm install @langchain/google-genai'],
-    ['Bedrock', 'anthropic.claude-sonnet-4-5', 'npm install @langchain/aws'],
-  ])('names the package to install for a %s config and fails the root span, on invoke and stream', async (provider, name, install) => {
+    ['Gemini', 'gemini-3.1-pro-preview', '@langchain/google-genai'],
+    ['Bedrock', 'anthropic.claude-sonnet-4-5', '@langchain/aws'],
+  ])('names the package for a %s config, keeps the cause, and fails the root span, on invoke and stream', async (provider, name, pkg) => {
+    const install = `npm install ${pkg}`;
     const handler = createLangChainAgentsHandler();
-    await expect(handler(configFor(provider, name) as never, 'q', {}, {})).rejects.toThrow(install);
+
+    const invokeError = await handler(configFor(provider, name) as never, 'q', {}, {}).catch((e: unknown) => e);
+    expectInstallErrorWithCause(invokeError, install, pkg);
     expectFailedRootSpan(install);
-    await expect(async () => {
+
+    let streamError: unknown;
+    try {
       for await (const _event of handler.stream?.(configFor(provider, name) as never, 'q', {}, {}) ?? []) {
         // drain
       }
-    }).rejects.toThrow(install);
+    } catch (e) {
+      streamError = e;
+    }
+    expectInstallErrorWithCause(streamError, install, pkg);
     expectFailedRootSpan(install);
   });
 });

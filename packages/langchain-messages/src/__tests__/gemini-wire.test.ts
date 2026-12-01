@@ -225,4 +225,57 @@ describe('createLangChainMessagesHandler wire request (real ChatGoogleGenerative
     },
     20000,
   );
+  it('retries one failed request when the retry count is unset, through the real client', async () => {
+    const failing = () => new Response(JSON.stringify({ error: { code: 500, message: 'boom' } }), { status: 500 });
+    stubFetch([failing, () => json(textReply('Recovered'))]);
+
+    const result = await createLangChainMessagesHandler()({ ...config, tools: undefined } as never, 'Hi', {});
+
+    expect(captured).toHaveLength(2);
+    expect(result.output).toBe('Recovered');
+  }, 20000);
+
+  it.each([
+    ['invoke', false],
+    ['stream', true],
+  ])(
+    'requests gemini-2.5-flash when model.name is empty, on %s',
+    async (_path, streamed) => {
+      stubFetch([() => (streamed ? sse([textReply('Hi')]) : json(textReply('Hi')))]);
+      const handler = createLangChainMessagesHandler();
+      const unnamed = { ...config, model: { name: '' }, tools: undefined };
+
+      if (streamed) {
+        for await (const _event of handler.stream?.(unnamed as never, 'Hi', {}) ?? []) {
+          // drain
+        }
+      } else {
+        await handler(unnamed as never, 'Hi', {});
+      }
+
+      expect(captured).toHaveLength(1);
+      expect(captured[0].url).toContain(
+        streamed ? 'models/gemini-2.5-flash:streamGenerateContent' : 'models/gemini-2.5-flash:generateContent',
+      );
+    },
+    10000,
+  );
+
+  it('joins the config system messages with newlines into one systemInstruction', async () => {
+    stubFetch([() => json(textReply('Hi'))]);
+    const withSystemMessages = {
+      model: { name: 'gemini-2.5-flash' },
+      provider: { name: 'gemini' },
+      messages: [
+        { role: 'system', content: 'You are helpful.' },
+        { role: 'system', content: 'Answer in French.' },
+      ],
+    };
+
+    await createLangChainMessagesHandler()(withSystemMessages as never, 'Hi', {});
+
+    expect(captured[0].body.systemInstruction.parts).toEqual([{ text: 'You are helpful.\nAnswer in French.' }]);
+    const userTurns = modelTurns()[0].filter((turn) => turn.role === 'user');
+    expect(JSON.stringify(userTurns)).not.toContain('You are helpful.');
+  }, 10000);
 });

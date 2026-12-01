@@ -224,9 +224,10 @@ async function resolveBaseModel(
     let mod: any;
     try {
       mod = await import('@langchain/anthropic');
-    } catch {
+    } catch (cause) {
       throw new Error(
         'Using Anthropic models requires @langchain/anthropic. Install it with: npm install @langchain/anthropic',
+        { cause },
       );
     }
     return new mod.ChatAnthropic(
@@ -238,8 +239,10 @@ async function resolveBaseModel(
     let mod: any;
     try {
       mod = await import('@langchain/aws');
-    } catch {
-      throw new Error('Using Bedrock models requires @langchain/aws. Install it with: npm install @langchain/aws');
+    } catch (cause) {
+      throw new Error('Using Bedrock models requires @langchain/aws. Install it with: npm install @langchain/aws', {
+        cause,
+      });
     }
     return new mod.ChatBedrockConverse(modelConstructorArgs(invocation, '', 'bedrock', maxRetries));
   }
@@ -265,8 +268,10 @@ async function resolveBaseModel(
   let mod: any;
   try {
     mod = await import('@langchain/openai');
-  } catch {
-    throw new Error('Using OpenAI models requires @langchain/openai. Install it with: npm install @langchain/openai');
+  } catch (cause) {
+    throw new Error('Using OpenAI models requires @langchain/openai. Install it with: npm install @langchain/openai', {
+      cause,
+    });
   }
   return new mod.ChatOpenAI(modelConstructorArgs(invocation, 'gpt-4o', 'openai', maxRetries));
 }

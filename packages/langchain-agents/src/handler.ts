@@ -302,8 +302,10 @@ async function resolveBaseModel(aiConfig: AiConfigRep, llm?: LangChainModelSourc
     let mod: any;
     try {
       mod = await import('@langchain/aws');
-    } catch {
-      throw new Error('Using Bedrock models requires @langchain/aws. Install it with: npm install @langchain/aws');
+    } catch (cause) {
+      throw new Error('Using Bedrock models requires @langchain/aws. Install it with: npm install @langchain/aws', {
+        cause,
+      });
     }
     // biome-ignore lint/suspicious/noExplicitAny: constructor fields are narrowed per model class in modelConstructorParameters
     return new mod.ChatBedrockConverse(modelConstructorArgs(invocation, '', 'bedrock') as any);

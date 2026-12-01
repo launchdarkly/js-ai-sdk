@@ -1136,6 +1136,29 @@ describe('model source', () => {
     expect(mockCreateAgent).toHaveBeenCalledWith(expect.objectContaining({ model: llm }));
   });
 
+  // Only anthropic, bedrock, and gemini pick their own class; every other name, including near
+  // misses for Gemini and an empty or absent provider, builds ChatOpenAI.
+  it.each([
+    ['Azure'],
+    ['Google'],
+    ['Google AI'],
+    ['Vertex'],
+    [''],
+    [undefined],
+  ])('builds ChatOpenAI, and no other class, for provider %j', async (name) => {
+    const constructed = { tag: 'default-openai' };
+    MockChatOpenAI.mockImplementation(function MockChatOpenAI() {
+      return constructed;
+    });
+    const cfg = { ...parameterized, provider: name === undefined ? undefined : { name } };
+    await createLangChainAgentsHandler()(cfg as any, 'q');
+    expect(MockChatOpenAI).toHaveBeenCalledOnce();
+    expect(MockChatAnthropic).not.toHaveBeenCalled();
+    expect(MockChatBedrockConverse).not.toHaveBeenCalled();
+    expect(MockChatGoogleGenerativeAI).not.toHaveBeenCalled();
+    expect(mockCreateAgent).toHaveBeenCalledWith(expect.objectContaining({ model: constructed }));
+  });
+
   it('uses a pre-built instance as-is', async () => {
     const llm = { invoke: vi.fn() };
     await createLangChainAgentsHandler(llm as any)(parameterized as any, 'q');

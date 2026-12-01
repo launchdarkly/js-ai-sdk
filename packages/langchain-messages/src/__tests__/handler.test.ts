@@ -1591,6 +1591,28 @@ describe('model source', () => {
     expect(result.output).toBe('from-factory');
   });
 
+  // Only anthropic, bedrock, and gemini pick their own class; every other name, including near
+  // misses for Gemini and an empty or absent provider, builds ChatOpenAI.
+  it.each([
+    ['Azure'],
+    ['Google'],
+    ['Google AI'],
+    ['Vertex'],
+    [''],
+    [undefined],
+  ])('builds ChatOpenAI, and no other class, for provider %j', async (name) => {
+    vi.mocked(ChatOpenAI).mockImplementation(function MockChatOpenAI() {
+      return makeMockLLM('default-openai') as any;
+    });
+    const cfg = { ...baseConfig, provider: name === undefined ? undefined : { name }, model: { name: 'gpt-4o' } };
+    const result = await createLangChainMessagesHandler()(cfg as any, 'q');
+    expect(ChatOpenAI).toHaveBeenCalledOnce();
+    expect(ChatAnthropic).not.toHaveBeenCalled();
+    expect(ChatBedrockConverse).not.toHaveBeenCalled();
+    expect(ChatGoogleGenerativeAI).not.toHaveBeenCalled();
+    expect(result.output).toBe('default-openai');
+  });
+
   it('uses a pre-built instance as-is', async () => {
     const llm = makeMockLLM('from-instance');
     const result = await createLangChainMessagesHandler(llm as any)(parameterized as any, 'q');
