@@ -21,7 +21,7 @@ import {
   ToolMessageChunk,
 } from '@langchain/core/messages';
 import { getClient } from '@launchdarkly/ai-server';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // ─── Infrastructure mocks (not the code under test) ──────────────────────────
 
@@ -29,7 +29,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 // arguments and returns the scripted model queued for its class. The other tests pass a
 // modelFactory, so they never build one.
 const providerModels = vi.hoisted(() => {
-  const queued: Record<string, unknown[]> = { anthropic: [], bedrock: [], openai: [] };
+  const queued: Record<string, unknown[]> = { anthropic: [], bedrock: [], gemini: [], openai: [] };
   const built: Array<{ cls: string; args: Record<string, unknown> }> = [];
   const make = (cls: string) =>
     // biome-ignore lint/complexity/useArrowFunction: the handler builds the model with `new`, so this must be constructible
@@ -42,12 +42,14 @@ const providerModels = vi.hoisted(() => {
     built,
     ChatAnthropic: make('anthropic'),
     ChatBedrockConverse: make('bedrock'),
+    ChatGoogleGenerativeAI: make('gemini'),
     ChatOpenAI: make('openai'),
   };
 });
 
 vi.mock('@langchain/anthropic', () => ({ ChatAnthropic: providerModels.ChatAnthropic }));
 vi.mock('@langchain/aws', () => ({ ChatBedrockConverse: providerModels.ChatBedrockConverse }));
+vi.mock('@langchain/google-genai', () => ({ ChatGoogleGenerativeAI: providerModels.ChatGoogleGenerativeAI }));
 vi.mock('@langchain/openai', () => ({ ChatOpenAI: providerModels.ChatOpenAI }));
 
 vi.mock('@launchdarkly/ai-server', async (importOriginal) => {
@@ -416,9 +418,15 @@ describe('toLangGraph — a graph that mixes providers, through a real StateGrap
   beforeEach(() => {
     providerModels.built.length = 0;
     for (const queue of Object.values(providerModels.queued)) queue.length = 0;
+    // The Gemini route needs a key in the environment; the class itself is mocked.
+    vi.stubEnv('GOOGLE_API_KEY', 'test-key');
   });
 
-  it('builds one model of each class, one per node, and hands off end to end', async () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('builds one model of each of the four classes, one per node, and hands off end to end', async () => {
     const scripted = (...replies: AIMessage[]) => {
       const invoke = vi.fn();
       for (const reply of replies) invoke.mockResolvedValueOnce(reply);
@@ -429,9 +437,11 @@ describe('toLangGraph — a graph that mixes providers, through a real StateGrap
     const router = scripted(toolCallMsg([['transfer_to_analyst', 'call_1']], 'Routing.'));
     const analyst = scripted(new AIMessage('the analyst answered'));
     const writer = scripted();
+    const researcher = scripted();
     providerModels.queued.anthropic.push(router);
     providerModels.queued.bedrock.push(analyst);
     providerModels.queued.openai.push(writer);
+    providerModels.queued.gemini.push(researcher);
 
     const node = (key: string, provider: string, model: string, edges: string[]) =>
       ({
@@ -442,9 +452,10 @@ describe('toLangGraph — a graph that mixes providers, through a real StateGrap
         edges: edges.map((target) => ({ key: `${key}-${target}`, sourceKey: key, targetKey: target })),
       }) as any;
     const nodes = [
-      node('router', 'Anthropic', 'claude-sonnet-4-5', ['analyst', 'writer']),
+      node('router', 'Anthropic', 'claude-sonnet-4-5', ['analyst', 'writer', 'researcher']),
       node('analyst', 'Bedrock', 'anthropic.claude-sonnet-4-5', []),
       node('writer', 'OpenAI', 'gpt-4o', []),
+      node('researcher', 'Gemini', 'gemini-2.5-flash', []),
     ];
     const def = {
       key: 'test-graph',
@@ -463,6 +474,7 @@ describe('toLangGraph — a graph that mixes providers, through a real StateGrap
       ['anthropic', 'claude-sonnet-4-5'],
       ['bedrock', 'anthropic.claude-sonnet-4-5'],
       ['openai', 'gpt-4o'],
+      ['gemini', 'gemini-2.5-flash'],
     ]);
     // The second provider gets the router's turn through the history rewrite, as plain text.
     expect(sent(analyst)).toEqual([
@@ -473,5 +485,6 @@ describe('toLangGraph — a graph that mixes providers, through a real StateGrap
     ]);
     expectNeutral(analyst);
     expect(writer.invoke).not.toHaveBeenCalled();
+    expect(researcher.invoke).not.toHaveBeenCalled();
   });
 });
