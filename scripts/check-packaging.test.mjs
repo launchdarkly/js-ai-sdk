@@ -1,9 +1,15 @@
 /**
  * Tests the import scan in check-packaging.mjs. The install-and-load half needs a
  * build and the npm registry, so CI runs it as `yarn check:packaging`.
+ *
+ * Also checks how the workspace's own manifests declare `@opentelemetry/api`, which
+ * needs neither.
  */
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { importedPackages, undeclaredImports } from './check-packaging.mjs';
 
 describe('importedPackages', () => {
@@ -54,5 +60,62 @@ describe('undeclaredImports', () => {
   it('accepts a package declared as a dependency, and the package importing itself', () => {
     const manifest = { name: 'pkg', dependencies: { '@langchain/anthropic': '^1.0.0' } };
     assert.deepEqual(undeclaredImports(manifest, [...files, 'import x from "pkg/experimental";']), []);
+  });
+});
+
+describe('@opentelemetry/api declarations', () => {
+  // AIC-4040. Each copy of the API in a process reads the shared OTel globals only when the copy
+  // that registered them is the same minor version or newer; otherwise every span this SDK starts
+  // is silently a no-op. As a `dependency`, the API can be installed again under one of our
+  // packages, whenever the application's own copy does not satisfy our range. As a peer it
+  // resolves to the application's copy, so there is only one.
+  const packagesDir = resolve(fileURLToPath(import.meta.url), '..', '..', 'packages');
+  const API = '@opentelemetry/api';
+
+  /** Every workspace package whose shipped source imports the API, with its manifest. */
+  const apiUsers = readdirSync(packagesDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => join(packagesDir, entry.name))
+    .filter((dir) => {
+      try {
+        readFileSync(join(dir, 'package.json'));
+        return true;
+      } catch {
+        return false;
+      }
+    })
+    .map((dir) => ({ dir, manifest: JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) }))
+    .filter(({ dir }) =>
+      readdirSync(join(dir, 'src'), { recursive: true })
+        .map(String)
+        .filter((file) => /\.tsx?$/.test(file) && !file.includes('__tests__') && !/\.test\.tsx?$/.test(file))
+        .some((file) => importedPackages(readFileSync(join(dir, 'src', file), 'utf8')).includes(API)),
+    );
+
+  it('finds the packages that import it', () => {
+    // Guards the scan itself: an empty list would pass every check below.
+    assert.ok(apiUsers.some(({ manifest }) => manifest.name === '@launchdarkly/ai-server'));
+  });
+
+  for (const { manifest } of apiUsers) {
+    describe(manifest.name, () => {
+      it('does not list it in dependencies', () => {
+        assert.equal(manifest.dependencies?.[API], undefined);
+      });
+
+      it('lists it as a required peer dependency', () => {
+        assert.equal(typeof manifest.peerDependencies?.[API], 'string');
+        assert.notEqual(manifest.peerDependenciesMeta?.[API]?.optional, true);
+      });
+
+      it('lists it in devDependencies, so the workspace still installs it', () => {
+        assert.equal(typeof manifest.devDependencies?.[API], 'string');
+      });
+    });
+  }
+
+  it('uses one peer range across every package', () => {
+    const ranges = new Set(apiUsers.map(({ manifest }) => manifest.peerDependencies?.[API]));
+    assert.equal(ranges.size, 1, `peer ranges differ: ${[...ranges].join(', ')}`);
   });
 });

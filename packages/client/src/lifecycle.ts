@@ -1,5 +1,5 @@
 import { context, propagation, trace } from '@opentelemetry/api';
-import { ConversationIdSpanProcessor } from './conversation.js';
+import { ConversationIdSpanProcessor, contextManagerStoresValues } from './conversation.js';
 import {
   describeImportFailure,
   isEsmInteropError,
@@ -56,6 +56,33 @@ let ownedOtelGlobals: OtelGlobals = NO_OTEL_GLOBALS;
  * there was no provider to tear down, so the teardown could not stop it.
  */
 let telemetryTeardowns = 0;
+
+/** Where every copy of `@opentelemetry/api` 1.x in the process keeps the globals it registers. */
+const OTEL_API_REGISTRY = Symbol.for('opentelemetry.js.api.1');
+
+/** Reset by `shutdownTelemetry`, so each init/shutdown cycle can report it once. */
+let warnedAboutUnreadableOtelApi = false;
+
+/**
+ * The version of `@opentelemetry/api` that holds the OTel registry, when this
+ * SDK's copy cannot use what it holds; `undefined` when it can.
+ *
+ * Every copy shares the registry, but a copy reads it only when the copy that
+ * created it is the same minor version or newer, and registers into it only
+ * when the versions match exactly. Neither refusal logs anywhere a user would
+ * see, so with two copies of different minors this SDK's tracer is a no-op and
+ * `context.active()` is always the root: every span and `feature_flag` event
+ * it emits is dropped. A tracer provider is usable when this SDK registered it,
+ * or when the registry's is the one this copy resolves to.
+ */
+function unreadableOtelApiVersion(owned: OtelGlobals): string | undefined {
+  // biome-ignore lint/suspicious/noExplicitAny: the registry is an untyped, process-global object
+  const registry = (globalThis as any)[OTEL_API_REGISTRY];
+  if (registry?.version == null) return undefined;
+  const tracerUsable = owned.trace || (registry.trace != null && trace.getTracerProvider() === registry.trace);
+  const contextUsable = owned.context || contextManagerStoresValues();
+  return tracerUsable && contextUsable ? undefined : String(registry.version);
+}
 
 const LD_OTEL_PEER_DEPS = [
   '@opentelemetry/sdk-trace-node',
@@ -171,7 +198,20 @@ async function setupTelemetry(options: InitBaseClientOptions, sdkKey: string): P
     ),
   };
   if (!owned.context) contextManager.disable();
-  if (!owned.trace) {
+  const unreadableVersion = unreadableOtelApiVersion(owned);
+  if (unreadableVersion !== undefined) {
+    if (!warnedAboutUnreadableOtelApi) {
+      warnedAboutUnreadableOtelApi = true;
+      // biome-ignore lint/suspicious/noConsole: OTel's own refusal goes to its diag logger, which is unset by default
+      console.warn(
+        `[LaunchDarkly] The OpenTelemetry globals were registered by @opentelemetry/api ${unreadableVersion}, ` +
+          "which this SDK's copy of the API cannot use, so its spans and their feature_flag events are " +
+          'dropped and AI Configs will show no traces from this process. A copy only reads globals ' +
+          'registered by the same minor version or newer. Run `npm ls @opentelemetry/api` to find ' +
+          'the other copy, and make the application resolve a single version.',
+      );
+    }
+  } else if (!owned.trace) {
     // biome-ignore lint/suspicious/noConsole: OTel's own refusal goes to its diag logger, which is unset by default
     console.warn(
       '[LaunchDarkly] An OpenTelemetry tracer provider was already registered by something ' +
@@ -215,6 +255,7 @@ export async function waitForTelemetry(timeoutMs = 5000): Promise<void> {
  */
 export async function shutdownTelemetry(): Promise<void> {
   resetEsmExternalizationWarning();
+  warnedAboutUnreadableOtelApi = false;
   // Counted even with no provider yet: see `telemetryTeardowns`.
   telemetryTeardowns++;
   const provider = tracerProvider;

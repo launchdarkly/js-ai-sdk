@@ -560,13 +560,13 @@ When `enabled` is `false`, `config` is always `null`. When `enabled` is `true` b
 
 ## Dependencies
 
-Tier 0, so the runtime surface is deliberately tiny: one hard dependency, and everything else either optional or dev-only. Nothing here may grow without a reason recorded in this table.
+Tier 0, so the runtime surface is deliberately tiny: no hard dependencies, one required peer, and everything else either optional or dev-only. Nothing here may grow without a reason recorded in this table.
 
-### Runtime (`dependencies`)
+### Required peer (`peerDependencies`)
 
 | Package | Why |
 |---|---|
-| `@opentelemetry/api` | The tracer/span API used on every instrumented path (`tracking.ts`, `graph.ts`, `content.ts`, `utils.ts`). API-only — the *SDK* half is an optional peer, so a consumer that never configures OTel still gets no-op spans rather than a crash. |
+| `@opentelemetry/api` | The tracer/span API used on every instrumented path (`tracking.ts`, `graph.ts`, `content.ts`, `utils.ts`). API-only — the *SDK* half is an optional peer, so a consumer that never configures OTel still gets no-op spans rather than a crash. A peer, never a `dependency`, in every package that imports it, so the application's copy is the only one: a copy reads the OTel globals only when the copy that registered them is the same minor version or newer, and otherwise every span is silently a no-op. `scripts/check-packaging.test.mjs` enforces this, and `initClient()` warns when it finds the globals unreadable anyway (`src/__tests__/otel-api-version-skew.test.ts`). |
 
 There is deliberately no `dotenv` here: `lifecycle.ts` reads `process.env` directly, so loading a `.env` file is the application's job rather than the SDK's. Do not add `import 'dotenv/config'` to any module under `src/`; `src/__tests__/no-dotenv.test.ts` fails if either package entry pulls it in. `dotenv` stays a root devDependency for `main.ts` and `examples/` only.
 

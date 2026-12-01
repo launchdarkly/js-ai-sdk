@@ -1,0 +1,169 @@
+import { context, trace } from '@opentelemetry/api';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+/**
+ * AIC-4040. Every copy of `@opentelemetry/api` in a process shares one registry,
+ * `globalThis[Symbol.for('opentelemetry.js.api.1')]`, but a copy reads what is registered there
+ * only when the registering copy's minor version is at least its own. Otherwise `getGlobal`
+ * returns `undefined` and logs nothing: this SDK's tracer is a no-op, `context.active()` is
+ * always the root context, and every span and `feature_flag` event it emits is dropped.
+ *
+ * `@launchdarkly/observability-node` 1.5.0 inlines API 1.9.0, so any application that resolves
+ * 1.10 for this SDK hits exactly that. Nothing errors and traces from the other library still
+ * arrive, so the only signal is AI Config pages reporting no traces.
+ *
+ * Unlike `lifecycle.test.ts`, this file does not mock `@opentelemetry/api`: the behaviour under
+ * test is the real API's cross-copy version check. An older copy is stood in for by writing the
+ * registry the way its `registerGlobal` would, at version 1.0.0, which is older than any 1.x
+ * minor this SDK will ever depend on.
+ */
+
+const mockLdInit = vi.fn();
+vi.mock('@launchdarkly/node-server-sdk', () => ({
+  init: (...args: unknown[]) => mockLdInit(...args),
+}));
+
+// Real exporter construction is harmless, but nothing here should be able to reach the network.
+vi.mock('@opentelemetry/exporter-trace-otlp-http', () => ({
+  OTLPTraceExporter: class {
+    export(_spans: unknown, done: (result: { code: number }) => void) {
+      done({ code: 0 });
+    }
+    shutdown() {
+      return Promise.resolve();
+    }
+    forceFlush() {
+      return Promise.resolve();
+    }
+  },
+}));
+
+const OTEL_API_REGISTRY = Symbol.for('opentelemetry.js.api.1');
+const STALE_API_VERSION = '1.0.0';
+
+const registry = globalThis as any;
+
+/** What an older copy's `registerGlobal` leaves behind once it has registered `globals`. */
+function registerFromStaleApiCopy(globals: { trace?: unknown; context?: unknown }): void {
+  registry[OTEL_API_REGISTRY] = { version: STALE_API_VERSION, ...globals };
+}
+
+function makeMockClient() {
+  return {
+    track: vi.fn(),
+    flush: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockResolvedValue(undefined),
+    waitForInitialization: vi.fn().mockResolvedValue(undefined),
+    variation: vi.fn(),
+  };
+}
+
+function clearSingleton() {
+  registry[Symbol.for('@launchdarkly/ai-server:singleton')] = null;
+}
+
+const warnings = (warn: ReturnType<typeof vi.spyOn>): string[] => warn.mock.calls.map((call) => String(call[0]));
+
+describe('initClient when another copy of @opentelemetry/api holds the OTel globals', () => {
+  let warn: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    clearSingleton();
+    delete registry[OTEL_API_REGISTRY];
+    mockLdInit.mockReturnValue(makeMockClient());
+    process.env.LD_SDK_KEY = 'test-key';
+    warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  afterEach(async () => {
+    const { shutdown } = await import('../lifecycle.js');
+    await shutdown();
+    warn.mockRestore();
+    // Our own copy's `disable()` only clears the registry when it can read it, so a stale
+    // registry is removed by hand.
+    trace.disable();
+    context.disable();
+    delete registry[OTEL_API_REGISTRY];
+    clearSingleton();
+    delete process.env.LD_SDK_KEY;
+  });
+
+  describe('from an older minor version, which this SDK cannot read', () => {
+    it('warns, naming the version that registered and how to find the duplicate copy', async () => {
+      registerFromStaleApiCopy({ trace: new BasicTracerProvider() });
+
+      const { initClient } = await import('../lifecycle.js');
+      await initClient();
+
+      // The failure being reported: spans from this SDK go nowhere.
+      expect(trace.getTracer('@launchdarkly/ai-server').startSpan('invoke_agent').isRecording()).toBe(false);
+
+      const skew = warnings(warn).filter((message) => message.includes('@opentelemetry/api'));
+      expect(skew).toHaveLength(1);
+      expect(skew[0]).toContain(STALE_API_VERSION);
+      expect(skew[0]).toContain('npm ls @opentelemetry/api');
+    });
+
+    it('does not claim spans go to the provider that registered first', async () => {
+      // That is true only when this SDK can read the provider. Here they are dropped.
+      registerFromStaleApiCopy({ trace: new BasicTracerProvider() });
+
+      const { initClient } = await import('../lifecycle.js');
+      await initClient();
+
+      expect(warnings(warn).some((message) => message.includes('go wherever that provider sends them'))).toBe(false);
+    });
+
+    it('warns when the older copy registered only a context manager', async () => {
+      // The older copy's registry refuses every registration from this SDK on version alone,
+      // so the tracer provider is lost here too, though nothing held that global.
+      const hostContextManager = new AsyncLocalStorageContextManager();
+      registerFromStaleApiCopy({ context: hostContextManager });
+
+      const { initClient } = await import('../lifecycle.js');
+      await initClient();
+
+      expect(trace.getTracer('@launchdarkly/ai-server').startSpan('invoke_agent').isRecording()).toBe(false);
+      const skew = warnings(warn).filter((message) => message.includes('@opentelemetry/api'));
+      expect(skew).toHaveLength(1);
+      expect(skew[0]).toContain(STALE_API_VERSION);
+    });
+
+    it('warns once across repeated initClient calls', async () => {
+      registerFromStaleApiCopy({ trace: new BasicTracerProvider() });
+
+      const { initClient } = await import('../lifecycle.js');
+      await initClient();
+      await initClient();
+
+      expect(warnings(warn).filter((message) => message.includes('npm ls @opentelemetry/api'))).toHaveLength(1);
+    });
+  });
+
+  describe('from a copy this SDK can read', () => {
+    it('keeps the existing foreign-provider warning and says nothing about versions', async () => {
+      // Our own copy registers, so the versions match: spans really do reach the host provider.
+      const hostProvider = new BasicTracerProvider();
+      trace.setGlobalTracerProvider(hostProvider);
+
+      const { initClient } = await import('../lifecycle.js');
+      await initClient();
+
+      const messages = warnings(warn);
+      expect(messages.some((message) => message.includes('already registered'))).toBe(true);
+      expect(messages.some((message) => message.includes('npm ls @opentelemetry/api'))).toBe(false);
+    });
+  });
+
+  describe('with no globals registered', () => {
+    it('registers its own provider without warning', async () => {
+      const { initClient } = await import('../lifecycle.js');
+      await initClient();
+
+      expect(warn).not.toHaveBeenCalled();
+      expect(trace.getTracer('@launchdarkly/ai-server').startSpan('invoke_agent').isRecording()).toBe(true);
+    });
+  });
+});
