@@ -100,6 +100,7 @@ console.log(result.response);
 - Template placeholders (`{{variable}}`) in the prompt are substituted using `variables` before the call.
 - The LangGraph ReAct agent manages the full reasoning and tool-call loop autonomously — reasoning through steps, calling tools, and deciding when to stop.
 - Emits an OTel span and LaunchDarkly telemetry for every call.
+- For a Bedrock variation, the model the handler builds gets the variation's `model.region` (`us`, `global`, ...) as a prefix on its model id, unless the id already starts with it.
 
 ## Choosing Between `langchain-agents` and `langchain-messages`
 

@@ -147,6 +147,7 @@ A `Skill` call shows up in traces as an `execute_tool Skill` span.
 - Template placeholders (`{{variable}}`) in the prompt are substituted using `variables` before the call.
 - If tools are defined in the flag config, the Claude Agent SDK handles all tool dispatch and the agentic loop automatically — no extra wiring needed.
 - Emits an OTel span and LaunchDarkly telemetry for every call.
+- For a Bedrock variation with a bare `anthropic.*` model id, the variation's `model.region` (`us`, `global`, ...) is added as a prefix, because Claude Code sends that id unchanged. Prefixed ids, ARNs and Anthropic-format names are sent as configured.
 
 ## Environment Variables
 

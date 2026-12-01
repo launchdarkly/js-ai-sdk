@@ -45,5 +45,8 @@ proxy needs no key. Internally, unauthenticated proxies receive a non-secret
 placeholder rather than an unrelated provider credential. Explicit `baseURL`
 and `apiKey` options override the environment.
 
+For a Bedrock model, the variation's `model.region` (`us`, `global`, ...) is added once as a
+prefix on the Bedrock model id; an id that already has a known prefix, and an ARN, are sent unchanged.
+
 Because this is a wildcard agent handler, do not register it together with
 another `['*', 'agent']` handler such as LangChain in the same registry.
