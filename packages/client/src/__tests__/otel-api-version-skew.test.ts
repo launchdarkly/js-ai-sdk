@@ -45,9 +45,14 @@ const STALE_API_VERSION = '1.0.0';
 
 const registry = globalThis as any;
 
-/** What an older copy's `registerGlobal` leaves behind once it has registered `globals`. */
+/** What another copy's `registerGlobal` leaves behind once it has registered `globals`. */
+function registerFromApiCopy(version: string, globals: { trace?: unknown; context?: unknown }): void {
+  registry[OTEL_API_REGISTRY] = { version, ...globals };
+}
+
+/** The same, from a copy older than this SDK's. */
 function registerFromStaleApiCopy(globals: { trace?: unknown; context?: unknown }): void {
-  registry[OTEL_API_REGISTRY] = { version: STALE_API_VERSION, ...globals };
+  registerFromApiCopy(STALE_API_VERSION, globals);
 }
 
 function makeMockClient() {
@@ -134,14 +139,45 @@ describe('initClient when another copy of @opentelemetry/api holds the OTel glob
       expect(skew[0]).toContain(STALE_API_VERSION);
     });
 
-    it('warns once across repeated initClient calls', async () => {
+    it('warns once, though each config evaluation checks again', async () => {
+      // A second `initClient()` returns the cached client without running telemetry setup, so the
+      // repeat check that matters is the one at each evaluation.
       registerFromStaleApiCopy({ trace: new BasicTracerProvider() });
+
+      const { initClient, extractVariation } = await import('../lifecycle.js');
+      await initClient();
+      // The mock client serves no AI Config, so each evaluation fails; the check runs first.
+      await extractVariation('my-ai-config', { kind: 'user', key: 'user-1' }).catch(() => {});
+      await extractVariation('my-ai-config', { kind: 'user', key: 'user-1' }).catch(() => {});
+
+      expect(warnings(warn).filter((message) => message.includes('npm ls @opentelemetry/api'))).toHaveLength(1);
+    });
+
+    it('warns again after shutdown() and a new initClient()', async () => {
+      registerFromStaleApiCopy({ trace: new BasicTracerProvider() });
+
+      const { initClient, shutdown } = await import('../lifecycle.js');
+      await initClient();
+      await shutdown();
+      await initClient();
+
+      expect(warnings(warn).filter((message) => message.includes('npm ls @opentelemetry/api'))).toHaveLength(2);
+    });
+  });
+
+  describe('from a newer version, which refuses registrations from this SDK', () => {
+    it("warns when this SDK's own registrations are refused", async () => {
+      // A newer copy can be read, but registration needs an exact version match, so this SDK's
+      // tracer provider never becomes the global and its spans are no-ops.
+      registerFromApiCopy('1.99.0', {});
 
       const { initClient } = await import('../lifecycle.js');
       await initClient();
-      await initClient();
 
-      expect(warnings(warn).filter((message) => message.includes('npm ls @opentelemetry/api'))).toHaveLength(1);
+      expect(trace.getTracer('@launchdarkly/ai-server').startSpan('invoke_agent').isRecording()).toBe(false);
+      const skew = warnings(warn).filter((message) => message.includes('npm ls @opentelemetry/api'));
+      expect(skew).toHaveLength(1);
+      expect(skew[0]).toContain('1.99.0');
     });
   });
 
@@ -232,6 +268,14 @@ describe('initClient when another copy of @opentelemetry/api holds the OTel glob
 
       expect(warn).not.toHaveBeenCalled();
       expect(trace.getTracer('@launchdarkly/ai-server').startSpan('invoke_agent').isRecording()).toBe(true);
+    });
+
+    it('does not warn when a config evaluation checks the globals it registered', async () => {
+      const { initClient, extractVariation } = await import('../lifecycle.js');
+      await initClient();
+      await extractVariation('my-ai-config', { kind: 'user', key: 'user-1' }).catch(() => {});
+
+      expect(warnings(warn).some((message) => message.includes('npm ls @opentelemetry/api'))).toBe(false);
     });
   });
 });

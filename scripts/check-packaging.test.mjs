@@ -6,7 +6,7 @@
  * needs neither.
  */
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -72,32 +72,37 @@ describe('@opentelemetry/api declarations', () => {
   const packagesDir = resolve(fileURLToPath(import.meta.url), '..', '..', 'packages');
   const API = '@opentelemetry/api';
 
-  /** Every workspace package whose shipped source imports the API, with its manifest. */
-  const apiUsers = readdirSync(packagesDir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
+  /** Whether the package's shipped source imports the API. A package with no `src` imports nothing. */
+  const importsApi = (dir) =>
+    existsSync(join(dir, 'src')) &&
+    readdirSync(join(dir, 'src'), { recursive: true })
+      .map(String)
+      .filter((file) => /\.tsx?$/.test(file) && !file.includes('__tests__') && !/\.test\.tsx?$/.test(file))
+      .some((file) => importedPackages(readFileSync(join(dir, 'src', file), 'utf8')).includes(API));
+
+  /**
+   * Every workspace package that imports the API or declares it, with its manifest. A package that
+   * only passes the peer through (`@launchdarkly/ai-node`) declares it without importing it.
+   */
+  const apiPackages = readdirSync(packagesDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(packagesDir, entry.name, 'package.json')))
     .map((entry) => join(packagesDir, entry.name))
-    .filter((dir) => {
-      try {
-        readFileSync(join(dir, 'package.json'));
-        return true;
-      } catch {
-        return false;
-      }
-    })
-    .map((dir) => ({ dir, manifest: JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) }))
-    .filter(({ dir }) =>
-      readdirSync(join(dir, 'src'), { recursive: true })
-        .map(String)
-        .filter((file) => /\.tsx?$/.test(file) && !file.includes('__tests__') && !/\.test\.tsx?$/.test(file))
-        .some((file) => importedPackages(readFileSync(join(dir, 'src', file), 'utf8')).includes(API)),
+    .map((dir) => ({
+      manifest: JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')),
+      imports: importsApi(dir),
+    }))
+    .filter(
+      ({ manifest, imports }) => imports || manifest.dependencies?.[API] != null || manifest.peerDependencies?.[API] != null,
     );
 
-  it('finds the packages that import it', () => {
+  it('finds the packages that import it, and the one that passes it through', () => {
     // Guards the scan itself: an empty list would pass every check below.
-    assert.ok(apiUsers.some(({ manifest }) => manifest.name === '@launchdarkly/ai-server'));
+    const names = apiPackages.map(({ manifest }) => manifest.name);
+    assert.ok(names.includes('@launchdarkly/ai-server'));
+    assert.ok(names.includes('@launchdarkly/ai-node'));
   });
 
-  for (const { manifest } of apiUsers) {
+  for (const { manifest, imports } of apiPackages) {
     describe(manifest.name, () => {
       it('does not list it in dependencies', () => {
         assert.equal(manifest.dependencies?.[API], undefined);
@@ -108,14 +113,16 @@ describe('@opentelemetry/api declarations', () => {
         assert.notEqual(manifest.peerDependenciesMeta?.[API]?.optional, true);
       });
 
-      it('lists it in devDependencies, so the workspace still installs it', () => {
-        assert.equal(typeof manifest.devDependencies?.[API], 'string');
-      });
+      if (imports) {
+        it('lists it in devDependencies, so the workspace still installs it', () => {
+          assert.equal(typeof manifest.devDependencies?.[API], 'string');
+        });
+      }
     });
   }
 
   it('uses one peer range across every package', () => {
-    const ranges = new Set(apiUsers.map(({ manifest }) => manifest.peerDependencies?.[API]));
+    const ranges = new Set(apiPackages.map(({ manifest }) => manifest.peerDependencies?.[API]));
     assert.equal(ranges.size, 1, `peer ranges differ: ${[...ranges].join(', ')}`);
   });
 });

@@ -65,6 +65,13 @@ const OTEL_API_REGISTRY = Symbol.for('opentelemetry.js.api.1');
 let warnedAboutUnreadableOtelApi = false;
 
 /**
+ * Whether config evaluations can stop checking the OTel globals: this SDK has warned, or both the
+ * tracer provider and the context manager are registered and usable. Each global is one-shot, so
+ * neither can change until it is disabled. Reset by `shutdownTelemetry`.
+ */
+let otelApiCheckSettled = false;
+
+/**
  * The version of `@opentelemetry/api` that holds the OTel registry, when this
  * SDK's copy cannot use what it holds; `undefined` when it can.
  *
@@ -277,6 +284,7 @@ export async function waitForTelemetry(timeoutMs = 5000): Promise<void> {
 export async function shutdownTelemetry(): Promise<void> {
   resetEsmExternalizationWarning();
   warnedAboutUnreadableOtelApi = false;
+  otelApiCheckSettled = false;
   // Counted even with no provider yet: see `telemetryTeardowns`.
   telemetryTeardowns++;
   const provider = tracerProvider;
@@ -770,8 +778,14 @@ export async function fetchVariation(
   }
   // `setupTelemetry` can only check the globals that exist when it runs. Checked again here, ahead
   // of the spans this evaluation leads to, so a library that registers its tracing later is
-  // reported too. After the first warning this returns without reading the registry.
-  if (!warnedAboutUnreadableOtelApi) warnIfOtelApiUnreadable(tracerProvider ? ownedOtelGlobals : undefined);
+  // reported too, until the check settles (see `otelApiCheckSettled`).
+  if (!otelApiCheckSettled) {
+    // biome-ignore lint/suspicious/noExplicitAny: the registry is an untyped, process-global object
+    const registry = (globalThis as any)[OTEL_API_REGISTRY];
+    otelApiCheckSettled =
+      warnIfOtelApiUnreadable(tracerProvider ? ownedOtelGlobals : undefined) ||
+      (registry?.trace != null && registry?.context != null);
+  }
   const client = getClient() as DetailClient;
   if (withReason && client.variationDetail) {
     return client.variationDetail(key, userContext, { enabled: false });
