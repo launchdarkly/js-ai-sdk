@@ -4,7 +4,8 @@
 
 LiteLLM messages integration for `@launchdarkly/ai-server`. It uses the OpenAI
 chat-completions client while requiring a user-owned OpenAI-compatible LiteLLM
-proxy. Evaluated LaunchDarkly model names are passed through unchanged.
+proxy. Evaluated LaunchDarkly model names are passed through unchanged, except that a Bedrock model
+gets the variation's `model.region` prefix (see below).
 
 ## Installation
 
@@ -45,6 +46,13 @@ It reads the optional proxy credential from `LITELLM_API_KEY`; an unauthenticate
 proxy needs no key. Internally, unauthenticated proxies receive a non-secret
 placeholder rather than an unrelated provider credential. Explicit `baseURL`
 and `apiKey` options override the environment.
+
+`maxRetries` sets how many times the client the handler builds retries a failed request (a
+rate limit, a timeout, a 5xx); omit it to keep the client's default of 2. It cannot be combined
+with `client` or `clientFactory`: set the retry count on that client instead.
+
+For a Bedrock model, the variation's `model.region` (`us`, `global`, ...) is added once as a
+prefix on the Bedrock model id; an id that already has a known prefix, and an ARN, are sent unchanged.
 
 Because this is a wildcard messages handler, do not register it together with
 another `['*', 'messages']` handler such as LangChain in the same registry.
