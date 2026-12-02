@@ -732,6 +732,35 @@ describe('shadow events and spans', () => {
     expect(b.calls[0].variables[NO_FEATURE_FLAG_EVENT_KEY]).toBe(true);
   });
 
+  it('keeps the environment ID on the shadow root span', async () => {
+    const client = makeClient(variationA());
+    (client as unknown as Record<string, unknown>)._featureStore = {
+      getInitMetaData: () => ({ environmentId: 'env-123' }),
+    };
+    const { a, b } = await invoke(client);
+    const primarySpan = { setAttribute: vi.fn(), addEvent: vi.fn() };
+    const shadowSpan = { setAttribute: vi.fn(), addEvent: vi.fn() };
+    setLdSpanAttributes(primarySpan as never, a.calls[0].variables as Record<string, unknown>);
+    setLdSpanAttributes(shadowSpan as never, b.calls[0].variables as Record<string, unknown>);
+    expect(primarySpan.setAttribute).toHaveBeenCalledWith('launchdarkly.environment.id', 'env-123');
+    expect(primarySpan.addEvent).toHaveBeenCalledWith(
+      'feature_flag',
+      expect.objectContaining({ 'feature_flag.set.id': 'env-123' }),
+    );
+    expect(shadowSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.environment.id', 'env-123');
+    expect(shadowSpan.addEvent).not.toHaveBeenCalled();
+  });
+
+  it('omits the environment ID on both root spans when it is unknown', async () => {
+    const { a, b } = await invoke(makeClient(variationA()));
+    for (const call of [a.calls[0], b.calls[0]]) {
+      const span = { setAttribute: vi.fn(), addEvent: vi.fn() };
+      setLdSpanAttributes(span as never, call.variables as Record<string, unknown>);
+      expect(span.setAttribute.mock.calls.map((c) => c[0])).not.toContain('launchdarkly.environment.id');
+      for (const event of span.addEvent.mock.calls) expect(event[1]).not.toHaveProperty('feature_flag.set.id');
+    }
+  });
+
   it('never skips the feature_flag event from template variables', () => {
     const span = { setAttribute: vi.fn(), addEvent: vi.fn() };
     setLdSpanAttributes(span as never, {
