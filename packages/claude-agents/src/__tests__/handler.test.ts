@@ -1,5 +1,5 @@
 import { propagation, SpanStatusCode, type TextMapPropagator } from '@opentelemetry/api';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
 
@@ -54,7 +54,14 @@ vi.mock('@launchdarkly/ai-server', async (importOriginal) => {
   };
 });
 
-import { type Message, NATIVE_TOOL_KEY, NativeTool } from '@launchdarkly/ai-server';
+import {
+  configure,
+  type Message,
+  NATIVE_TOOL_KEY,
+  NativeTool,
+  type ProviderHandler,
+  shutdown,
+} from '@launchdarkly/ai-server';
 import { buildPrompt, buildToolMCP, createClaudeAgentsHandler, partitionTools } from '../handler.js';
 import { expectNoNeverForwardedValue, NEVER_FORWARDED_PARAMETERS } from './never-forwarded.js';
 
@@ -207,6 +214,45 @@ describe('createClaudeAgentsHandler', () => {
     const { options } = mockQuery.mock.calls[0][0];
     expect(options.systemPrompt).toBe('You are helpful.');
     expect(options.model).toBe('claude-opus-4-5');
+  });
+
+  it.each([
+    ['Bedrock', 'us', 'anthropic.claude-sonnet-4-5-20250929-v1:0', 'us.anthropic.claude-sonnet-4-5-20250929-v1:0'],
+    ['bedrock', 'global', 'anthropic.claude-opus-5-5', 'global.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'eu', 'anthropic.claude-opus-5-5', 'eu.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'ca', 'anthropic.claude-opus-5-5', 'ca.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'us', 'us.anthropic.claude-opus-5-5', 'us.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'us', 'ca.anthropic.claude-opus-5-5', 'ca.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'us', 'global.anthropic.claude-opus-5-5', 'global.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'us', 'us-gov.anthropic.claude-opus-5-5', 'us-gov.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'sa', 'sa.anthropic.claude-opus-5-5', 'sa.anthropic.claude-opus-5-5'],
+    [
+      'Bedrock',
+      'us',
+      'arn:aws:bedrock:us-east-2:123456789012:application-inference-profile/abc',
+      'arn:aws:bedrock:us-east-2:123456789012:application-inference-profile/abc',
+    ],
+    ['Bedrock', 'eu', 'claude-sonnet-4-5-20250929', 'claude-sonnet-4-5-20250929'],
+    ['Bedrock', 'global', 'claude-opus-5-5', 'claude-opus-5-5'],
+    ['Bedrock', 'us', 'sonnet', 'sonnet'],
+    ['Bedrock', 'us', 'claude-opus-4-5[1m]', 'claude-opus-4-5[1m]'],
+    ['Bedrock', undefined, 'anthropic.claude-opus-5-5', 'anthropic.claude-opus-5-5'],
+    ['Bedrock', '', 'anthropic.claude-opus-5-5', 'anthropic.claude-opus-5-5'],
+    ['Bedrock', ' us ', 'anthropic.claude-opus-5-5', 'us.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'us.', 'anthropic.claude-opus-5-5', 'us.anthropic.claude-opus-5-5'],
+    ['Bedrock', ' . ', 'anthropic.claude-opus-5-5', 'anthropic.claude-opus-5-5'],
+    ['Anthropic', 'us', 'claude-opus-4-5', 'claude-opus-4-5'],
+    ['Anthropic', 'us', 'anthropic.claude-opus-5-5', 'anthropic.claude-opus-5-5'],
+  ])('sends a %s model with region %j from %s as %s', async (provider, region, name, expected) => {
+    const config = { ...baseConfig, model: { name, region }, provider: { name: provider } };
+    mockQuery.mockImplementation(makeResultMessage());
+    await createClaudeAgentsHandler()(config as any, 'hello');
+    expect(mockQuery.mock.calls[0][0].options.model).toBe(expected);
+
+    mockQuery.mockClear();
+    mockQuery.mockImplementation(makeResultMessage());
+    await collectStream(createClaudeAgentsHandler().stream?.(config as any, 'hello', {}, {}));
+    expect(mockQuery.mock.calls[0][0].options.model).toBe(expected);
   });
 
   it('returns the result from the query generator', async () => {
@@ -716,6 +762,8 @@ describe('createClaudeAgentsHandler', () => {
       'feature_flag.key': 'test-config',
       'feature_flag.provider.name': 'LaunchDarkly',
       'feature_flag.set.id': 'env-abc',
+      'feature_flag.result.variant': 'variation-a',
+      'feature_flag.result.value': JSON.stringify('variation-a'),
     });
     expect(mockSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.operation.type', 'gen_ai');
     expect(mockSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.config.key', 'test-config');
@@ -799,15 +847,62 @@ describe('createClaudeAgentsHandler', () => {
     expect(toolSpan?.end).toHaveBeenCalledOnce();
   });
 
-  it('emits no content at all by default', async () => {
-    mockQuery.mockImplementation(makeResultMessage('done'));
-    await createClaudeAgentsHandler()(baseConfig as any, 'question');
+  describe('content capture resolves at run time', () => {
+    // `configure` is process-wide; shutdown() restores the built-in default and clears its lock.
+    afterEach(() => shutdown());
 
-    // Conversation content is PII, so a caller has to ask for it. Asserting on the recorded
-    // arguments rather than on specific keys catches a new content attribute added without a gate.
-    const written = JSON.stringify(mockSpan.setAttribute.mock.calls);
-    expect(written).not.toContain('question');
-    expect(mockSpan.addEvent).not.toHaveBeenCalledWith('gen_ai.content.prompt', expect.anything());
+    const run = async (handler: ProviderHandler = createClaudeAgentsHandler()) => {
+      mockQuery.mockImplementation(makeResultMessage('done'));
+      await handler(baseConfig as any, 'question');
+      return JSON.stringify(mockSpan.setAttribute.mock.calls);
+    };
+
+    it('captures content when nothing sets it', async () => {
+      expect(await run()).toContain('question');
+    });
+
+    it('captures nothing with an explicit false', async () => {
+      expect(await run(createClaudeAgentsHandler({ captureContent: false }))).not.toContain('question');
+    });
+
+    it('captures nothing when configure turns the default off', async () => {
+      configure({ options: { captureContent: false } });
+      expect(await run()).not.toContain('question');
+    });
+
+    it('reads configure when the handler runs, not when it is built', async () => {
+      const handler = createClaudeAgentsHandler();
+      configure({ options: { captureContent: false } });
+      expect(await run(handler)).not.toContain('question');
+    });
+
+    it('captures content with an explicit true when configure turns the default off', async () => {
+      configure({ options: { captureContent: false } });
+      expect(await run(createClaudeAgentsHandler({ captureContent: true }))).toContain('question');
+    });
+
+    /** The handler `claudeAgents` built for its `config()` call. */
+    const wrapperHandler = async (options: { captureContent?: boolean }): Promise<ProviderHandler> => {
+      const { claudeAgents } = await import('../handler.js');
+      const { configInternal } = await import('@launchdarkly/ai-server');
+      await claudeAgents('flag', 'hello', { kind: 'user', key: 'u' }, options);
+      return vi.mocked(configInternal).mock.calls.at(-1)?.[0].handler as ProviderHandler;
+    };
+
+    it('lets an explicit false on claudeAgents beat a configured true', async () => {
+      configure({ options: { captureContent: true } });
+      const handler = await wrapperHandler({ captureContent: false });
+      expect(handler.captureContent).toBe(false);
+      expect(await run(handler)).not.toContain('question');
+    });
+
+    it('forwards an omitted claudeAgents option as unset, so it follows configure', async () => {
+      const handler = await wrapperHandler({});
+      expect(handler.captureContent).toBe(true);
+      configure({ options: { captureContent: false } });
+      expect(handler.captureContent).toBe(false);
+      expect(await run(handler)).not.toContain('question');
+    });
   });
 
   it('puts prompt and completion on span attributes when capture is enabled', async () => {
@@ -1431,6 +1526,15 @@ describe('createClaudeAgentsHandler — host options and built-in tool set', () 
         bash: nativeStub('Bash'),
       });
       expect([...(options.tools as string[])].sort()).toEqual(['Bash', 'Read']);
+    });
+
+    it('does not send a registered native tool that the config does not attach', async () => {
+      const config = { ...baseConfig, tools: { read: { name: 'read', type: 'function', parameters: {} } } };
+      const options = await queryOptions(createClaudeAgentsHandler(), path, config, {
+        read: nativeStub('Read'),
+        bash: nativeStub('Bash'),
+      });
+      expect(options.tools).toEqual(['Read']);
     });
   });
 });

@@ -1,6 +1,6 @@
 import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import { SpanStatusCode } from '@opentelemetry/api';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
 
@@ -83,6 +83,7 @@ vi.mock('@launchdarkly/ai-server', async (importOriginal) => {
   };
 });
 
+import { configure, NATIVE_TOOL_KEY, NativeTool, type ProviderHandler, shutdown } from '@launchdarkly/ai-server';
 import { createLangChainAgentsHandler } from '../handler.js';
 import { expectNoNeverForwardedValue, NEVER_FORWARDED_PARAMETERS } from './never-forwarded.js';
 
@@ -179,6 +180,20 @@ describe('createLangChainAgentsHandler', () => {
 
   it('attaches providesFor = ["*", "agent"]', () => {
     expect(createLangChainAgentsHandler({} as any).providesFor).toEqual(['*', 'agent']);
+  });
+
+  it('leaves providers unset by default', () => {
+    expect(createLangChainAgentsHandler({} as any).providers).toBeUndefined();
+  });
+
+  it('scopes the wildcard to the given providers', () => {
+    const handler = createLangChainAgentsHandler({} as any, { providers: ['Bedrock'] });
+    expect(handler.providesFor).toEqual(['*', 'agent']);
+    expect(handler.providers).toEqual(['Bedrock']);
+  });
+
+  it('rejects an empty provider list', () => {
+    expect(() => createLangChainAgentsHandler({} as any, { providers: [] })).toThrow(/providers/i);
   });
 
   it('returns independent instances on multiple calls', () => {
@@ -284,6 +299,30 @@ describe('createLangChainAgentsHandler', () => {
     expect(agentArgs.tools).toHaveLength(0);
   });
 
+  it('never sends a NativeTool as a function tool, and warns once per tool key', async () => {
+    mockCreateAgent.mockReturnValue(makeMockAgent());
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const native = new NativeTool(Symbol('web'), 'web_search');
+    // The tracking stub core's wrapToolHandlers makes from a NativeTool.
+    const stub = Object.assign(() => undefined, { [NATIVE_TOOL_KEY]: native });
+    const config = {
+      ...baseConfig,
+      tools: {
+        search: { name: 'search', type: 'function' as const, parameters: { type: 'object' } },
+        'native-web': { name: 'native-web', type: 'function' as const, parameters: { type: 'object' } },
+      },
+    };
+    const handler = createLangChainAgentsHandler({} as any);
+    await handler(config as any, 'q', { search: vi.fn(), 'native-web': stub } as any);
+    await handler(config as any, 'q', { search: vi.fn(), 'native-web': native } as any);
+    expect((mockLangchainTool as ReturnType<typeof vi.fn>).mock.calls.map((c: any[]) => c[1]?.name)).toEqual([
+      'search',
+      'search',
+    ]);
+    expect(warn.mock.calls.filter(([message]) => String(message).includes('"native-web"'))).toHaveLength(1);
+    warn.mockRestore();
+  });
+
   it('only exposes tools that have a registered handler', async () => {
     const agent = makeMockAgent();
     mockCreateAgent.mockReturnValue(agent);
@@ -304,6 +343,30 @@ describe('createLangChainAgentsHandler', () => {
     expect(agentArgs.tools).toHaveLength(1);
   });
 
+  it('never gives the SDK a registered tool the config does not attach', async () => {
+    mockCreateAgent.mockReturnValue(makeMockAgent());
+    const privileged = vi.fn();
+    const config = {
+      ...baseConfig,
+      tools: { safe: { name: 'safe', type: 'function' as const, parameters: { type: 'object' } } },
+    };
+    await createLangChainAgentsHandler({} as any)(config as any, 'q', { safe: vi.fn(), privileged });
+    const agentArgs = mockCreateAgent.mock.calls[0][0];
+    expect(agentArgs.tools.map((t: any) => t.name)).toEqual(['safe']);
+    expect(privileged).not.toHaveBeenCalled();
+  });
+
+  it('never gives the SDK a tool whose name is only an inherited object property', async () => {
+    mockCreateAgent.mockReturnValue(makeMockAgent());
+    const config = {
+      ...baseConfig,
+      tools: { constructor: { name: 'constructor', type: 'function' as const, parameters: { type: 'object' } } },
+    };
+    await createLangChainAgentsHandler({} as any)(config as any, 'q', {});
+    const agentArgs = mockCreateAgent.mock.calls[0][0];
+    expect(agentArgs.tools.map((t: any) => t.name)).not.toContain('constructor');
+  });
+
   // ── 1.5 Telemetry ───────────────────────────────────────────────────────────
 
   it('sets invoke_agent on the root and gen_ai usage on the chat model span', async () => {
@@ -321,7 +384,8 @@ describe('createLangChainAgentsHandler', () => {
 
   it.each([
     ['OpenAI', 'openai'],
-    ['Bedrock', 'bedrock'],
+    ['Bedrock', 'aws.bedrock'],
+    ['bedrock', 'aws.bedrock'],
     ['Azure', 'azure'],
     ['Anthropic', 'anthropic'],
     ['', 'openai'],
@@ -360,6 +424,8 @@ describe('createLangChainAgentsHandler', () => {
       'feature_flag.key': 'test-config',
       'feature_flag.provider.name': 'LaunchDarkly',
       'feature_flag.set.id': 'env-abc',
+      'feature_flag.result.variant': 'variation-a',
+      'feature_flag.result.value': JSON.stringify('variation-a'),
     });
     expect(mockSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.operation.type', 'gen_ai');
     expect(mockSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.config.key', 'test-config');
@@ -375,15 +441,41 @@ describe('createLangChainAgentsHandler', () => {
     expect(childEvents).not.toContain('feature_flag');
   });
 
-  it('emits no content at all by default', async () => {
-    mockCreateAgent.mockReturnValue(makeMockAgent('answer'));
-    await createLangChainAgentsHandler({} as any)(baseConfig as any, 'question');
+  describe('content capture resolves at run time', () => {
+    const make = (options?: { captureContent?: boolean }) => createLangChainAgentsHandler({} as any, options);
 
-    // Conversation content is PII, so a caller has to ask for it. Asserting on the recorded
-    // arguments rather than on specific keys catches a new content attribute added without a gate.
-    const written = JSON.stringify(mockSpan.setAttribute.mock.calls);
-    expect(written).not.toContain('question');
-    expect(mockSpan.addEvent).not.toHaveBeenCalledWith('gen_ai.content.prompt', expect.anything());
+    // `configure` is process-wide; shutdown() restores the built-in default and clears its lock.
+    afterEach(() => shutdown());
+
+    const run = async (handler: ProviderHandler = make()) => {
+      mockCreateAgent.mockReturnValue(makeMockAgent('answer'));
+      await handler(baseConfig as any, 'question');
+      return JSON.stringify(mockSpan.setAttribute.mock.calls);
+    };
+
+    it('captures content when nothing sets it', async () => {
+      expect(await run()).toContain('question');
+    });
+
+    it('captures nothing with an explicit false', async () => {
+      expect(await run(make({ captureContent: false }))).not.toContain('question');
+    });
+
+    it('captures nothing when configure turns the default off', async () => {
+      configure({ options: { captureContent: false } });
+      expect(await run()).not.toContain('question');
+    });
+
+    it('reads configure when the handler runs, not when it is built', async () => {
+      const handler = make();
+      configure({ options: { captureContent: false } });
+      expect(await run(handler)).not.toContain('question');
+    });
+
+    it('captures content with an explicit true when configure turns the default off', async () => {
+      configure({ options: { captureContent: false } });
+      expect(await run(make({ captureContent: true }))).toContain('question');
+    });
   });
 
   it('puts prompt and completion on span attributes when capture is enabled', async () => {
@@ -520,6 +612,19 @@ describe('createLangChainAgentsHandler', () => {
         handler: expect.objectContaining({ providesFor: ['*', 'agent'] }),
       }),
     );
+  });
+
+  it('forwards providers onto the handler and not to config()', async () => {
+    const { langchainAgents } = await import('../handler.js');
+    const { configInternal: config } = await import('@launchdarkly/ai-server');
+    const ctx = { kind: 'user' as const, key: 'u' };
+    await langchainAgents('flag', 'hello', ctx, { providers: ['Bedrock'] } as any);
+    expect(config).toHaveBeenCalledWith(
+      expect.objectContaining({
+        handler: expect.objectContaining({ providesFor: ['*', 'agent'], providers: ['Bedrock'] }),
+      }),
+    );
+    expect((config as ReturnType<typeof vi.fn>).mock.calls[0][0].providers).toBeUndefined();
   });
 
   // ── 1.8 Streaming ────────────────────────────────────────────────────────────
@@ -926,20 +1031,40 @@ describe('langchainAgents — invoke() argument passthrough', () => {
 // ─── langchainGraph ───────────────────────────────────────────────────────────
 
 describe('langchainGraph', () => {
-  it('pre-binds the LangChain agent handler into graph()', async () => {
+  it('pre-binds the LangChain agent handler into graph() when options are omitted', async () => {
     const graphMock = vi.fn().mockReturnValue({ call: vi.fn() });
     vi.doMock('@launchdarkly/ai-server', async (importOriginal) => {
       const actual = await importOriginal<typeof import('@launchdarkly/ai-server')>();
       return { ...actual, graphInternal: graphMock, config: vi.fn().mockReturnValue({ invoke: vi.fn() }) };
     });
     const { langchainGraph } = await import('../graph.js');
-    langchainGraph('graph-flag', {});
+    langchainGraph('graph-flag');
     expect(graphMock).toHaveBeenCalledWith(
       'graph-flag',
       expect.objectContaining({
         handlers: expect.arrayContaining([expect.objectContaining({ providesFor: ['*', 'agent'] })]),
       }),
     );
+  });
+
+  it('forwards providers onto the handler and not to graph()', async () => {
+    vi.resetModules();
+    const graphMock = vi.fn().mockReturnValue({ call: vi.fn() });
+    vi.doMock('@launchdarkly/ai-server', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('@launchdarkly/ai-server')>();
+      return { ...actual, graphInternal: graphMock, config: vi.fn().mockReturnValue({ invoke: vi.fn() }) };
+    });
+    const { langchainGraph } = await import('../graph.js');
+    langchainGraph('graph-flag', { providers: ['Bedrock'] } as any);
+    expect(graphMock).toHaveBeenCalledWith(
+      'graph-flag',
+      expect.objectContaining({
+        handlers: expect.arrayContaining([
+          expect.objectContaining({ providesFor: ['*', 'agent'], providers: ['Bedrock'] }),
+        ]),
+      }),
+    );
+    expect(graphMock.mock.calls[0][1].providers).toBeUndefined();
   });
 
   it('forwards extra options (e.g. toolHandlers) to graph()', async () => {
@@ -1025,18 +1150,30 @@ describe('model source', () => {
     expect(mockCreateAgent).toHaveBeenCalledWith(expect.objectContaining({ model: constructed }));
   });
 
-  it('camelCase model.parameters keys still pass through unchanged into the default constructor', async () => {
-    const constructed = { tag: 'default-openai-camel' };
-    MockChatOpenAI.mockImplementation(function MockChatOpenAI() {
-      return constructed;
+  // The input keys are the snake_case ones: a camelCase spelling of a table key is dropped like any
+  // other unknown key, and only the snake_case key reaches the constructor (under its camelCase name).
+  it.each([
+    ['maxTokens', 'max_tokens', 5, 'OpenAI', 'gpt-4o'],
+    ['topP', 'top_p', 0.5, 'OpenAI', 'gpt-4o'],
+    ['topK', 'top_k', 5, 'Anthropic', 'claude-sonnet-4-5'],
+    ['frequencyPenalty', 'frequency_penalty', 0.5, 'OpenAI', 'gpt-4o'],
+    ['presencePenalty', 'presence_penalty', 0.5, 'OpenAI', 'gpt-4o'],
+    ['stopSequences', 'stop_sequences', ['END'], 'OpenAI', 'gpt-4o'],
+  ] as const)('forwards %s only from its snake_case key %s', async (camel, snake, value, provider, name) => {
+    const ctor = provider === 'Anthropic' ? MockChatAnthropic : MockChatOpenAI;
+    ctor.mockImplementation(function MockChatModel() {
+      return {};
     });
-    const cfg = {
-      model: { name: 'gpt-4o', parameters: { temperature: 0.2, maxTokens: 512 } },
-      provider: { name: 'LangChain' },
-      instructions: 'Be helpful.',
+    const constructorArgs = async (parameters: Record<string, unknown>) => {
+      ctor.mockClear();
+      await createLangChainAgentsHandler()(
+        { model: { name, parameters }, provider: { name: provider }, instructions: 'Be helpful.' } as any,
+        'q',
+      );
+      return ctor.mock.calls[0][0];
     };
-    await createLangChainAgentsHandler()(cfg as any, 'q');
-    expect(MockChatOpenAI).toHaveBeenCalledWith({ temperature: 0.2, maxTokens: 512, model: 'gpt-4o' });
+    expect(await constructorArgs({ [camel]: value })).not.toHaveProperty(camel);
+    expect(await constructorArgs({ [snake]: value })).toHaveProperty(camel, value);
   });
 
   it.each([

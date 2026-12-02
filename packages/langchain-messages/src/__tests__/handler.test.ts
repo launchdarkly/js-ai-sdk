@@ -1,6 +1,6 @@
 import { AIMessage } from '@langchain/core/messages';
 import { SpanStatusCode } from '@opentelemetry/api';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
 
@@ -73,6 +73,7 @@ vi.mock('@langchain/aws', () => ({
 import { ChatAnthropic } from '@langchain/anthropic';
 import { ChatBedrockConverse } from '@langchain/aws';
 import { ChatOpenAI } from '@langchain/openai';
+import { configure, NATIVE_TOOL_KEY, NativeTool, type ProviderHandler, shutdown } from '@launchdarkly/ai-server';
 import { createLangChainMessagesHandler } from '../handler.js';
 import { expectNoNeverForwardedValue, NEVER_FORWARDED_PARAMETERS } from './never-forwarded.js';
 
@@ -122,6 +123,20 @@ describe('createLangChainMessagesHandler', () => {
 
   it('attaches providesFor = ["*", "messages"]', () => {
     expect(createLangChainMessagesHandler(makeMockLLM() as any).providesFor).toEqual(['*', 'messages']);
+  });
+
+  it('leaves providers unset by default', () => {
+    expect(createLangChainMessagesHandler(makeMockLLM() as any).providers).toBeUndefined();
+  });
+
+  it('scopes the wildcard to the given providers', () => {
+    const handler = createLangChainMessagesHandler(makeMockLLM() as any, { providers: ['Bedrock', 'Anthropic'] });
+    expect(handler.providesFor).toEqual(['*', 'messages']);
+    expect(handler.providers).toEqual(['Bedrock', 'Anthropic']);
+  });
+
+  it('rejects an empty provider list', () => {
+    expect(() => createLangChainMessagesHandler(makeMockLLM() as any, { providers: [] })).toThrow(/providers/i);
   });
 
   it('returns independent instances on multiple calls', () => {
@@ -286,6 +301,30 @@ describe('createLangChainMessagesHandler', () => {
     expect(llm.bindTools).toHaveBeenCalledWith(
       expect.arrayContaining([expect.objectContaining({ function: expect.objectContaining({ name: 'search' }) })]),
     );
+  });
+
+  it('never sends a NativeTool as a function tool, and warns once per tool key', async () => {
+    const llm = makeMockLLM();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const native = new NativeTool(Symbol('web'), 'web_search');
+    // The tracking stub core's wrapToolHandlers makes from a NativeTool.
+    const stub = Object.assign(() => undefined, { [NATIVE_TOOL_KEY]: native });
+    const config = {
+      ...baseConfig,
+      tools: {
+        search: { name: 'search', type: 'function' as const, parameters: { type: 'object' } },
+        'native-web': { name: 'native-web', type: 'function' as const, parameters: { type: 'object' } },
+      },
+    };
+    const handler = createLangChainMessagesHandler(llm as any);
+    await handler(config as any, 'q', { search: vi.fn(), 'native-web': stub } as any);
+    await handler(config as any, 'q', { search: vi.fn(), 'native-web': native } as any);
+    expect(llm.bindTools.mock.calls.flatMap(([tools]: any[]) => tools.map((t: any) => t.function.name))).toEqual([
+      'search',
+      'search',
+    ]);
+    expect(warn.mock.calls.filter(([message]) => String(message).includes('"native-web"'))).toHaveLength(1);
+    warn.mockRestore();
   });
 
   it('does not call bindTools when config.tools is absent', async () => {
@@ -532,7 +571,8 @@ describe('createLangChainMessagesHandler', () => {
 
   it.each([
     ['OpenAI', 'openai'],
-    ['Bedrock', 'bedrock'],
+    ['Bedrock', 'aws.bedrock'],
+    ['bedrock', 'aws.bedrock'],
     ['Azure', 'azure'],
     ['Anthropic', 'anthropic'],
     ['', 'openai'],
@@ -543,15 +583,41 @@ describe('createLangChainMessagesHandler', () => {
     expect(mockSpan.setAttribute).toHaveBeenCalledWith('gen_ai.system', 'langchain');
   });
 
-  it('emits no content at all by default', async () => {
-    const llm = makeMockLLM('answer');
-    await createLangChainMessagesHandler(llm as any)(baseConfig as any, 'question');
+  describe('content capture resolves at run time', () => {
+    const make = (options?: { captureContent?: boolean }) =>
+      createLangChainMessagesHandler(makeMockLLM('answer') as any, options);
 
-    // Conversation content is PII, so a caller has to ask for it. Asserting on the recorded
-    // arguments rather than on specific keys catches a new content attribute added without a gate.
-    const written = JSON.stringify(mockSpan.setAttribute.mock.calls);
-    expect(written).not.toContain('question');
-    expect(mockSpan.addEvent).not.toHaveBeenCalledWith('gen_ai.content.prompt', expect.anything());
+    // `configure` is process-wide; shutdown() restores the built-in default and clears its lock.
+    afterEach(() => shutdown());
+
+    const run = async (handler: ProviderHandler = make()) => {
+      await handler(baseConfig as any, 'question');
+      return JSON.stringify(mockSpan.setAttribute.mock.calls);
+    };
+
+    it('captures content when nothing sets it', async () => {
+      expect(await run()).toContain('question');
+    });
+
+    it('captures nothing with an explicit false', async () => {
+      expect(await run(make({ captureContent: false }))).not.toContain('question');
+    });
+
+    it('captures nothing when configure turns the default off', async () => {
+      configure({ options: { captureContent: false } });
+      expect(await run()).not.toContain('question');
+    });
+
+    it('reads configure when the handler runs, not when it is built', async () => {
+      const handler = make();
+      configure({ options: { captureContent: false } });
+      expect(await run(handler)).not.toContain('question');
+    });
+
+    it('captures content with an explicit true when configure turns the default off', async () => {
+      configure({ options: { captureContent: false } });
+      expect(await run(make({ captureContent: true }))).toContain('question');
+    });
   });
 
   it('puts prompt and completion on span attributes when capture is enabled', async () => {
@@ -591,6 +657,8 @@ describe('createLangChainMessagesHandler', () => {
       'feature_flag.key': 'test-config',
       'feature_flag.provider.name': 'LaunchDarkly',
       'feature_flag.set.id': 'env-abc',
+      'feature_flag.result.variant': 'variation-a',
+      'feature_flag.result.value': JSON.stringify('variation-a'),
     });
     expect(mockSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.operation.type', 'gen_ai');
     expect(mockSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.config.key', 'test-config');
@@ -746,6 +814,20 @@ describe('createLangChainMessagesHandler', () => {
       }),
     );
     expect(mockInvoke).toHaveBeenCalledWith('hello', ctx, undefined);
+  });
+
+  it('forwards providers onto the handler and not to config()', async () => {
+    const { langchainMessages } = await import('../handler.js');
+    const { configInternal: config } = await import('@launchdarkly/ai-server');
+    const ctx = { kind: 'user' as const, key: 'u' };
+    (config as any).mockReturnValue({ invoke: vi.fn().mockResolvedValue({ response: 'ok', usage: {} }) });
+    await langchainMessages('flag', 'hello', ctx, { providers: ['Bedrock'] } as any);
+    expect(config).toHaveBeenCalledWith(
+      expect.objectContaining({
+        handler: expect.objectContaining({ providesFor: ['*', 'messages'], providers: ['Bedrock'] }),
+      }),
+    );
+    expect((config as any).mock.calls[0][0].providers).toBeUndefined();
   });
 
   // ── 1.8 Streaming ────────────────────────────────────────────────────────────
@@ -1032,6 +1114,27 @@ describe('createLangChainMessagesHandler', () => {
     ).rejects.toThrow(/dangerous/);
     expect(dangerous).not.toHaveBeenCalled();
     expect(stream).toHaveBeenCalledOnce();
+  });
+
+  it('rejects a tool registered nowhere during streaming', async () => {
+    const stream = vi.fn().mockReturnValue(
+      (async function* () {
+        yield new AIMessage({
+          content: '',
+          tool_calls: [{ name: 'unknownTool', args: {}, id: 'tc1' }],
+          usage_metadata: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+        });
+      })(),
+    );
+    const llm = { invoke: vi.fn(), stream, bindTools: vi.fn().mockReturnThis() };
+    const config = {
+      ...baseConfig,
+      tools: { safe: { name: 'safe', type: 'function' as const, parameters: {} } },
+    };
+
+    await expect(
+      collectStream(createLangChainMessagesHandler(llm as any).stream?.(config as any, 'q', { safe: vi.fn() }, {})),
+    ).rejects.toThrow(/unknownTool/);
   });
 
   it('rejects a returned tool during streaming when the active config has no tools', async () => {
@@ -1440,16 +1543,30 @@ describe('model source', () => {
     });
   });
 
-  it('camelCase model.parameters keys still pass through unchanged into the default constructor', async () => {
-    vi.mocked(ChatOpenAI).mockImplementation(function MockChatOpenAI() {
-      return makeMockLLM('default-openai') as any;
-    });
-    const cfg = {
-      ...baseConfig,
-      model: { name: 'gpt-4o', parameters: { temperature: 0.2, maxTokens: 512 } },
+  // The input keys are the snake_case ones: a camelCase spelling of a table key is dropped like any
+  // other unknown key, and only the snake_case key reaches the constructor (under its camelCase name).
+  it.each([
+    ['maxTokens', 'max_tokens', 5, 'OpenAI', 'gpt-4o'],
+    ['topP', 'top_p', 0.5, 'OpenAI', 'gpt-4o'],
+    ['topK', 'top_k', 5, 'Anthropic', 'claude-sonnet-4-5'],
+    ['frequencyPenalty', 'frequency_penalty', 0.5, 'OpenAI', 'gpt-4o'],
+    ['presencePenalty', 'presence_penalty', 0.5, 'OpenAI', 'gpt-4o'],
+    ['stopSequences', 'stop_sequences', ['END'], 'OpenAI', 'gpt-4o'],
+  ] as const)('forwards %s only from its snake_case key %s', async (camel, snake, value, provider, name) => {
+    const ctor = provider === 'Anthropic' ? ChatAnthropic : ChatOpenAI;
+    vi.mocked(ctor).mockImplementation(function MockChatModel() {
+      return makeMockLLM('default') as any;
+    } as any);
+    const constructorArgs = async (parameters: Record<string, unknown>) => {
+      vi.mocked(ctor).mockClear();
+      await createLangChainMessagesHandler()(
+        { ...baseConfig, provider: { name: provider }, model: { name, parameters } } as any,
+        'q',
+      );
+      return vi.mocked(ctor).mock.calls[0][0];
     };
-    await createLangChainMessagesHandler()(cfg as any, 'q');
-    expect(ChatOpenAI).toHaveBeenCalledWith({ temperature: 0.2, maxTokens: 512, model: 'gpt-4o' });
+    expect(await constructorArgs({ [camel]: value })).not.toHaveProperty(camel);
+    expect(await constructorArgs({ [snake]: value })).toHaveProperty(camel, value);
   });
 
   it.each([
@@ -1469,6 +1586,40 @@ describe('model source', () => {
     const args = vi.mocked(ctor()).mock.calls.at(-1)![0] as Record<string, unknown>;
     expect(args.temperature).toBe(0.3);
     expectNoNeverForwardedValue(args);
+  });
+
+  it.each([
+    ['OpenAI', 'gpt-4o', () => ChatOpenAI],
+    ['Anthropic', 'claude-sonnet-4-5', () => ChatAnthropic],
+    ['Bedrock', 'anthropic.claude-sonnet-4-5', () => ChatBedrockConverse],
+  ] as const)('passes the same settings to the default %s constructor on invoke and stream', async (provider, name, ctor) => {
+    vi.mocked(ctor()).mockClear();
+    vi.mocked(ctor()).mockImplementation(function MockChatModel() {
+      return {
+        ...makeMockLLM('default'),
+        stream: vi.fn().mockReturnValue(
+          (async function* () {
+            yield new AIMessage({ content: 'streamed' });
+          })(),
+        ),
+      } as any;
+    } as any);
+    const cfg = {
+      ...baseConfig,
+      provider: { name: provider },
+      model: { name, parameters: { ...NEVER_FORWARDED_PARAMETERS, temperature: 0.3 } },
+    };
+    await createLangChainMessagesHandler()(cfg as any, 'q');
+    for await (const _e of createLangChainMessagesHandler().stream?.(cfg as any, 'q', {}, {}) ?? []) {
+      // drain
+    }
+    const calls = vi.mocked(ctor()).mock.calls.map(([args]) => args as Record<string, unknown>);
+    expect(calls).toHaveLength(2);
+    for (const args of calls) {
+      expect(args.temperature).toBe(0.3);
+      expectNoNeverForwardedValue(args);
+    }
+    expect(calls[1]).toEqual(calls[0]);
   });
 
   it('spreads model.parameters into the default Anthropic constructor', async () => {

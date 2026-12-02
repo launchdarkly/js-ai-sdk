@@ -15,7 +15,9 @@
  *
  * These spans go to the tracer provider `initClient()` registered. They follow
  * the same content gate as every other span: the handler's explicit
- * `captureContent` when it has one, otherwise off. The
+ * `captureContent` when it has one, otherwise the default from `configure()`,
+ * otherwise on. A plain function has no handler flag, so it follows the
+ * process default. The
  * `$ld:ai:offline-evals:*` events never carry the transcript.
  *
  * Internal: nothing here is exported from an entry point.
@@ -42,6 +44,7 @@ import {
 } from './conversation.js';
 import { errorMessage, isPlainObject } from './evaluations-api.js';
 import { sdkSpanProcessorIsActive } from './lifecycle.js';
+import { captureContentFor } from './sdk-options.js';
 import { renderValue, type TrajectoryCall } from './trajectory.js';
 import type { AiConfigRep, ProviderHandler } from './types.js';
 import {
@@ -63,9 +66,6 @@ export const LD_EVALUATION_RUN_ROW_INDEX = 'launchdarkly.evaluation_run.row_inde
  * under. Changing it re-keys every offline evaluation conversation.
  */
 const EVALUATION_CONVERSATION_NAMESPACE = '6f0c2a4e-3b6d-4d0e-9c1a-2e6b7f8a9d01';
-
-/** Content capture when a handler states no preference. Conversation content is PII, so it is off. */
-const DEFAULT_CAPTURE_CONTENT = false;
 
 /** RFC 9562 UUIDv5: SHA-1 of the namespace bytes and the name, with the version and variant bits set. */
 function uuid5(namespace: string, name: string): string {
@@ -131,9 +131,15 @@ export const SPAN_FLUSH_BOUND = 500;
 /** Ends a span started by this module. */
 export const endSpan = (span: Span, endTime = spanTimestamp()): void => span.end(endTime);
 
-/** Opens the row's root. The caller ends it with {@link endSpan} after the row's criteria. */
+/**
+ * Opens the row's root. The caller ends it with {@link endSpan} after the row's criteria.
+ *
+ * `invoke_workflow` marks it as the run's envelope, so a viewer reads a failed row as a
+ * failed run even when every span under it succeeded.
+ */
 export function startRowSpan(runId: string, rowIndex: number): Span {
   const span = startSpan(ROW_SPAN_NAME, undefined);
+  span.setAttribute('gen_ai.operation.name', 'invoke_workflow');
   span.setAttributes(rowAttributes(runId, rowIndex));
   return span;
 }
@@ -151,9 +157,11 @@ export function finishRowSpan(span: Span, err?: unknown): void {
   span.setStatus({ code: SpanStatusCode.ERROR, message: errorMessage(err) });
 }
 
-/** Content capture for one call: the handler's own setting, otherwise off. */
-export const captureFor = (handler: ProviderHandler | undefined): boolean =>
-  typeof handler?.captureContent === 'boolean' ? handler.captureContent : DEFAULT_CAPTURE_CONTENT;
+/**
+ * Content capture for one call: the handler's explicit setting, otherwise the
+ * configured default, otherwise on. The same gate every handler span uses.
+ */
+export const captureFor = (handler: ProviderHandler | undefined): boolean => captureContentFor(handler);
 
 /** How a handler call ended, timed from just before it was entered to just after it settled. */
 export type CallOutcome = { startedAt: number; endedAt: number; result?: unknown; error?: unknown };
@@ -195,9 +203,11 @@ export async function traceHandlerCall<T>(
   });
 }
 
+/** The configured provider, lower-cased, with Bedrock as its semconv value `aws.bedrock`. */
 const providerName = (config: AiConfigRep): string => {
   const name = (config.provider as { name?: unknown } | undefined)?.name;
-  return typeof name === 'string' ? name.toLowerCase() : '';
+  const provider = typeof name === 'string' ? name.toLowerCase() : '';
+  return provider === 'bedrock' ? 'aws.bedrock' : provider;
 };
 
 const modelName = (config: AiConfigRep): string => {
@@ -378,7 +388,8 @@ export type CriterionOutcome = {
 export function finishCriterionSpan(span: Span, name: string, outcome: CriterionOutcome, capture: boolean): void {
   if (outcome.status === 'COMPLETE' && typeof outcome.score === 'number') {
     const explanation = capture && outcome.reason ? outcome.reason : undefined;
-    recordEvaluationOnSpan(span, { name, score: outcome.score, explanation }, true);
+    // Every criterion scores from 0 to 1, so the event carries that range.
+    recordEvaluationOnSpan(span, { name, score: outcome.score, explanation }, true, [0, 1]);
     span.setStatus({ code: SpanStatusCode.OK });
     return;
   }

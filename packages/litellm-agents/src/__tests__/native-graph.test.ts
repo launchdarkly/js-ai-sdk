@@ -56,7 +56,7 @@ vi.mock('@launchdarkly/ai-server', async (importOriginal) => ({
   getClient: () => ({ track: mockTrack }),
 }));
 
-import type { GraphDefinition, GraphNode } from '@launchdarkly/ai-server';
+import { type GraphDefinition, type GraphNode, NATIVE_TOOL_KEY, NativeTool } from '@launchdarkly/ai-server';
 import { toLiteLLMAgents } from '../native-graph.js';
 import { expectNoNeverForwardedValue, NEVER_FORWARDED_PARAMETERS } from './never-forwarded.js';
 
@@ -134,6 +134,19 @@ describe('toLiteLLMAgents', () => {
     expect(modelArgs).toContainEqual([client, 'gemini/leaf-alias']);
     expect(modelArgs).toContainEqual([client, 'anthropic/root-alias']);
     expect(JSON.stringify(modelArgs)).not.toContain('gpt-');
+  });
+
+  it("prepends each Bedrock node's cross-region prefix to its model id", async () => {
+    const definition = graphDefinition();
+    const root = definition.root as unknown as ReturnType<typeof node>;
+    Object.assign(root.config, {
+      model: { name: 'bedrock/anthropic.claude-opus-5-5', region: 'global' },
+      provider: { name: 'Bedrock' },
+    });
+    const client = { marker: 'proxy' };
+    await toLiteLLMAgents(Promise.resolve(definition), { client: client as never }).invoke('q');
+    expect(modelArgs).toContainEqual([client, 'bedrock/global.anthropic.claude-opus-5-5']);
+    expect(modelArgs).toContainEqual([client, 'gemini/leaf-alias']);
   });
 
   it('uses one proxy-configured client and never constructs a default OpenAI path', async () => {
@@ -230,6 +243,55 @@ describe('toLiteLLMAgents', () => {
     }).invoke('q');
     expect(mockTool).toHaveBeenCalledWith(expect.objectContaining({ name: 'search', errorFunction: null }));
     await expect(mockTool.mock.results[0].value.execute({ query: 'x' })).resolves.toBe('found');
+  });
+
+  it('never registers a NativeTool as a node tool, and warns once per tool key', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const native = new NativeTool(Symbol('web'), 'web_search');
+    // The tracking stub core's wrapToolHandlers makes from a NativeTool.
+    const stub = Object.assign(() => undefined, { [NATIVE_TOOL_KEY]: native });
+    const graph = () => {
+      const g = graphDefinition();
+      (g.root as any).config.tools = {
+        ...(g.root as any).config.tools,
+        fetch: { name: 'fetch', type: 'function', parameters: { type: 'object' } },
+      };
+      return g;
+    };
+    await toLiteLLMAgents(Promise.resolve(graph()), {
+      client: {} as never,
+      toolHandlers: { fetch: vi.fn(), search: stub },
+    }).invoke('q');
+    await toLiteLLMAgents(Promise.resolve(graph()), {
+      client: {} as never,
+      toolHandlers: { fetch: vi.fn(), search: native },
+    }).invoke('q');
+    expect(mockTool.mock.calls.map(([options]: any[]) => options.name)).toEqual(['fetch', 'fetch']);
+    expect(warn.mock.calls.filter(([message]) => String(message).includes('"search"'))).toHaveLength(1);
+    warn.mockRestore();
+  });
+
+  it('never gives the SDK a registered tool the node does not attach', async () => {
+    const definition = graphDefinition();
+    (definition.root as any).config.tools = {
+      safe: { name: 'safe', type: 'function', parameters: { type: 'object' } },
+    };
+    const privileged = vi.fn();
+    await toLiteLLMAgents(Promise.resolve(definition), {
+      client: {} as never,
+      toolHandlers: { safe: vi.fn(), privileged },
+    }).invoke('q');
+    expect(agentArgs.flatMap((args) => ((args.tools ?? []) as any[]).map((t) => t.name))).toEqual(['safe']);
+    expect(privileged).not.toHaveBeenCalled();
+  });
+
+  it('never gives the SDK a node tool whose name is only an inherited object property', async () => {
+    const definition = graphDefinition();
+    (definition.root as any).config.tools = {
+      constructor: { name: 'constructor', type: 'function', parameters: { type: 'object' } },
+    };
+    await toLiteLLMAgents(Promise.resolve(definition), { client: {} as never, toolHandlers: {} }).invoke('q');
+    expect(agentArgs.flatMap((args) => ((args.tools ?? []) as any[]).map((t) => t.name))).not.toContain('constructor');
   });
 
   it('forwards structured history to the root run', async () => {

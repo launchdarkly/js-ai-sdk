@@ -57,6 +57,7 @@ vi.mock('@launchdarkly/ai-server', async (importOriginal) => {
   };
 });
 
+import { NATIVE_TOOL_KEY, NativeTool } from '@launchdarkly/ai-server';
 import { createClaudeMessagesHandler } from '../handler.js';
 import { expectNoNeverForwardedValue, NEVER_FORWARDED_PARAMETERS } from './never-forwarded.js';
 
@@ -283,6 +284,29 @@ describe('createClaudeMessagesHandler', () => {
     expect(call.tools[0].description).toBe('Search');
   });
 
+  it('never sends a NativeTool as a function tool, and warns once per tool key', async () => {
+    mockMessagesCreate.mockResolvedValue(mockFinalResponse());
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const native = new NativeTool(Symbol('web'), 'web_search');
+    // The tracking stub core's wrapToolHandlers makes from a NativeTool.
+    const stub = Object.assign(() => undefined, { [NATIVE_TOOL_KEY]: native });
+    const config = {
+      ...baseConfig,
+      tools: {
+        search: { name: 'search', type: 'function' as const, parameters: { type: 'object' } },
+        'native-web': { name: 'native-web', type: 'function' as const, parameters: { type: 'object' } },
+      },
+    };
+    const handler = createClaudeMessagesHandler();
+    await handler(config as any, 'q', { search: vi.fn(), 'native-web': stub } as any);
+    await handler(config as any, 'q', { search: vi.fn(), 'native-web': native } as any);
+    expect(
+      mockMessagesCreate.mock.calls.slice(-2).flatMap(([request]: any[]) => request.tools.map((t: any) => t.name)),
+    ).toEqual(['search', 'search']);
+    expect(warn.mock.calls.filter(([message]) => String(message).includes('"native-web"'))).toHaveLength(1);
+    warn.mockRestore();
+  });
+
   it('sends no tools when config.tools is absent', async () => {
     mockMessagesCreate.mockResolvedValue(mockFinalResponse());
     const handler = createClaudeMessagesHandler();
@@ -458,11 +482,19 @@ describe('createClaudeMessagesHandler', () => {
     expect(modelSpan?.setAttribute).toHaveBeenCalledWith('gen_ai.usage.total_tokens', 15);
   });
 
-  it('emits no content at all by default', async () => {
+  it('emits content by default', async () => {
     mockMessagesCreate.mockResolvedValue(mockFinalResponse('answer'));
     await createClaudeMessagesHandler()(baseConfig as any, 'question');
 
-    // Conversation content is PII, so a caller has to ask for it. Asserting on the recorded
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith('gen_ai.prompt.1.content', 'question');
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith('gen_ai.completion.0.content', 'answer');
+  });
+
+  it('emits no content at all with captureContent: false', async () => {
+    mockMessagesCreate.mockResolvedValue(mockFinalResponse('answer'));
+    await createClaudeMessagesHandler({ captureContent: false })(baseConfig as any, 'question');
+
+    // An explicit false keeps the run to metadata. Asserting on the recorded
     // arguments rather than on specific keys catches a new content attribute added without a gate.
     const written = JSON.stringify(mockSpan.setAttribute.mock.calls);
     expect(written).not.toContain('question');
@@ -1452,15 +1484,27 @@ describe('createClaudeMessagesHandler — model.parameters forwarding', () => {
     expect(call.tools).toBeUndefined();
   });
 
-  it('never forwards credentials, endpoints, request overrides or remote tools from model.parameters', async () => {
+  it('never forwards credentials, endpoints, request overrides or remote tools from model.parameters on invoke and stream', async () => {
     mockMessagesCreate.mockResolvedValue(mockFinalResponse());
-    const cfg = { ...baseConfig, model: { ...baseConfig.model, parameters: NEVER_FORWARDED_PARAMETERS } };
+    mockMessagesStream.mockReturnValue(makeStreamMock([], mockFinalResponse()));
+    const cfg = {
+      ...baseConfig,
+      model: { ...baseConfig.model, parameters: { ...NEVER_FORWARDED_PARAMETERS, temperature: 0.3 } },
+    };
     await createClaudeMessagesHandler()(cfg as any, 'hi');
+    for await (const _e of createClaudeMessagesHandler().stream?.(cfg as any, 'hi', {}, {}) ?? []) {
+      // drain
+    }
     expect(mockMessagesCreate).toHaveBeenCalledTimes(1);
-    for (const arg of mockMessagesCreate.mock.calls[0]) {
+    expect(mockMessagesStream).toHaveBeenCalledTimes(1);
+    for (const arg of [...mockMessagesCreate.mock.calls[0], ...mockMessagesStream.mock.calls[0]]) {
       // The handler sets `system` itself; the deep check proves it does not carry the config's value.
       expectNoNeverForwardedValue(arg, ['system']);
     }
+    const invokeParams = mockMessagesCreate.mock.calls[0][0];
+    const streamParams = mockMessagesStream.mock.calls[0][0];
+    expect(invokeParams.temperature).toBe(0.3);
+    expect(streamParams).toEqual(invokeParams);
   });
 
   it('drops an unrecognized model.parameters key rather than forwarding it', async () => {

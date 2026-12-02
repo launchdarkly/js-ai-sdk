@@ -387,10 +387,12 @@ const ROOT_VALUES = [
   'composeHistory',
   'config',
   'configInternal',
+  'configure',
   'contentToText',
   'createHandler',
   'createHandlerInternal',
   'createRunUsage',
+  'effectiveCaptureContent',
   'endSpanOnce',
   'getClient',
   'globalRegistry',
@@ -400,6 +402,7 @@ const ROOT_VALUES = [
   'imageBlockToUrl',
   'initClient',
   'inspectConfig',
+  'isFunctionTool',
   'inspectConfigInternal',
   'isContentBlocks',
   'langChainContentText',
@@ -410,6 +413,7 @@ const ROOT_VALUES = [
   'makeNodeTrackData',
   'makeRunTrackData',
   'normalizeModelParameters',
+  'noteAiInvocation',
   'omitModelStamps',
   'parseJSONWithPossibleFences',
   'parseTemplate',
@@ -433,14 +437,15 @@ const ROOT_VALUES = [
   'textMessage',
   'toolResultString',
   'toSemconvFinishReason',
+  'validateMaxRetries',
   'waitForTelemetry',
   'withConversationId',
   'writeSkillsInternal',
 ];
 
 describe('package exports', () => {
-  it('the experimental entry point exports no value', () => {
-    expect(Object.keys(experimental)).toEqual([]);
+  it('the experimental entry point exports only the shadow requests values', () => {
+    expect(Object.keys(experimental).sort()).toEqual(['runShadow', 'shadowConfig']);
   });
 
   it('the package root exports exactly the snapshotted, skills and evaluations values', () => {

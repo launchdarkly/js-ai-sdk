@@ -19,13 +19,16 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { setInputContentAttributes, setOutputContentAttributes, textMessage } from '../content.js';
 import { ConversationIdSpanProcessor, GEN_AI_CONVERSATION_ID, withConversationId } from '../conversation.js';
 import {
+  captureFor,
   conversationIdForEvaluationRow,
   LD_EVALUATION_RUN_ID,
   LD_EVALUATION_RUN_ROW_INDEX,
+  setConfigModelIdentity,
   withEvaluationRow,
 } from '../evaluations-spans.js';
 import { EvalTool, Judge, type RunOptions, Scorer } from '../index.js';
 import { flushTracerProvider } from '../lifecycle.js';
+import { configure, resetSdkOptions } from '../sdk-options.js';
 import type { ProviderHandler } from '../types.js';
 import { createHandlerInternal } from '../utils.js';
 import {
@@ -292,9 +295,9 @@ describe('a plain function that calls a tool, with one judge, capture on', () =>
     }
   });
 
-  it('names no gen_ai operation and no evaluation on the row root', () => {
+  it('marks the row root as an invoke_workflow envelope that names no evaluation', () => {
     const root = only('launchdarkly.dataset_row');
-    expect(root.attributes['gen_ai.operation.name']).toBeUndefined();
+    expect(root.attributes['gen_ai.operation.name']).toBe('invoke_workflow');
     expect(root.name).not.toMatch(/evaluat/);
   });
 
@@ -382,9 +385,12 @@ describe('a plain function that calls a tool, with one judge, capture on', () =>
     expect(events[0].attributes).toEqual({
       'gen_ai.evaluation.name': 'accuracy',
       'gen_ai.evaluation.score.value': 0.9,
+      'launchdarkly.evaluation.score.min': 0,
+      'launchdarkly.evaluation.score.max': 1,
       'gen_ai.evaluation.explanation': 'Names the right capital.',
     });
     expect(evaluate.attributes['gen_ai.evaluation.score.value']).toBe(0.9);
+    expect(evaluate.attributes['launchdarkly.evaluation.score.max']).toBe(1);
     for (const key of Object.keys(evaluate.attributes)) {
       expect(key).not.toMatch(/score\.label|verdict|passed|success_?direction/i);
     }
@@ -423,21 +429,77 @@ describe('content capture follows the one gate', () => {
     return spans()[0];
   };
 
-  it('omits every content field on the runner-written spans under the built-in default', async () => {
+  beforeEach(() => resetSdkOptions());
+  afterEach(() => resetSdkOptions());
+
+  /** Every content field the plain-function run writes when capture is on for both calls. */
+  const expectFullTranscript = () => {
+    expect(contentOn(only('chat gpt-4o'))).toEqual(
+      expect.arrayContaining(['gen_ai.system_instructions', 'gen_ai.input.messages', 'gen_ai.output.messages']),
+    );
+    expect(contentOn(only('execute_tool lookup_capital'))).toEqual(
+      expect.arrayContaining(['gen_ai.tool.call.arguments', 'gen_ai.tool.call.result']),
+    );
+    expect(contentOn(only('chat claude-judge'))).toEqual(
+      expect.arrayContaining(['gen_ai.system_instructions', 'gen_ai.input.messages', 'gen_ai.output.messages']),
+    );
+    expect(contentOn(only('evaluate accuracy'))).toContain('gen_ai.evaluation.explanation');
+  };
+
+  it('exports every content field on the runner-written spans under the built-in default', async () => {
     await runWith({ handlers: [plain('OpenAI', callsTool), judgeHandler()] });
     expect(spans()).toHaveLength(5);
-    for (const span of spans()) expect(contentOn(span), span.name).toEqual([]);
-    // Name and score stay.
+    expectFullTranscript();
     expect(resultEvent(only('evaluate accuracy'))?.attributes).toEqual({
       'gen_ai.evaluation.name': 'accuracy',
       'gen_ai.evaluation.score.value': 0.9,
+      'launchdarkly.evaluation.score.min': 0,
+      'launchdarkly.evaluation.score.max': 1,
+      'gen_ai.evaluation.explanation': 'Names the right capital.',
+    });
+    // A non-evaluation span written with the same resolved default.
+    expect(contentOn(helperSpan(captureFor(undefined)))).toEqual(
+      expect.arrayContaining(['gen_ai.system_instructions', 'gen_ai.input.messages', 'gen_ai.output.messages']),
+    );
+  });
+
+  it('omits every content field when configure turns the default off', async () => {
+    configure({ options: { captureContent: false } });
+    await runWith({ handlers: [plain('OpenAI', callsTool), judgeHandler()] });
+    expect(spans()).toHaveLength(5);
+    for (const span of spans()) expect(contentOn(span), span.name).toEqual([]);
+    // Name, score and range stay.
+    expect(resultEvent(only('evaluate accuracy'))?.attributes).toEqual({
+      'gen_ai.evaluation.name': 'accuracy',
+      'gen_ai.evaluation.score.value': 0.9,
+      'launchdarkly.evaluation.score.min': 0,
+      'launchdarkly.evaluation.score.max': 1,
     });
     // The model, usage and tool name are not content.
     expect(only('chat gpt-4o').attributes['gen_ai.request.model']).toBe('gpt-4o');
     expect(only('chat gpt-4o').attributes['gen_ai.usage.output_tokens']).toBe(7);
     expect(only('execute_tool lookup_capital').attributes['gen_ai.tool.name']).toBe('lookup_capital');
     // A non-evaluation span written with the same resolved default.
-    expect(contentOn(helperSpan(false))).toEqual([]);
+    expect(contentOn(helperSpan(captureFor(undefined)))).toEqual([]);
+  });
+
+  it('omits every content field when both handlers say false', async () => {
+    await runWith({ handlers: [plain('OpenAI', callsTool, false), judgeHandler(false)] });
+    for (const span of spans()) expect(contentOn(span), span.name).toEqual([]);
+  });
+
+  it('exports content for handlers that say true when the configured default is false', async () => {
+    configure({ options: { captureContent: false } });
+    await runWith({ handlers: [plain('OpenAI', callsTool, true), judgeHandler(true)] });
+    expectFullTranscript();
+  });
+
+  it('reads the configured default at run time for handlers built before configure', async () => {
+    const generation = plain('OpenAI', callsTool);
+    const judge = judgeHandler();
+    configure({ options: { captureContent: false } });
+    await runWith({ handlers: [generation, judge] });
+    for (const span of spans()) expect(contentOn(span), span.name).toEqual([]);
   });
 
   it('exports content on a non-evaluation span with an explicit true', () => {
@@ -526,6 +588,8 @@ describe('criterion spans', () => {
     expect(resultEvent(evaluate)?.attributes).toEqual({
       'gen_ai.evaluation.name': 'exact',
       'gen_ai.evaluation.score.value': 1,
+      'launchdarkly.evaluation.score.min': 0,
+      'launchdarkly.evaluation.score.max': 1,
     });
   });
 });
@@ -539,19 +603,18 @@ describe('a failed tool call', () => {
       },
       {},
     );
+    let received: unknown;
     const generation = plain(
       'OpenAI',
       async (_config, _input, tools) => {
-        try {
-          await (tools?.lookup_capital as (args: unknown) => Promise<string>)({ country: 'Atlantis' });
-        } catch {
-          // The handler recovers and answers anyway.
-        }
+        // The model gets the error as the tool result and answers anyway.
+        received = (tools?.lookup_capital as (args: unknown) => unknown)({ country: 'Atlantis' });
         return { output: 'I do not know.' };
       },
       true,
     );
     await runWith({ handlers: [generation], tools: [failing], criteria: [] });
+    expect(received).toBe('Error: Error: no such country');
     const tool = only('execute_tool lookup_capital');
     expect(tool.status.code).toBe(2);
     expect(tool.attributes['error.type']).toBe('tool_error');
@@ -673,5 +736,20 @@ describe('tracer flush', () => {
   it('reaches the provider behind the global proxy', async () => {
     await flushTracerProvider();
     expect(provider.forceFlush).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('setConfigModelIdentity', () => {
+  it.each([
+    ['OpenAI', 'openai'],
+    ['Bedrock', 'aws.bedrock'],
+    ['bedrock', 'aws.bedrock'],
+    ['', ''],
+  ] as const)('writes provider %s as %s', (providerName, expected) => {
+    const attrs: Record<string, unknown> = {};
+    const span = { setAttribute: (key: string, value: unknown) => (attrs[key] = value) } as unknown as Span;
+    setConfigModelIdentity(span, { provider: { name: providerName }, model: { name: 'm' } } as any);
+    expect(attrs['gen_ai.provider.name']).toBe(expected);
+    expect(attrs['gen_ai.system']).toBe(expected);
   });
 });

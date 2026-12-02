@@ -1,7 +1,7 @@
 import { bindConversationId } from './conversation.js';
 import { buildJudgeTasksInternal, runJudges } from './judges.js';
 import { extractVariation } from './lifecycle.js';
-import { findHandler, resolveHandlers, resolveTools } from './registry.js';
+import { resolveHandlers, resolveTools } from './registry.js';
 import { reportUsage } from './sdk-usage.js';
 import { type ExecuteStreamDoneEvent, executeAndStream, executeAndTrack } from './tracking.js';
 import type {
@@ -14,9 +14,13 @@ import type {
   StreamEvent,
   VariationMeta,
 } from './types.js';
-import { normalizeMode, parseJSONWithPossibleFences } from './utils.js';
+import { coversProviderName, normalizeMode, parseJSONWithPossibleFences, selectModeHandler } from './utils.js';
 
-function resolveOutputFormatResponse(rawResponse: unknown, outputFormat: Record<string, unknown> | undefined): unknown {
+/** @internal The response `config().invoke()` returns and grades, shared with shadow requests. */
+export function resolveOutputFormatResponse(
+  rawResponse: unknown,
+  outputFormat: Record<string, unknown> | undefined,
+): unknown {
   if (!outputFormat) return rawResponse ?? '';
   if (typeof rawResponse !== 'string') return rawResponse;
   const parsed = parseJSONWithPossibleFences(rawResponse);
@@ -43,10 +47,10 @@ function selectHandler(
   if (!provider) throw new Error('Provider not found');
   const normalizedMode = normalizeMode(mode);
 
-  const selected = findHandler(resolvedHandlers, provider, normalizedMode);
-  if (selected) return selected;
+  const chosen = resolvedHandlers ? selectModeHandler(resolvedHandlers, provider, normalizedMode) : undefined;
+  if (chosen) return chosen;
 
-  if (!resolvedHandlers?.some((h) => h.providesFor?.[0] === provider || h.providesFor?.[0] === '*')) {
+  if (!resolvedHandlers?.some((handler) => coversProviderName(handler, provider))) {
     throw new Error(`Handler for provider ${provider} not found`);
   }
   throw new Error(`Handler for provider ${provider} with mode ${normalizedMode} not found`);
@@ -60,7 +64,16 @@ function selectHandler(
  * @internal Exported for the LaunchDarkly handler packages; applications should
  * call {@link config}.
  */
-export const configInternal = ({ key, handler, toolHandlers, registry, skipJudges = false }: ConfigArgs) => {
+export const configInternal = (input: ConfigArgs) =>
+  configFromVariation(input, (context) => extractVariation(input.key, context));
+
+/** @internal {@link configInternal} on the variation `evaluate` returns, instead of on a flag evaluation. */
+export const configFromVariation = (
+  { key, handler, toolHandlers, registry, skipJudges = false }: ConfigArgs,
+  evaluate: (
+    context: LDContext,
+  ) => Promise<{ config: AiConfigRep; meta: VariationMeta; value?: unknown; runId?: string }>,
+) => {
   const normalizeHandlers = (): ProviderHandler[] | undefined => {
     if (handler === undefined) return undefined;
     return Array.isArray(handler) ? handler : [handler];
@@ -75,7 +88,7 @@ export const configInternal = ({ key, handler, toolHandlers, registry, skipJudge
     const resolvedHandlerArray = resolveHandlers(registry, normalizeHandlers());
     const resolvedTools = resolveTools(registry, toolHandlers);
 
-    const { config: aiConfig, meta } = await extractVariation(key, context);
+    const { config: aiConfig, meta, value: evaluatedValue, runId } = await evaluate(context);
     const resolvedHandler = selectHandler(aiConfig, meta, resolvedHandlerArray);
 
     const {
@@ -93,6 +106,8 @@ export const configInternal = ({ key, handler, toolHandlers, registry, skipJudge
       toolHandlers: resolvedTools,
       variables,
       history,
+      evaluatedValue,
+      runId,
     });
 
     const parsedResponse = resolveOutputFormatResponse(rawResponse, aiConfig.outputFormat);
@@ -161,7 +176,7 @@ export const configInternal = ({ key, handler, toolHandlers, registry, skipJudge
     const resolvedHandlerArray = resolveHandlers(registry, normalizeHandlers());
     const resolvedTools = resolveTools(registry, toolHandlers);
 
-    const { config: aiConfig, meta } = await extractVariation(key, context);
+    const { config: aiConfig, meta, value: evaluatedValue, runId } = await evaluate(context);
     const resolvedHandler = selectHandler(aiConfig, meta, resolvedHandlerArray);
 
     let doneEvent: ExecuteStreamDoneEvent | undefined;
@@ -176,6 +191,8 @@ export const configInternal = ({ key, handler, toolHandlers, registry, skipJudge
       toolHandlers: resolvedTools,
       variables,
       history,
+      evaluatedValue,
+      runId,
     })) {
       if (event.type === 'chunk') {
         yield event;

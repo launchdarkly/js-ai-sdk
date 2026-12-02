@@ -8,6 +8,7 @@ import {
   warnEsmExternalizationOnce,
 } from './import-diagnostics.js';
 import { flushAiSdkInfo, resetAiSdkInfo } from './sdk-info.js';
+import { resetSdkOptions } from './sdk-options.js';
 import { flushSdkUsage, reportUsage, resetSdkUsage } from './sdk-usage.js';
 import { runShutdownHooks } from './shutdown-hooks.js';
 import type { AiConfigRep, InitBaseClientOptions, LDClientInterface, LDContext, VariationMeta } from './types.js';
@@ -344,6 +345,11 @@ const SINGLETON_KEY = Symbol.for('@launchdarkly/ai-server:singleton');
 interface Singleton {
   client: LDClientInterface | null;
   initPromise: Promise<LDClientInterface> | null;
+  /**
+   * The latest pre-initialized-client attempt. While it is also `initPromise`,
+   * the in-flight attempt installs a passed client rather than building one.
+   */
+  passedClientAttempt?: Promise<LDClientInterface> | null;
 }
 
 function getSingleton(): Singleton {
@@ -376,8 +382,11 @@ async function initBaseClient(options: InitBaseClientOptions = {}): Promise<LDCl
     // drop the provider this attempt built instead of leaving the retry to reuse
     // it. Only if it is still the current one: `shutdown()` may have torn it
     // down already and a newer attempt built its own. And not if a BYOC call
-    // has adopted it for its own client meanwhile.
-    if (builtProvider && tracerProvider === builtProvider && !getSingleton().client) {
+    // has adopted it for its own client meanwhile, or is still setting up to.
+    const singleton = getSingleton();
+    const passedClientPending =
+      singleton.initPromise !== null && singleton.initPromise === singleton.passedClientAttempt;
+    if (builtProvider && tracerProvider === builtProvider && !singleton.client && !passedClientPending) {
       try {
         await shutdownTelemetry();
       } catch {
@@ -494,9 +503,11 @@ function warnOnUnknownOptions(options: unknown): void {
  * retries initialization (once `LD_SDK_KEY` is available, say) rather than
  * replaying the same rejection.
  *
- * A call still in flight when `shutdown()` runs, or when a pre-initialized
- * client is passed meanwhile, is abandoned: it closes the client it built and
- * rejects, rather than replacing whatever client came after it.
+ * A call still in flight when `shutdown()` runs is abandoned: it closes the
+ * client it built, if any, and rejects, rather than replacing whatever client
+ * came after it. An options-path call in flight is also abandoned when a
+ * pre-initialized client is passed meanwhile. A pre-initialized client that is
+ * still setting up is not replaced: later calls wait for it and return it.
  *
  * Both overloads return the client instance for further customization.
  */
@@ -524,20 +535,18 @@ export async function initClient(
     return singleton.client;
   }
 
+  let pending: Promise<LDClientInterface>;
   if (isLDClient(optionsOrClient)) {
-    // Pre-initialized client path (edge / custom runtimes).
-    // Still run telemetry setup (with the caller's options) so OTel traces work
-    // regardless of which LD SDK provides the client. The SDK key is optional
-    // here — it's only used for the launchdarkly.project_id resource attribute.
-    await setupTelemetry(clientOptions ?? {}, clientOptions?.sdkKey ?? process.env.LD_SDK_KEY ?? '');
-    singleton.client = optionsOrClient;
-    singleton.initPromise = Promise.resolve(optionsOrClient);
-    flushAiSdkInfo(optionsOrClient);
-    flushSdkUsage(optionsOrClient);
-    return optionsOrClient;
+    // A passed client replaces an options-path attempt in flight, but joins
+    // another passed client still setting up, as it would once that one is set.
+    const inFlight = singleton.initPromise;
+    pending =
+      inFlight && inFlight === singleton.passedClientAttempt
+        ? inFlight
+        : startPassedClient(singleton, optionsOrClient, clientOptions);
+  } else {
+    pending = singleton.initPromise ?? startInit(singleton, optionsOrClient);
   }
-
-  const pending = singleton.initPromise ?? startInit(singleton, optionsOrClient);
   let client: LDClientInterface;
   try {
     client = await pending;
@@ -553,6 +562,8 @@ export async function initClient(
   flushSdkUsage(client);
   return client;
 }
+
+const ABANDONED = '[LaunchDarkly] initClient was abandoned: shutdown() or another initClient() replaced it.';
 
 /**
  * Starts an options-path init attempt and records it as the in-flight one.
@@ -575,12 +586,47 @@ function startInit(singleton: Singleton, options?: InitBaseClientOptions): Promi
       } catch {
         // The abandonment is the error worth reporting.
       }
-      throw new Error('[LaunchDarkly] initClient was abandoned: shutdown() or another initClient() replaced it.');
+      throw new Error(ABANDONED);
     }
     singleton.client = client;
     return client;
   });
   singleton.initPromise = attempt;
+  return attempt;
+}
+
+/**
+ * Starts installing a pre-initialized client (edge / custom runtimes) and
+ * records it as the in-flight attempt.
+ *
+ * It is recorded before telemetry setup awaits anything, so an options-path
+ * attempt that finishes during that wait sees it was replaced and closes the
+ * client it built. Recorded only after the wait, it adopted that client and was
+ * then overwritten, leaving the client open with its caller holding it.
+ *
+ * Telemetry still runs with the caller's options, so OTel traces work whichever
+ * LD SDK provides the client. The SDK key is optional here; it only sets the
+ * launchdarkly.project_id resource attribute. The caller owns the client, so it
+ * is never closed here.
+ */
+function startPassedClient(
+  singleton: Singleton,
+  client: LDClientInterface,
+  options?: InitBaseClientOptions,
+): Promise<LDClientInterface> {
+  const attempt: Promise<LDClientInterface> = setupTelemetry(
+    options ?? {},
+    options?.sdkKey ?? process.env.LD_SDK_KEY ?? '',
+  ).then(() => {
+    if (singleton.initPromise !== attempt) {
+      // Only `shutdown()` replaces this attempt: every other call joins it.
+      throw new Error(ABANDONED);
+    }
+    singleton.client = client;
+    return client;
+  });
+  singleton.initPromise = attempt;
+  singleton.passedClientAttempt = attempt;
   return attempt;
 }
 
@@ -590,6 +636,10 @@ export function getClient(): LDClientInterface {
   return client;
 }
 
+/**
+ * Flushes and closes the LaunchDarkly client and telemetry, clears the configured skill store, and
+ * restores the process-wide defaults set by `configure()`.
+ */
 export async function shutdown(): Promise<void> {
   const singleton = getSingleton();
   // Feature state (e.g. an Agent Skills store) can exist without a client,
@@ -598,6 +648,9 @@ export async function shutdown(): Promise<void> {
   // that attempt: it closes its own client when it finishes (see `startInit`).
   runShutdownHooks();
   singleton.initPromise = null;
+  // With or without a client: `configure` does not need one, so its defaults and the invocation
+  // lock are reset here, before any await, on the same path as the rest of the singleton state.
+  resetSdkOptions();
   // Null the singleton before teardown so that any failure mid-flight still
   // leaves the process in a state where a second shutdown() call is a no-op.
   const client = singleton.client;
@@ -681,13 +734,56 @@ export async function inspectConfigInternal(key: string, context: LDContext): Pr
 export const extractVariation = async (
   key: string,
   userContext: LDContext,
-): Promise<{ config: AiConfigRep; meta: VariationMeta }> => {
-  await initClient();
+  { existingClientOnly = false }: { existingClientOnly?: boolean } = {},
+): Promise<{ config: AiConfigRep; meta: VariationMeta; value: unknown }> => {
+  const { value } = await fetchVariation(key, userContext, { existingClientOnly });
+  return parseVariation(key, value);
+};
+
+/** @internal The live client, or `undefined` when none is set. Never starts one. */
+export function existingClient(): LDClientInterface | undefined {
+  return getSingleton().client ?? undefined;
+}
+
+type DetailClient = LDClientInterface & {
+  variationDetail?: (
+    key: string,
+    context: LDContext,
+    defaultValue: unknown,
+  ) => Promise<{ value: unknown; reason?: unknown }>;
+};
+
+/**
+ * @internal The raw variation value, and its evaluation reason when `withReason` is set and the
+ * client has `variationDetail`. With `existingClientOnly`, it uses the live client and rejects
+ * when there is none, rather than starting one.
+ */
+export async function fetchVariation(
+  key: string,
+  userContext: LDContext,
+  { withReason = false, existingClientOnly = false }: { withReason?: boolean; existingClientOnly?: boolean } = {},
+): Promise<{ value: unknown; reason?: unknown }> {
+  if (existingClientOnly) {
+    if (!existingClient()) throw new Error('No live LaunchDarkly client.');
+  } else {
+    await initClient();
+  }
   // `setupTelemetry` can only check the globals that exist when it runs. Checked again here, ahead
   // of the spans this evaluation leads to, so a library that registers its tracing later is
   // reported too. After the first warning this returns without reading the registry.
   if (!warnedAboutUnreadableOtelApi) warnIfOtelApiUnreadable(tracerProvider ? ownedOtelGlobals : undefined);
-  const variation = await getClient().variation(key, userContext, { enabled: false });
+  const client = getClient() as DetailClient;
+  if (withReason && client.variationDetail) {
+    return client.variationDetail(key, userContext, { enabled: false });
+  }
+  return { value: await client.variation(key, userContext, { enabled: false }) };
+}
+
+/** @internal Parses a raw variation value into its config and meta, and keeps the value. */
+export function parseVariation(
+  key: string,
+  variation: unknown,
+): { config: AiConfigRep; meta: VariationMeta; value: unknown } {
   // biome-ignore lint/suspicious/noExplicitAny: _ldMeta is LaunchDarkly private metadata not in public variation type
   if (!(variation as any)?._ldMeta?.enabled) {
     throw new Error(`Variation ${key} is not enabled`);
@@ -697,6 +793,8 @@ export const extractVariation = async (
     throw new Error(`Invalid AI config for "${key}": ${parsed.error.message}`);
   }
 
+  // `value` is the variation exactly as the SDK returned it, before parsing. It is written to the
+  // `feature_flag` span event as `feature_flag.result.value`.
   // biome-ignore lint/suspicious/noExplicitAny: _ldMeta is LaunchDarkly private metadata not in public variation type
-  return { config: parsed.data, meta: (variation as any)._ldMeta as VariationMeta };
-};
+  return { config: parsed.data, meta: (variation as any)._ldMeta as VariationMeta, value: variation };
+}

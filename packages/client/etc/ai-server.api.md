@@ -122,6 +122,11 @@ export type ConfigTurn = {
 };
 
 // @public
+export function configure(input: {
+    options: SDKOptions;
+}): void;
+
+// @public
 export type ContentBlock = TextContentBlock | ImageContentBlock;
 
 // @public
@@ -145,15 +150,18 @@ export class ConversationIdSpanProcessor {
 }
 
 // Warning: (ae-forgotten-export) The symbol "HandlerInput" needs to be exported by the entry point index.d.ts
-// Warning: (ae-forgotten-export) The symbol "StreamHandlerInput" needs to be exported by the entry point index.d.ts
 //
 // @public
-export function createHandler(providesFor: [string, 'agent' | 'messages'], handler: HandlerInput, streamHandler?: StreamHandlerInput, captureContent?: boolean): ProviderHandler;
+export function createHandler(providesFor: [string, 'agent' | 'messages'], handler: HandlerInput, options?: {
+    stream?: StreamHandlerInput;
+    captureContent?: boolean;
+    providers?: readonly string[];
+}): ProviderHandler;
 
 // Warning: (ae-internal-missing-underscore) The name "createHandlerInternal" should be prefixed with an underscore because the declaration is marked as @internal
 //
 // @internal
-export function createHandlerInternal(providesFor: [string, 'agent' | 'messages'], handler: HandlerInput, streamHandler?: StreamHandlerInput, captureContent?: boolean): ProviderHandler;
+export function createHandlerInternal(providesFor: [string, 'agent' | 'messages'], handler: HandlerInput, streamHandler?: StreamHandlerInput, captureContent?: boolean, providers?: readonly string[]): ProviderHandler;
 
 // @public
 export function createRunUsage(): RunUsage;
@@ -191,6 +199,17 @@ export function createSkillSource(init: {
 export type Criterion = Judge | Scorer;
 
 // @public
+export type CriterionSummary = {
+    criterionType: string;
+    passRateThreshold?: number | null;
+    passedRows: number;
+    failedRows: number;
+    errorRows: number;
+    passRate?: number | null;
+    passRateVerdict?: EvalVerdict | null;
+};
+
+// @public
 export type DatasetRow = {
     rowIndex: number;
     input: string | null;
@@ -198,6 +217,11 @@ export type DatasetRow = {
     variables: Record<string, unknown>;
     metadata: Record<string, unknown> | null;
 };
+
+// Warning: (ae-internal-missing-underscore) The name "effectiveCaptureContent" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function effectiveCaptureContent(override: boolean | undefined): boolean;
 
 // @public
 export function endSpanOnce(span: Span, tracker: Set<Span>, abandoned?: boolean): void;
@@ -208,6 +232,7 @@ export type EvalRunResult = {
     url: string;
     runId: string;
     summary: RunSummary;
+    verdict?: EvalVerdict | null;
 };
 
 // @public
@@ -241,6 +266,9 @@ export class EvaluationsModule {
     readonly tools: ToolsClient;
     readonly uiBaseUri: string;
 }
+
+// @public
+export type EvalVerdict = 'pass' | 'fail';
 
 // @public @deprecated (undocumented)
 export type FDv2Mode = LaunchDarklySkillStoreMode;
@@ -479,6 +507,9 @@ export type InspectConfigResult = {
 export function isContentBlocks(content: MessageContent): content is ContentBlock[];
 
 // @public
+export function isFunctionTool(name: string, handler: unknown): handler is ToolHandlerFn;
+
+// @public
 export class Judge {
     constructor(key: string, options?: {
         threshold?: number;
@@ -487,7 +518,7 @@ export class Judge {
     });
     readonly groundTruthContext?: string;
     readonly key: string;
-    readonly passRateThreshold?: number;
+    readonly passRateThreshold: number;
     readonly threshold: number;
 }
 
@@ -521,6 +552,7 @@ export type JudgeTask = {
     configKey: string;
     judgeConfig: AiConfigRep;
     judgeMeta: LDVariationMeta;
+    judgeValue?: unknown;
     actualOutput: string;
     userInput?: string;
     trajectory?: string;
@@ -680,6 +712,11 @@ export class NativeTool {
 // @public
 export function normalizeModelParameters(parameters: unknown): Record<string, unknown>;
 
+// Warning: (ae-internal-missing-underscore) The name "noteAiInvocation" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function noteAiInvocation(): void;
+
 // @public
 export const omitModelStamps: <T extends {
     modelKey?: string;
@@ -711,6 +748,7 @@ export type ProviderHandler = ((config: AiConfigRep, userInput?: string, toolHan
     usage?: Record<string, unknown>;
 }>) & {
     providesFor?: [provider: string, type: 'agent' | 'messages'];
+    providers?: readonly string[];
     captureContent?: boolean;
     stream?: (config: AiConfigRep, userInput?: string, toolHandlers?: Record<string, ToolHandlerFn | NativeTool>, variables?: Record<string, unknown>, history?: Message[]) => AsyncGenerator<HandlerStreamEvent>;
 };
@@ -835,6 +873,7 @@ export type RunSummary = {
     failedRows: number;
     errorRows: number;
     pendingRows: number;
+    criteria?: CriterionSummary[];
 };
 
 // @public
@@ -855,10 +894,15 @@ export class Scorer {
     // Warning: (ae-forgotten-export) The symbol "ScorerFn" needs to be exported by the entry point index.d.ts
     readonly fn: ScorerFn;
     readonly name: string;
-    readonly passRateThreshold?: number;
+    readonly passRateThreshold: number;
     // Warning: (ae-forgotten-export) The symbol "SuccessDirection" needs to be exported by the entry point index.d.ts
     readonly successDirection: SuccessDirection;
     readonly threshold: number;
+}
+
+// @public
+export interface SDKOptions {
+    readonly captureContent?: boolean;
 }
 
 // @public
@@ -895,7 +939,7 @@ export function setToolDefinitionAttributes(span: Span, capture: boolean, tools:
 // @public
 export function setUsageSpanAttributes(span: Span, usage: SpanUsage): void;
 
-// @public (undocumented)
+// @public
 export function shutdown(): Promise<void>;
 
 // @public
@@ -1095,6 +1139,11 @@ export type TrackData = {
 // @public
 export type TraverseVisitor<T = any> = (node: GraphNode, ctx: Record<string, unknown>) => T | Promise<T>;
 
+// Warning: (ae-internal-missing-underscore) The name "validateMaxRetries" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function validateMaxRetries(maxRetries: number | undefined): number | undefined;
+
 // @public
 export function waitForTelemetry(timeoutMs?: number): Promise<void>;
 
@@ -1131,6 +1180,7 @@ export type WriteSkillsOptions = {
 // temp/dts/evaluations.d.ts:48:5 - (ae-forgotten-export) The symbol "Transport" needs to be exported by the entry point index.d.ts
 // temp/dts/skills-fdv2.d.ts:460:5 - (ae-forgotten-export) The symbol "Requester" needs to be exported by the entry point index.d.ts
 // temp/dts/types.d.ts:425:5 - (ae-forgotten-export) The symbol "parseGraphTopology" needs to be exported by the entry point index.d.ts
+// temp/dts/utils.d.ts:44:5 - (ae-forgotten-export) The symbol "StreamHandlerInput" needs to be exported by the entry point index.d.ts
 
 // (No @packageDocumentation comment for this package)
 

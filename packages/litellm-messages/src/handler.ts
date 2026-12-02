@@ -7,6 +7,7 @@ import {
   createHandlerInternal,
   endSpanOnce,
   imageBlockToUrl,
+  isFunctionTool,
   type LDContext,
   type Message,
   type MessageContent,
@@ -23,6 +24,7 @@ import {
   type Tool,
   type ToolHandlerFn,
   textMessage,
+  validateMaxRetries,
 } from '@launchdarkly/ai-server';
 import { type Context, context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
 import OpenAI from 'openai';
@@ -73,6 +75,15 @@ export interface LiteLLMMessagesOptions extends ContentCaptureOptions {
   baseURL?: string;
   client?: CompatibleClient;
   clientFactory?: (config: AiConfigRep) => CompatibleClient;
+  /**
+   * How many times the OpenAI-compatible client the handler builds retries a failed request (a
+   * rate limit, a timeout, a 5xx) before the error reaches the handler. Omit it to keep the
+   * client's own default of 2. Raise it when many calls share one rate-limit window, as an
+   * evaluation run with many concurrent workers does: two retries is thin when a whole batch hits
+   * the same window at once. It cannot be combined with `client` or `clientFactory`, because the
+   * handler does not build those: set the retry count on that client instead.
+   */
+  maxRetries?: number;
 }
 
 const proxyApiKey = (apiKey?: string) => (apiKey ?? process.env.LITELLM_API_KEY) || 'not-needed';
@@ -103,14 +114,52 @@ function failSpan(span: Span, error: unknown): void {
   span.end();
 }
 
-const servingProvider = (configRep: AiConfigRep) => (configRep.provider?.name || 'litellm').toLowerCase();
+/** The configured provider, lower-cased, with Bedrock as its semconv value `aws.bedrock`. */
+const servingProvider = (configRep: AiConfigRep) => {
+  const provider = (configRep.provider?.name || 'litellm').toLowerCase();
+  return provider === 'bedrock' ? 'aws.bedrock' : provider;
+};
+
+// https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html
+const CROSS_REGION_PREFIXES = ['global.', 'us.', 'us-gov.', 'eu.', 'apac.', 'au.', 'jp.', 'ca.', 'in.'];
+
+/**
+ * Prepends `region`, the cross-region inference-profile prefix (`us`, `global`, ...) that AI
+ * Config variations store in `model.region`, once to a Bedrock `modelId`. An id that already
+ * carries a known prefix or `region`, and an ARN, is returned unchanged.
+ */
+function bedrockModelId(modelId: string, region: unknown): string {
+  const prefix = typeof region === 'string' ? region.trim().replace(/\.+$/, '') : '';
+  if (!prefix || !modelId || modelId.startsWith(`${prefix}.`) || modelId.startsWith('arn:')) return modelId;
+  if (CROSS_REGION_PREFIXES.some((known) => modelId.startsWith(known))) return modelId;
+  return `${prefix}.${modelId}`;
+}
+
+/**
+ * The LiteLLM `model` for a variation. A `bedrock/` name gets the Bedrock prefix on its last
+ * segment, whatever the provider, so every `bedrock/<route>/` form works. A bare name gets it only
+ * when the provider is Bedrock. Any other name, and any name containing an ARN, is sent as configured.
+ */
+function requestModel(configRep: AiConfigRep): string {
+  const { name, region } = configRep.model;
+  if (typeof name !== 'string') return name;
+  if (name.startsWith('bedrock/')) {
+    if (name.includes('arn:')) return name;
+    const cut = name.lastIndexOf('/');
+    return `${name.slice(0, cut)}/${bedrockModelId(name.slice(cut + 1), region)}`;
+  }
+  if ((configRep.provider?.name ?? '').toLowerCase() === 'bedrock' && !name.includes('/')) {
+    return bedrockModelId(name, region);
+  }
+  return name;
+}
 
 function setIdentity(span: Span, configRep: AiConfigRep): void {
-  setModelIdentityAttributes(span, servingProvider(configRep), configRep.model.name, 'litellm');
+  setModelIdentityAttributes(span, servingProvider(configRep), requestModel(configRep), 'litellm');
 }
 
 function startModelSpan(configRep: AiConfigRep, parentContext: Context): Span {
-  const span = trace.getTracer(TRACER_NAME).startSpan(`chat ${configRep.model.name}`, undefined, parentContext);
+  const span = trace.getTracer(TRACER_NAME).startSpan(`chat ${requestModel(configRep)}`, undefined, parentContext);
   span.setAttribute('gen_ai.operation.name', 'chat');
   setIdentity(span, configRep);
   return span;
@@ -199,7 +248,7 @@ function buildTools(configTools: Record<string, Tool>, handlers: Record<string, 
   const tools = Object.entries(configTools).flatMap(([name, definition]) => {
     if (!Object.hasOwn(handlers, name)) return [];
     const handler = handlers[name];
-    if (typeof handler !== 'function') return [];
+    if (!isFunctionTool(name, handler)) return [];
     executableTools.set(name, handler as unknown as ExecutableTool);
     return [
       {
@@ -223,12 +272,23 @@ function resolveClient(options: LiteLLMMessagesOptions, configRep: AiConfigRep):
   return new OpenAI({
     apiKey: proxyApiKey(options.apiKey),
     baseURL,
+    // Passed only when set, so an omitted value keeps the vendor default rather than a copy of it.
+    ...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
   }) as unknown as CompatibleClient;
 }
 
 function checkedOptions(options: LiteLLMMessagesOptions): LiteLLMMessagesOptions {
   if (!options.client && !options.clientFactory && !(options.baseURL ?? process.env.LITELLM_BASE_URL)) {
     throw new Error('LiteLLM proxy baseURL is required (pass baseURL or set LITELLM_BASE_URL)');
+  }
+  // Checked at construction rather than when the first client is built, on the first request.
+  validateMaxRetries(options.maxRetries);
+  // Refused rather than ignored: the handler never constructs a client it is given, so the value
+  // would go nowhere and the caller would believe their retries had been raised.
+  if (options.maxRetries !== undefined && (options.client || options.clientFactory)) {
+    throw new Error(
+      'maxRetries applies only to the client the handler builds. Set the retry count on the client passed as client or returned by clientFactory instead.',
+    );
   }
   return options;
 }
@@ -254,7 +314,7 @@ function ownedRequest(
   }
   return {
     ...parameters,
-    model: configRep.model.name,
+    model: requestModel(configRep),
     messages,
     ...(tools.length ? { tools } : {}),
     ...(configRep.outputFormat && !stream
@@ -288,9 +348,8 @@ export function createLiteLLMMessagesHandler(options: LiteLLMMessagesOptions = {
 /** `createLiteLLMMessagesHandler` without the `$ld:ai:sdk:usage` report. Package-internal; not exported from the package index. */
 export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOptions = {}): ProviderHandler {
   const resolvedOptions = checkedOptions(options);
-  const captureContent = resolvedOptions.captureContent ?? false;
 
-  return createHandlerInternal(
+  const handler = createHandlerInternal(
     ['*', 'messages'],
     async (
       configRep: AiConfigRep,
@@ -300,6 +359,8 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
       history?: Message[],
     ) =>
       trace.getTracer(TRACER_NAME).startActiveSpan('invoke_agent', async (span) => {
+        // Resolved per run, not per factory call, so a `configure()` after construction applies.
+        const captureContent = handler.captureContent === true;
         span.setAttribute('gen_ai.operation.name', 'invoke_agent');
         setIdentity(span, configRep);
         setLdSpanAttributes(span, variables);
@@ -327,7 +388,7 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
               throw error;
             }
             addUsage(usage, response.usage);
-            chatSpan.setAttribute('gen_ai.response.model', response.model ?? configRep.model.name);
+            chatSpan.setAttribute('gen_ai.response.model', response.model ?? requestModel(configRep));
             setUsageSpanAttributes(chatSpan, {
               input: toUsage(response.usage).input_tokens,
               output: toUsage(response.usage).output_tokens,
@@ -373,7 +434,7 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
           }
 
           setOutputContentAttributes(span, captureContent, [textMessage('assistant', output)]);
-          span.setAttribute('gen_ai.response.model', configRep.model.name);
+          span.setAttribute('gen_ai.response.model', requestModel(configRep));
           setUsageSpanAttributes(span, {
             input: usage.input_tokens,
             output: usage.output_tokens,
@@ -395,6 +456,7 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
       variables: Record<string, unknown> = {},
       history?: Message[],
     ) {
+      const captureContent = handler.captureContent === true;
       const span = trace.getTracer(TRACER_NAME).startSpan('invoke_agent');
       span.setAttribute('gen_ai.operation.name', 'invoke_agent');
       setIdentity(span, configRep);
@@ -443,7 +505,7 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
             }
           }
 
-          activeModelSpan.setAttribute('gen_ai.response.model', configRep.model.name);
+          activeModelSpan.setAttribute('gen_ai.response.model', requestModel(configRep));
           setOutputContentAttributes(activeModelSpan, captureContent, [textMessage('assistant', turnContent)]);
           setUsageSpanAttributes(activeModelSpan, {
             input: turnUsage.input_tokens,
@@ -490,7 +552,7 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
 
         completed = true;
         setOutputContentAttributes(span, captureContent, [textMessage('assistant', output)]);
-        span.setAttribute('gen_ai.response.model', configRep.model.name);
+        span.setAttribute('gen_ai.response.model', requestModel(configRep));
         setUsageSpanAttributes(span, {
           input: usage.input_tokens,
           output: usage.output_tokens,
@@ -521,8 +583,9 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
         }
       }
     },
-    captureContent,
+    resolvedOptions.captureContent,
   );
+  return handler;
 }
 
 export const litellmMessages = (
@@ -535,6 +598,7 @@ export const litellmMessages = (
     captureContent,
     client,
     clientFactory,
+    maxRetries,
     variables,
     ...options
   }: Omit<Parameters<typeof configInternal>[0], 'handler' | 'key'> &
@@ -544,6 +608,13 @@ export const litellmMessages = (
   return configInternal({
     ...options,
     key: configKey,
-    handler: createLiteLLMMessagesHandlerInternal({ apiKey, baseURL, captureContent, client, clientFactory }),
+    handler: createLiteLLMMessagesHandlerInternal({
+      apiKey,
+      baseURL,
+      captureContent,
+      client,
+      clientFactory,
+      maxRetries,
+    }),
   }).invoke(userInput, context, variables);
 };

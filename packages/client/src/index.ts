@@ -29,8 +29,10 @@ export {
 } from './conversation.js';
 export type {
   AIConfig,
+  CriterionSummary,
   DatasetRow,
   EvalRunResult,
+  EvalVerdict,
   GenerationConfig,
   GenerationMode,
   GenerationOverrides,
@@ -66,6 +68,7 @@ export {
 } from './lifecycle.js';
 export { compose, globalRegistry, Registry } from './registry.js';
 export { registerAiSdkPackage } from './sdk-info.js';
+export { configure, effectiveCaptureContent, noteAiInvocation } from './sdk-options.js';
 export { reportUsage } from './sdk-usage.js';
 export {
   allSkills,
@@ -131,6 +134,7 @@ export type {
   RegistryInput,
   RouteResult,
   RunNodeOptions,
+  SDKOptions,
   Skill,
   SkillOutcome,
   SkillOutcomeReason,
@@ -164,6 +168,7 @@ export {
   createHandlerInternal,
   createRunUsage,
   endSpanOnce,
+  isFunctionTool,
   langChainSpanUsage,
   normalizeModelParameters,
   omitModelStamps,
@@ -173,4 +178,5 @@ export {
   setLdSpanAttributes,
   setModelIdentityAttributes,
   setUsageSpanAttributes,
+  validateMaxRetries,
 } from './utils.js';
