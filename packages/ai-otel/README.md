@@ -10,10 +10,14 @@ This package carries all seven OpenTelemetry packages that [`@launchdarkly/ai-se
 npm install @launchdarkly/ai-node @launchdarkly/ai-otel dotenv
 ```
 
-This package does not carry `@opentelemetry/api`: it is a required peer dependency of `@launchdarkly/ai-node`, so the application has one copy of it. npm 7+ and pnpm 8+ install it automatically. With Yarn or older package managers, add it to the same install:
+This package does not list `@opentelemetry/api` as a dependency: it is a required peer dependency of `@launchdarkly/ai-server` and `@launchdarkly/ai-node`, so the application has one copy of it. npm 7+ and pnpm 8+ install it automatically. With Yarn or older package managers, add it to the same install:
 
 ```bash
 yarn add @launchdarkly/ai-node @launchdarkly/ai-otel @opentelemetry/api dotenv
+# or, with npm 6
+npm install @launchdarkly/ai-node @launchdarkly/ai-otel @opentelemetry/api dotenv
+# or, with pnpm before 8
+pnpm add @launchdarkly/ai-node @launchdarkly/ai-otel @opentelemetry/api dotenv
 ```
 
 Add whichever handler package(s) your application uses:
