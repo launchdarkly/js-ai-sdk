@@ -185,6 +185,21 @@ describe('createBedrockMessagesHandler', () => {
     expect(result.output).toBe('done');
   });
 
+  it('omits an absent or empty tool description instead of sending an empty string', async () => {
+    for (const definition of [
+      { name: 'lookup', parameters: { type: 'object' } },
+      { name: 'lookup', description: '', parameters: { type: 'object' } },
+    ]) {
+      const client = { send: vi.fn().mockResolvedValue(response()) };
+      const config = { ...baseConfig, tools: { lookup: definition } };
+
+      await createBedrockMessagesHandler({ client: client as any })(config as any, 'hello', { lookup: vi.fn() });
+
+      const toolSpec = client.send.mock.calls[0][0].input.toolConfig.tools[0].toolSpec;
+      expect(toolSpec).not.toHaveProperty('description');
+    }
+  });
+
   it('appends the output schema instruction when outputFormat is set', async () => {
     const client = { send: vi.fn().mockResolvedValue(response()) };
     const outputFormat = { type: 'object', properties: { name: { type: 'string' } } };

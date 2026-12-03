@@ -227,6 +227,55 @@ describe('createBedrockAgentsHandler', () => {
     });
   });
 
+  describe('tool registration', () => {
+    const registered = () =>
+      vi.mocked(tool).mock.calls[0][0] as {
+        description?: string;
+        callback: (input: unknown) => Promise<unknown>;
+      };
+
+    it('passes an absent or empty description through as undefined, never as an empty string', async () => {
+      for (const definition of [
+        { name: 'lookup', parameters: { type: 'object' } },
+        { name: 'lookup', description: '', parameters: { type: 'object' } },
+      ]) {
+        vi.mocked(tool).mockClear();
+        const config = { ...baseConfig, tools: { lookup: definition } };
+
+        await createBedrockAgentsHandler()(config as any, 'hello', { lookup: vi.fn() });
+
+        expect(registered().description).toBeUndefined();
+      }
+    });
+
+    it('passes a present description through', async () => {
+      const config = { ...baseConfig, tools: { lookup: { ...toolDefinition('lookup'), description: 'Find one' } } };
+
+      await createBedrockAgentsHandler()(config as any, 'hello', { lookup: vi.fn() });
+
+      expect(registered().description).toBe('Find one');
+    });
+
+    it('returns the shared serializer text from the tool callback', async () => {
+      const cyclic: Record<string, unknown> = {};
+      cyclic.self = cyclic;
+      const cases: Array<[unknown, string]> = [
+        [{ temp: 72, city: 'Zürich' }, '{"temp":72,"city":"Zürich"}'],
+        [null, ''],
+        [cyclic, '[object Object]'],
+        [10n, '10'],
+      ];
+
+      for (const [value, expected] of cases) {
+        vi.mocked(tool).mockClear();
+        const config = { ...baseConfig, tools: { lookup: toolDefinition('lookup') } };
+        await createBedrockAgentsHandler()(config as any, 'hello', { lookup: vi.fn().mockResolvedValue(value) });
+
+        expect(await registered().callback({ q: 1 })).toBe(expected);
+      }
+    });
+  });
+
   describe('input construction', () => {
     it('preserves a lone history user message when the input is empty', async () => {
       await createBedrockAgentsHandler()(baseConfig as any, '', {}, {}, [{ role: 'user', content: 'remember this' }]);
