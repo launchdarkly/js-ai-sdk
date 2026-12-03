@@ -24,6 +24,7 @@ import {
   setUsageSpanAttributes,
   type Tool,
   type ToolHandlerFn,
+  toolResultString,
 } from '@launchdarkly/ai-server';
 import { type Context, context, INVALID_SPAN_CONTEXT, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
 import {
@@ -34,7 +35,6 @@ import {
   type BedrockModelOptions,
   BeforeModelCallEvent,
   BeforeToolCallEvent,
-  type JSONValue,
   type MessageData,
   type ModelStreamUpdateEvent,
   tool,
@@ -211,10 +211,15 @@ function buildTools(configTools: Record<string, Tool>, handlers: Record<string, 
     return [
       tool({
         name,
-        description: definition.description ?? '',
+        // Strands' types declare a non-empty description and its registry rejects '', but an
+        // absent one is accepted at runtime and dropped from the request, which is Go's
+        // omit-when-empty shape. An explicit '' is treated the same way. The cast is the
+        // mismatch between Strands' type and what it accepts.
+        description: (definition.description || undefined) as string,
         inputSchema: definition.parameters,
         // Closed over, not looked up by name: the Strands loop can only dispatch what it was given.
-        callback: async (input) => (await (handler as (input: unknown) => unknown)(input)) as JSONValue,
+        // The shared serializer keeps tool output text on every provider, not Strands' native form.
+        callback: async (input) => toolResultString(await (handler as (input: unknown) => unknown)(input)),
       }),
     ];
   });

@@ -245,7 +245,8 @@ function offeredTools(
     tools.push({
       toolSpec: {
         name,
-        description: definition.description ?? '',
+        // An absent description is omitted, as Go does; an empty one would be sent as ''.
+        ...(definition.description ? { description: definition.description } : {}),
         inputSchema: { json: definition.parameters },
       },
     } as BedrockTool);
