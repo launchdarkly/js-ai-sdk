@@ -20,6 +20,7 @@ import {
   configInternal,
   createHandlerInternal,
   endSpanOnce,
+  isFunctionTool,
   type LDContext,
   type Message,
   type NativeTool,
@@ -37,6 +38,7 @@ import {
   type Tool,
   type ToolDefinitionInput,
   type ToolHandlerFn,
+  toolResultString,
   toSemconvFinishReason,
 } from '@launchdarkly/ai-server';
 import { type Context, context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
@@ -79,15 +81,16 @@ function emptyUsage(): RawUsage {
   };
 }
 
-function mapUsage(usage: Record<string, unknown> | undefined): RawUsage {
-  const input = numberOrZero(usage?.inputTokens);
-  const output = numberOrZero(usage?.outputTokens);
-  const cacheRead = numberOrZero(usage?.cacheReadInputTokens);
-  const cacheCreation = numberOrZero(usage?.cacheWriteInputTokens);
+function mapUsage(usage: Record<string, unknown> | undefined): RawUsage | undefined {
+  if (!usage) return undefined;
+  const input = numberOrZero(usage.inputTokens);
+  const output = numberOrZero(usage.outputTokens);
+  const cacheRead = numberOrZero(usage.cacheReadInputTokens);
+  const cacheCreation = numberOrZero(usage.cacheWriteInputTokens);
   return {
     input_tokens: input,
     output_tokens: output,
-    total_tokens: numberOrZero(usage?.totalTokens) || input + output,
+    total_tokens: numberOrZero(usage.totalTokens) || input + output,
     cache_read_input_tokens: cacheRead,
     cache_creation_input_tokens: cacheCreation,
   };
@@ -139,17 +142,28 @@ function inferenceConfig(parameters: Record<string, unknown> | undefined): Conve
   return Object.keys(config).length > 0 ? config : undefined;
 }
 
+// Converse rejects blank text blocks, so blank text is dropped and an otherwise empty turn
+// carries this provider-safe sentinel.
+const EMPTY_TEXT = '.';
+
+function textBlock(text: string): ContentBlock[] {
+  return [{ text: text.trim() ? text : EMPTY_TEXT }];
+}
+
 function mapHistoryContent(content: unknown): ContentBlock[] {
-  if (typeof content === 'string') return [{ text: content }];
-  if (!Array.isArray(content)) return [];
-  return (
+  if (typeof content === 'string') return textBlock(content);
+  if (!Array.isArray(content)) return textBlock('');
+  const blocks = (
     content as Array<{
       type?: unknown;
       text?: unknown;
       source?: { type?: unknown; media_type?: unknown; data?: unknown };
     }>
   ).flatMap((block): ContentBlock[] => {
-    if (block.type === 'text') return [{ text: String(block.text ?? '') }];
+    if (block.type === 'text') {
+      const text = String(block.text ?? '');
+      return text.trim() ? [{ text }] : [];
+    }
     if (block.type !== 'image') return [];
     if (block.source?.type === 'url') {
       throw new Error('Bedrock URL image history requires an explicit download-to-bytes policy');
@@ -169,6 +183,7 @@ function mapHistoryContent(content: unknown): ContentBlock[] {
     }
     return [];
   });
+  return blocks.length ? blocks : textBlock('');
 }
 
 function buildConversation(
@@ -186,7 +201,7 @@ function buildConversation(
     if (system.length) systemText = parseTemplate(system.map((message) => message.content).join('\n'), variables);
     for (const message of config.messages) {
       if (message.role !== 'user' && message.role !== 'assistant') continue;
-      messages.push({ role: message.role, content: [{ text: parseTemplate(message.content, variables) }] });
+      messages.push({ role: message.role, content: textBlock(parseTemplate(message.content, variables)) });
     }
   } else if (config.instructions) {
     systemText = parseTemplate(config.instructions, variables);
@@ -198,7 +213,7 @@ function buildConversation(
   }
 
   if (userInput || messages.at(-1)?.role !== 'user') {
-    messages.push({ role: 'user', content: [{ text: userInput }] });
+    messages.push({ role: 'user', content: textBlock(userInput) });
   }
 
   if (includeOutputFormat && config.outputFormat) {
@@ -209,22 +224,33 @@ function buildConversation(
   return { messages, ...(systemText ? { system: [{ text: systemText }] } : {}) };
 }
 
-function buildTools(
-  configTools: Record<string, Tool>,
+type ToolExecutable = (input: unknown) => unknown;
+
+/**
+ * The request's tool selection: only tools named in `config.tools` with an own callable handler.
+ * This map is both what the model is offered and the only place a requested tool may resolve, so a
+ * provider-returned name outside it fails closed.
+ */
+function offeredTools(
+  configTools: Record<string, Tool> | undefined,
   handlers: Record<string, ToolHandlerFn | NativeTool>,
-): BedrockTool[] {
-  return Object.entries(configTools)
-    .filter(([name]) => typeof handlers[name] === 'function')
-    .map(
-      ([name, definition]) =>
-        ({
-          toolSpec: {
-            name,
-            description: definition.description ?? '',
-            inputSchema: { json: definition.parameters },
-          },
-        }) as BedrockTool,
-    );
+): { tools: BedrockTool[]; execute: Map<string, ToolExecutable> } {
+  const execute = new Map<string, ToolExecutable>();
+  const tools: BedrockTool[] = [];
+  for (const [name, definition] of Object.entries(configTools ?? {})) {
+    if (!Object.hasOwn(handlers, name)) continue;
+    const handler = handlers[name];
+    if (!isFunctionTool(name, handler)) continue;
+    execute.set(name, handler as ToolExecutable);
+    tools.push({
+      toolSpec: {
+        name,
+        description: definition.description ?? '',
+        inputSchema: { json: definition.parameters },
+      },
+    } as BedrockTool);
+  }
+  return { tools, execute };
 }
 
 function toSpanParts(content: ContentBlock[] | undefined): SpanMessagePart[] {
@@ -283,7 +309,7 @@ function startModelSpan(
 function finishModelSpan(
   span: Span,
   modelId: string,
-  usage: RawUsage,
+  usage: RawUsage | undefined,
   responseContent: ContentBlock[],
   stopReason?: string,
   captureContent = false,
@@ -291,7 +317,8 @@ function finishModelSpan(
   span.setAttribute('gen_ai.response.model', modelId);
   const finishReason = toSemconvFinishReason(stopReason);
   if (finishReason) span.setAttribute('gen_ai.response.finish_reasons', [finishReason]);
-  setUsageSpanAttributes(span, addCachedTokensToInput(usage));
+  // Absent usage stays absent: writing zeros would claim the turn cost nothing.
+  if (usage) setUsageSpanAttributes(span, addCachedTokensToInput(usage));
   setOutputContentAttributes(span, captureContent, [{ role: 'assistant', parts: toSpanParts(responseContent) }]);
   span.setStatus({ code: SpanStatusCode.OK });
   span.end();
@@ -327,7 +354,7 @@ function buildRequest(
 
 async function executeTools(
   content: ContentBlock[],
-  handlers: Record<string, ToolHandlerFn | NativeTool>,
+  execute: Map<string, ToolExecutable>,
   parentContext: Context,
   captureContent: boolean,
 ): Promise<ContentBlock[]> {
@@ -342,16 +369,17 @@ async function executeTools(
         span.setAttribute('gen_ai.tool.call.id', toolUse.toolUseId ?? '');
         setToolCallContentAttributes(span, captureContent, { arguments: toolUse.input });
         try {
-          const handler = handlers[name];
-          if (typeof handler !== 'function') throw new Error(`No handler registered for tool "${name}"`);
-          const result = await (handler as (input: unknown) => unknown)(toolUse.input);
+          // Only the offered map may dispatch: the model's requested name is untrusted.
+          const handler = execute.get(name);
+          if (!handler) throw new Error(`No handler registered for tool "${name}"`);
+          const result = await handler(toolUse.input);
           setToolCallContentAttributes(span, captureContent, { result });
           span.setStatus({ code: SpanStatusCode.OK });
           span.end();
           return {
             toolResult: {
               toolUseId: toolUse.toolUseId ?? '',
-              content: typeof result === 'object' && result !== null ? [{ json: result }] : [{ text: String(result) }],
+              content: [{ text: toolResultString(result) }],
             },
           } as ContentBlock;
         } catch (error) {
@@ -370,12 +398,14 @@ export function createBedrockMessagesHandler(options: BedrockMessagesHandlerOpti
 /** @internal Builds the handler without reporting helper usage. */
 export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHandlerOptions = {}): ProviderHandler {
   const client = createClient(options);
-  const captureContent = options.captureContent ?? false;
 
-  return createHandlerInternal(
+  const handler = createHandlerInternal(
     ['Bedrock', 'messages'],
-    async (config, userInput = '', toolHandlers = {}, variables = {}, history) =>
-      trace.getTracer(TRACER_NAME).startActiveSpan('invoke_agent', async (root) => {
+    async (config, userInput = '', toolHandlers = {}, variables = {}, history) => {
+      // Resolved per run, not per factory call, so an unset option follows `configure()` and
+      // defaults on.
+      const captureContent = handler.captureContent === true;
+      return trace.getTracer(TRACER_NAME).startActiveSpan('invoke_agent', async (root) => {
         const modelId = resolveBedrockModelId(config);
         root.setAttribute('gen_ai.operation.name', 'invoke_agent');
         setModelIdentityAttributes(root, 'aws.bedrock', modelId);
@@ -383,8 +413,9 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
         const parentContext = trace.setSpan(context.active(), root);
         const built = buildConversation(config, userInput, variables, history);
         const conversation = [...built.messages];
-        const tools = config.tools ? buildTools(config.tools, toolHandlers) : [];
+        const { tools, execute } = offeredTools(config.tools, toolHandlers);
         const totalUsage = emptyUsage();
+        let usageReported = false;
         let output = '';
 
         try {
@@ -400,7 +431,10 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
             }
             const content = response.output?.message?.content ?? [];
             const usage = mapUsage(response.usage as Record<string, unknown> | undefined);
-            addUsage(totalUsage, usage);
+            if (usage) {
+              addUsage(totalUsage, usage);
+              usageReported = true;
+            }
             finishModelSpan(modelSpan, modelId, usage, content, response.stopReason, captureContent);
 
             if (response.stopReason !== 'tool_use') {
@@ -411,12 +445,12 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
             conversation.push(response.output?.message ?? { role: 'assistant', content });
             conversation.push({
               role: 'user',
-              content: await executeTools(content, toolHandlers, parentContext, captureContent),
+              content: await executeTools(content, execute, parentContext, captureContent),
             });
           }
 
           root.setAttribute('gen_ai.response.model', modelId);
-          setUsageSpanAttributes(root, addCachedTokensToInput(totalUsage));
+          if (usageReported) setUsageSpanAttributes(root, addCachedTokensToInput(totalUsage));
           setOutputContentAttributes(root, captureContent, [
             { role: 'assistant', parts: [{ type: 'text', content: output }] },
           ]);
@@ -424,12 +458,14 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
           root.end();
           return { output, usage: responseUsage(totalUsage) };
         } catch (error) {
-          if (totalUsage.total_tokens > 0) setUsageSpanAttributes(root, addCachedTokensToInput(totalUsage));
+          if (usageReported) setUsageSpanAttributes(root, addCachedTokensToInput(totalUsage));
           failSpan(root, error);
           throw error;
         }
-      }),
+      });
+    },
     async function* streamHandler(config, userInput = '', toolHandlers = {}, variables = {}, history) {
+      const captureContent = handler.captureContent === true;
       const root = trace.getTracer(TRACER_NAME).startSpan('invoke_agent');
       const ended = new Set<Span>();
       const modelId = resolveBedrockModelId(config);
@@ -439,8 +475,9 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
       const parentContext = trace.setSpan(context.active(), root);
       const built = buildConversation(config, userInput, variables, history, false);
       const conversation = [...built.messages];
-      const tools = config.tools ? buildTools(config.tools, toolHandlers) : [];
+      const { tools, execute } = offeredTools(config.tools, toolHandlers);
       const totalUsage = emptyUsage();
+      let usageReported = false;
       let output = '';
       let openModelSpan: Span | undefined;
 
@@ -453,7 +490,7 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
           const content: ContentBlock[] = [];
           const toolInputs = new Map<number, { toolUseId: string; name: string; input: string }>();
           let stopReason: string | undefined;
-          let turnUsage = emptyUsage();
+          let turnUsage: RawUsage | undefined;
           let turnText = '';
 
           for await (const event of response.stream ?? []) {
@@ -496,7 +533,10 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
               },
             });
           }
-          addUsage(totalUsage, turnUsage);
+          if (turnUsage) {
+            addUsage(totalUsage, turnUsage);
+            usageReported = true;
+          }
           finishModelSpan(modelSpan, modelId, turnUsage, content, stopReason, captureContent);
           openModelSpan = undefined;
           if (stopReason !== 'tool_use') break;
@@ -504,12 +544,12 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
           conversation.push({ role: 'assistant', content });
           conversation.push({
             role: 'user',
-            content: await executeTools(content, toolHandlers, parentContext, captureContent),
+            content: await executeTools(content, execute, parentContext, captureContent),
           });
         }
 
         root.setAttribute('gen_ai.response.model', modelId);
-        setUsageSpanAttributes(root, addCachedTokensToInput(totalUsage));
+        if (usageReported) setUsageSpanAttributes(root, addCachedTokensToInput(totalUsage));
         setOutputContentAttributes(root, captureContent, [
           { role: 'assistant', parts: [{ type: 'text', content: output }] },
         ]);
@@ -518,7 +558,7 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
         yield { type: 'done' as const, output, usage: responseUsage(totalUsage) };
       } catch (error) {
         if (openModelSpan) failSpan(openModelSpan, error, ended);
-        if (totalUsage.total_tokens > 0) setUsageSpanAttributes(root, addCachedTokensToInput(totalUsage));
+        if (usageReported) setUsageSpanAttributes(root, addCachedTokensToInput(totalUsage));
         failSpan(root, error, ended);
         throw error;
       } finally {
@@ -526,8 +566,9 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
         endSpanOnce(root, ended, true);
       }
     },
-    captureContent,
+    options.captureContent,
   );
+  return handler;
 }
 
 export const bedrockMessages = (

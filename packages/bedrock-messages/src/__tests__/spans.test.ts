@@ -79,4 +79,71 @@ describe('bedrock-messages span tree against a real tracer', () => {
     expect(chat.attributes['launchdarkly.stream.abandoned']).toBe(true);
     expect(chat.status.code).toBe(0);
   });
+
+  it('captures content by default, honours an explicit override, and resolves it per call', async () => {
+    mockSend.mockResolvedValue({
+      output: { message: { role: 'assistant', content: [{ text: 'hello' }] } },
+      stopReason: 'end_turn',
+      usage: { inputTokens: 7, outputTokens: 3, totalTokens: 10 },
+    });
+    const handler = createBedrockMessagesHandler();
+
+    await handler(baseConfig as never, 'hello');
+    expect(named('chat')[0].attributes['gen_ai.input.messages']).toBeDefined();
+    expect(root()?.attributes['gen_ai.output.messages']).toBeDefined();
+
+    exporter.reset();
+    handler.captureContent = false;
+    await handler(baseConfig as never, 'hello');
+    expect(named('chat')[0].attributes['gen_ai.input.messages']).toBeUndefined();
+    expect(root()?.attributes['gen_ai.output.messages']).toBeUndefined();
+
+    exporter.reset();
+    await createBedrockMessagesHandler({ captureContent: false })(baseConfig as never, 'hello');
+    expect(named('chat')[0].attributes['gen_ai.input.messages']).toBeUndefined();
+
+    exporter.reset();
+    await createBedrockMessagesHandler({ captureContent: true })(baseConfig as never, 'hello');
+    expect(named('chat')[0].attributes['gen_ai.input.messages']).toBeDefined();
+  });
+
+  it('writes no usage attributes when the provider reports none', async () => {
+    mockSend.mockResolvedValue({
+      output: { message: { role: 'assistant', content: [{ text: 'hello' }] } },
+      stopReason: 'end_turn',
+    });
+
+    await createBedrockMessagesHandler()(baseConfig as never, 'hello');
+
+    expect(root()?.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+    expect(named('chat')[0].attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+  });
+
+  it('writes usage attributes when the provider reports zero', async () => {
+    mockSend.mockResolvedValue({
+      output: { message: { role: 'assistant', content: [{ text: 'hello' }] } },
+      stopReason: 'end_turn',
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    });
+
+    await createBedrockMessagesHandler()(baseConfig as never, 'hello');
+
+    expect(root()?.attributes['gen_ai.usage.input_tokens']).toBe(0);
+    expect(named('chat')[0].attributes['gen_ai.usage.input_tokens']).toBe(0);
+  });
+
+  it('writes no usage attributes when a stream reports none', async () => {
+    mockSend.mockResolvedValue({
+      stream: (async function* () {
+        yield { contentBlockDelta: { delta: { text: 'hi' } } };
+      })(),
+    });
+
+    for await (const _event of createBedrockMessagesHandler().stream!(baseConfig as never, 'hello')) {
+      // Drain
+    }
+
+    expect(root()?.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+    expect(named('chat')[0].attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+  });
 });

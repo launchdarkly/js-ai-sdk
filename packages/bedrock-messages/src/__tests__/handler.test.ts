@@ -21,6 +21,7 @@ vi.mock('@aws-sdk/client-bedrock-runtime', () => {
   return { BedrockRuntimeClient, ConverseCommand, ConverseStreamCommand };
 });
 
+import { NativeTool } from '@launchdarkly/ai-server';
 import { createBedrockMessagesHandler } from '../handler.js';
 
 const baseConfig = {
@@ -41,6 +42,18 @@ function response(text = 'hello') {
     usage: { inputTokens: 7, outputTokens: 3, totalTokens: 10 },
   };
 }
+
+function toolUseResponse(name: string, input: Record<string, unknown> = {}) {
+  return {
+    output: {
+      message: { role: 'assistant', content: [{ toolUse: { toolUseId: 'tool-1', name, input } }] },
+    },
+    stopReason: 'tool_use',
+    usage: { inputTokens: 4, outputTokens: 2, totalTokens: 6 },
+  };
+}
+
+const toolDefinition = (name: string) => ({ name, description: '', parameters: { type: 'object' } });
 
 describe('createBedrockMessagesHandler', () => {
   beforeEach(() => {
@@ -229,5 +242,161 @@ describe('createBedrockMessagesHandler', () => {
         usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
       },
     ]);
+  });
+
+  describe('tool authorization', () => {
+    it('refuses to execute a handler that config.tools did not offer', async () => {
+      const client = {
+        send: vi.fn().mockResolvedValueOnce(toolUseResponse('secret')).mockResolvedValueOnce(response('ok')),
+      };
+      const config = { ...baseConfig, tools: { allowed: toolDefinition('allowed') } };
+      const secret = vi.fn().mockResolvedValue('leaked');
+
+      await expect(
+        createBedrockMessagesHandler({ client: client as any })(config as any, 'hello', {
+          allowed: vi.fn().mockResolvedValue('ok'),
+          secret,
+        }),
+      ).rejects.toThrow('secret');
+
+      expect(secret).not.toHaveBeenCalled();
+      const offered = client.send.mock.calls[0][0].input.toolConfig.tools.map((t: any) => t.toolSpec.name);
+      expect(offered).toEqual(['allowed']);
+    });
+
+    it('refuses a tool name that was never registered', async () => {
+      const client = {
+        send: vi.fn().mockResolvedValueOnce(toolUseResponse('ghost')).mockResolvedValueOnce(response('ok')),
+      };
+      const config = { ...baseConfig, tools: { allowed: toolDefinition('allowed') } };
+
+      await expect(createBedrockMessagesHandler({ client: client as any })(config as any, 'hello', {})).rejects.toThrow(
+        'ghost',
+      );
+    });
+
+    it('does not offer or execute an inherited property name such as constructor', async () => {
+      const client = {
+        send: vi.fn().mockResolvedValueOnce(toolUseResponse('constructor')).mockResolvedValueOnce(response('ok')),
+      };
+      const config = { ...baseConfig, tools: { constructor: toolDefinition('constructor') } };
+
+      await expect(createBedrockMessagesHandler({ client: client as any })(config as any, 'hello', {})).rejects.toThrow(
+        'constructor',
+      );
+
+      expect(client.send.mock.calls[0][0].input.toolConfig).toBeUndefined();
+    });
+
+    it('skips a NativeTool rather than offering it as a function tool', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const client = {
+        send: vi.fn().mockResolvedValueOnce(toolUseResponse('nativeLookup')).mockResolvedValueOnce(response('ok')),
+      };
+      const config = {
+        ...baseConfig,
+        tools: { allowed: toolDefinition('allowed'), nativeLookup: toolDefinition('nativeLookup') },
+      };
+      const handlers = {
+        allowed: vi.fn().mockResolvedValue('ok'),
+        nativeLookup: new NativeTool(Symbol('web'), 'WebSearch'),
+      };
+
+      await expect(
+        createBedrockMessagesHandler({ client: client as any })(config as any, 'hello', handlers),
+      ).rejects.toThrow('nativeLookup');
+
+      const offered = client.send.mock.calls[0][0].input.toolConfig.tools.map((t: any) => t.toolSpec.name);
+      expect(offered).toEqual(['allowed']);
+      expect(warn).toHaveBeenCalledTimes(1);
+      warn.mockRestore();
+    });
+
+    it('fails closed on the streaming path when the model requests an unoffered tool', async () => {
+      async function* stream() {
+        yield {
+          contentBlockStart: { contentBlockIndex: 0, start: { toolUse: { toolUseId: 't1', name: 'secret' } } },
+        };
+        yield { messageStop: { stopReason: 'tool_use' } };
+        yield { metadata: { usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } } };
+      }
+      const client = { send: vi.fn().mockResolvedValue({ stream: stream() }) };
+      const config = { ...baseConfig, tools: { allowed: toolDefinition('allowed') } };
+      const secret = vi.fn().mockResolvedValue('leaked');
+      const handler = createBedrockMessagesHandler({ client: client as any });
+
+      await expect(
+        (async () => {
+          for await (const _event of handler.stream!(config as any, 'hello', { secret })) {
+            // Drain the stream so the tool loop runs.
+          }
+        })(),
+      ).rejects.toThrow('secret');
+      expect(secret).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('blank text', () => {
+    it.each(['', '   '])('sends a nonblank user turn for instructions-only input %j', async (input) => {
+      const client = { send: vi.fn().mockResolvedValue(response()) };
+      const config = { model: baseConfig.model, provider: baseConfig.provider, instructions: 'Be concise.' };
+
+      await createBedrockMessagesHandler({ client: client as any })(config as any, input);
+
+      expect(client.send.mock.calls[0][0].input.messages).toEqual([{ role: 'user', content: [{ text: '.' }] }]);
+    });
+
+    it('replaces a blank config message with the sentinel', async () => {
+      const client = { send: vi.fn().mockResolvedValue(response()) };
+      const config = {
+        model: baseConfig.model,
+        provider: baseConfig.provider,
+        messages: [{ role: 'user', content: '' }],
+      };
+
+      await createBedrockMessagesHandler({ client: client as any })(config as any, '');
+
+      expect(client.send.mock.calls[0][0].input.messages).toEqual([{ role: 'user', content: [{ text: '.' }] }]);
+    });
+
+    it('replaces a blank history text block with the sentinel', async () => {
+      const client = { send: vi.fn().mockResolvedValue(response()) };
+
+      await createBedrockMessagesHandler({ client: client as any })(baseConfig as any, 'hello', {}, {}, [
+        { role: 'assistant', content: [{ type: 'text', text: '   ' }] },
+      ]);
+
+      expect(client.send.mock.calls[0][0].input.messages).toEqual([
+        { role: 'assistant', content: [{ text: '.' }] },
+        { role: 'user', content: [{ text: 'hello' }] },
+      ]);
+    });
+  });
+
+  describe('tool result serialization', () => {
+    async function runTool(toolResult: unknown) {
+      const client = {
+        send: vi.fn().mockResolvedValueOnce(toolUseResponse('lookup')).mockResolvedValueOnce(response('done')),
+      };
+      const config = { ...baseConfig, tools: { lookup: toolDefinition('lookup') } };
+      await createBedrockMessagesHandler({ client: client as any })(config as any, 'hello', {
+        lookup: vi.fn().mockResolvedValue(toolResult),
+      });
+      return client.send.mock.calls[1][0].input.messages.at(-1).content[0].toolResult.content;
+    }
+
+    it('sends a non-ASCII object as JSON text', async () => {
+      expect(await runTool({ temp: 72, city: 'Zürich' })).toEqual([{ text: '{"temp":72,"city":"Zürich"}' }]);
+    });
+
+    it('falls back safely for a cyclic object', async () => {
+      const cyclic: Record<string, unknown> = {};
+      cyclic.self = cyclic;
+      expect(await runTool(cyclic)).toEqual([{ text: '[object Object]' }]);
+    });
+
+    it('serializes a BigInt result', async () => {
+      expect(await runTool(10n)).toEqual([{ text: '10' }]);
+    });
   });
 });
