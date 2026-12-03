@@ -436,7 +436,15 @@ export function toolResultString(value: unknown): string {
   }
 }
 
-/** A string passes through unchanged; anything else becomes JSON. */
+/**
+ * A string passes through unchanged; anything else becomes JSON, falling back for a value JSON
+ * cannot encode (a cycle, a BigInt) rather than failing the tool span.
+ */
 function stringifyToolValue(value: unknown): string {
-  return typeof value === 'string' ? value : JSON.stringify(value ?? null);
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value ?? null);
+  } catch {
+    return String(value);
+  }
 }
