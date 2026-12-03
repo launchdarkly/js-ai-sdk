@@ -852,6 +852,11 @@ export type RunOptions = {
     concurrency?: number;
     pollIntervalSeconds?: number;
     pollTimeoutSeconds?: number;
+    github?: {
+        repository?: string;
+        commitSha?: string;
+        pullRequestNumber?: number;
+    } | false;
 } & ({
     handler: ProviderHandler;
     handlers?: never;
@@ -1177,7 +1182,7 @@ export type WriteSkillsOptions = {
 
 // Warnings were encountered during analysis:
 //
-// temp/dts/evaluations.d.ts:48:5 - (ae-forgotten-export) The symbol "Transport" needs to be exported by the entry point index.d.ts
+// temp/dts/evaluations.d.ts:49:5 - (ae-forgotten-export) The symbol "Transport" needs to be exported by the entry point index.d.ts
 // temp/dts/skills-fdv2.d.ts:460:5 - (ae-forgotten-export) The symbol "Requester" needs to be exported by the entry point index.d.ts
 // temp/dts/types.d.ts:425:5 - (ae-forgotten-export) The symbol "parseGraphTopology" needs to be exported by the entry point index.d.ts
 // temp/dts/utils.d.ts:44:5 - (ae-forgotten-export) The symbol "StreamHandlerInput" needs to be exported by the entry point index.d.ts

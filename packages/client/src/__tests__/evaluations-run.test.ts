@@ -700,6 +700,100 @@ describe('run create body', () => {
   });
 });
 
+describe('run create body from GitHub Actions', () => {
+  const SHA = 'f3b1c2d4e5a6978877665544332211aabbccddee';
+  const GITHUB_ENV = {
+    GITHUB_ACTIONS: 'true',
+    GITHUB_REPOSITORY: 'launchdarkly/js-ai-sdk',
+    GITHUB_SHA: SHA,
+    GITHUB_REF: 'refs/pull/123/merge',
+  };
+  const runBody = (api: FakeApi) => api.calls.find((call) => call.path === RUN_PATH)?.body;
+
+  it('sends source github with the detected repository, commit and pull request', async () => {
+    const api = routeHostedRun(new FakeApi());
+    await makeModule(api, { env: GITHUB_ENV }).run(hosted());
+    expect(runBody(api)).toEqual({
+      source: 'github',
+      datasetId: 'ds-id',
+      repository: 'launchdarkly/js-ai-sdk',
+      commitSha: SHA,
+      pullRequestNumber: 123,
+    });
+  });
+
+  it('reads the pull request number from the event file', async () => {
+    const api = routeInlineRun(new FakeApi(), 1);
+    const env = { ...GITHUB_ENV, GITHUB_REF: 'refs/heads/feature', GITHUB_EVENT_PATH: '/github/event.json' };
+    const readEventFile = () => JSON.stringify({ pull_request: { number: 77 } });
+    await makeModule(api, { env, readEventFile }).run(inline([{ input: 'a' }]));
+    expect(runBody(api)).toEqual({
+      source: 'github',
+      repository: 'launchdarkly/js-ai-sdk',
+      commitSha: SHA,
+      pullRequestNumber: 77,
+    });
+  });
+
+  it('lets the github option override detected values', async () => {
+    const api = routeHostedRun(new FakeApi());
+    await makeModule(api, { env: GITHUB_ENV }).run(hosted({ github: { commitSha: 'abc1234', pullRequestNumber: 9 } }));
+    expect(runBody(api)).toEqual({
+      source: 'github',
+      datasetId: 'ds-id',
+      repository: 'launchdarkly/js-ai-sdk',
+      commitSha: 'abc1234',
+      pullRequestNumber: 9,
+    });
+  });
+
+  it('sends only the fields the caller set outside GitHub Actions', async () => {
+    const api = routeHostedRun(new FakeApi());
+    await makeModule(api).run(hosted({ github: { repository: 'acme/app' } }));
+    expect(runBody(api)).toEqual({ source: 'github', datasetId: 'ds-id', repository: 'acme/app' });
+  });
+
+  it('sends source api when github is false', async () => {
+    const api = routeHostedRun(new FakeApi());
+    const readEventFile = () => {
+      throw new Error('must not be read');
+    };
+    await makeModule(api, { env: { ...GITHUB_ENV, GITHUB_EVENT_PATH: '/e.json' }, readEventFile }).run(
+      hosted({ github: false }),
+    );
+    expect(runBody(api)).toEqual({ source: 'api', datasetId: 'ds-id' });
+  });
+
+  it('does not fail the run when the event file cannot be read', async () => {
+    const api = routeHostedRun(new FakeApi());
+    const env = { ...GITHUB_ENV, GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_PATH: '/missing.json' };
+    const readEventFile = () => {
+      throw new Error('ENOENT');
+    };
+    const result = await makeModule(api, { env, readEventFile }).run(hosted());
+    expect(result.runId).toBe('run-1');
+    expect(runBody(api)).toEqual({
+      source: 'github',
+      datasetId: 'ds-id',
+      repository: 'launchdarkly/js-ai-sdk',
+      commitSha: SHA,
+    });
+  });
+
+  it.each([
+    [{ repository: 'no-slash' }, /github\.repository/],
+    [{ commitSha: 'NOT-A-SHA' }, /github\.commitSha/],
+    [{ pullRequestNumber: 0 }, /github\.pullRequestNumber/],
+    [{ pullRequestNumber: 1.5 }, /github\.pullRequestNumber/],
+    [{ pullRequestNumber: 2_147_483_648 }, /github\.pullRequestNumber/],
+    ['yes', /github must be an object or false/],
+  ])('rejects github %j before any network I/O', async (github, message) => {
+    const api = routeHostedRun(new FakeApi());
+    await expect(makeModule(api).run(hosted({ github }))).rejects.toThrow(message);
+    expect(api.calls).toEqual([]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // AI Config source
 // ---------------------------------------------------------------------------
