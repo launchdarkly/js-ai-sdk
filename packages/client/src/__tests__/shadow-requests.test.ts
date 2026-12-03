@@ -1,6 +1,11 @@
 import { context as otelContext, trace } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
-import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
+import {
+  BasicTracerProvider,
+  InMemorySpanExporter,
+  type ReadableSpan,
+  SimpleSpanProcessor,
+} from '@opentelemetry/sdk-trace-base';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { mockLdInit, forcedDigest } = vi.hoisted(() => ({ mockLdInit: vi.fn(), forcedDigest: { value: '' } }));
@@ -115,6 +120,37 @@ function recorder(provider: string, output = 'ok', opts: { rejects?: boolean; sl
   }) as ProviderHandler;
   handler.providesFor = [provider, 'messages'];
   return { calls, handler };
+}
+
+const spanExporter = new InMemorySpanExporter();
+const spanTracer = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(spanExporter)] }).getTracer(
+  'test',
+);
+
+/** A recorder whose handler opens a real root span, as a provider handler does, and writes the LaunchDarkly attributes on it. */
+function spanRecorder(provider: string, output = 'ok') {
+  const inner = recorder(provider, output);
+  const handler = ((cfg, input, tools, variables, history) =>
+    spanTracer.startActiveSpan('invoke_agent', async (span) => {
+      try {
+        setLdSpanAttributes(span, variables);
+        return await inner.handler(cfg, input, tools, variables, history);
+      } finally {
+        span.end();
+      }
+    })) as ProviderHandler;
+  handler.providesFor = inner.handler.providesFor;
+  return { calls: inner.calls, handler };
+}
+
+/** The served and shadow root spans, told apart by the shadow marker. */
+function rootSpans(): { served: ReadableSpan; shadow: ReadableSpan } {
+  const spans = spanExporter.getFinishedSpans();
+  const served = spans.filter((s) => !s.attributes['launchdarkly.is_shadow']);
+  const shadow = spans.filter((s) => s.attributes['launchdarkly.is_shadow']);
+  expect(served).toHaveLength(1);
+  expect(shadow).toHaveLength(1);
+  return { served: served[0], shadow: shadow[0] };
 }
 
 type Event = [name: string, data: Record<string, unknown>, value: unknown];
@@ -737,27 +773,23 @@ describe('shadow events and spans', () => {
     (client as unknown as Record<string, unknown>)._featureStore = {
       getInitMetaData: () => ({ environmentId: 'env-123' }),
     };
-    const { a, b } = await invoke(client);
-    const primarySpan = { setAttribute: vi.fn(), addEvent: vi.fn() };
-    const shadowSpan = { setAttribute: vi.fn(), addEvent: vi.fn() };
-    setLdSpanAttributes(primarySpan as never, a.calls[0].variables as Record<string, unknown>);
-    setLdSpanAttributes(shadowSpan as never, b.calls[0].variables as Record<string, unknown>);
-    expect(primarySpan.setAttribute).toHaveBeenCalledWith('launchdarkly.environment.id', 'env-123');
-    expect(primarySpan.addEvent).toHaveBeenCalledWith(
-      'feature_flag',
-      expect.objectContaining({ 'feature_flag.set.id': 'env-123' }),
-    );
-    expect(shadowSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.environment.id', 'env-123');
-    expect(shadowSpan.addEvent).not.toHaveBeenCalled();
+    spanExporter.reset();
+    await invoke(client, { a: spanRecorder('TestProvider'), b: spanRecorder('ShadowProvider') });
+    const { served, shadow } = rootSpans();
+    expect(served.attributes['launchdarkly.environment.id']).toBe('env-123');
+    const events = served.events.filter((e) => e.name === 'feature_flag');
+    expect(events).toHaveLength(1);
+    expect(events[0].attributes?.['feature_flag.set.id']).toBe('env-123');
+    expect(shadow.attributes['launchdarkly.environment.id']).toBe('env-123');
+    expect(shadow.events.filter((e) => e.name === 'feature_flag')).toEqual([]);
   });
 
   it('omits the environment ID on both root spans when it is unknown', async () => {
-    const { a, b } = await invoke(makeClient(variationA()));
-    for (const call of [a.calls[0], b.calls[0]]) {
-      const span = { setAttribute: vi.fn(), addEvent: vi.fn() };
-      setLdSpanAttributes(span as never, call.variables as Record<string, unknown>);
-      expect(span.setAttribute.mock.calls.map((c) => c[0])).not.toContain('launchdarkly.environment.id');
-      for (const event of span.addEvent.mock.calls) expect(event[1]).not.toHaveProperty('feature_flag.set.id');
+    spanExporter.reset();
+    await invoke(makeClient(variationA()), { a: spanRecorder('TestProvider'), b: spanRecorder('ShadowProvider') });
+    for (const span of Object.values(rootSpans())) {
+      expect(span.attributes).not.toHaveProperty(['launchdarkly.environment.id']);
+      for (const e of span.events) expect(e.attributes ?? {}).not.toHaveProperty(['feature_flag.set.id']);
     }
   });
 
