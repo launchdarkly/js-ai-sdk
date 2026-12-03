@@ -71,23 +71,34 @@ let warnedAboutUnreadableOtelApi = false;
  */
 let otelApiCheckSettled = false;
 
+/** Which OTel globals this SDK's copy of `@opentelemetry/api` cannot use, and who registered them. */
+interface OtelApiSkew {
+  /** The version of the API that holds the OTel registry. */
+  version: string;
+  /** This SDK's spans are no-ops, and every `feature_flag` event on them is dropped. */
+  tracer: boolean;
+  /** `context.active()` is always the root, so nothing this SDK keeps in the context survives. */
+  context: boolean;
+}
+
 /**
- * The version of `@opentelemetry/api` that holds the OTel registry, when this
- * SDK's copy cannot use what it holds; `undefined` when it can.
+ * Which OTel globals this SDK's copy of `@opentelemetry/api` cannot use, when
+ * another copy holds the OTel registry; `undefined` when it can use them all.
  *
  * Every copy shares the registry, but a copy reads it only when the copy that
  * created it is the same minor version or newer, and registers into it only
  * when the versions match exactly. Neither refusal logs anywhere a user would
- * see, so with two copies of different minors this SDK's tracer is a no-op and
- * `context.active()` is always the root: every span and `feature_flag` event
- * it emits is dropped.
+ * see. An unreadable tracer provider drops every span and `feature_flag` event
+ * this SDK emits; a context manager it can neither read nor register leaves
+ * `context.active()` always the root, so spans stop nesting and lose the
+ * conversation ID, even while a readable provider still exports them.
  *
  * Only a version mismatch counts, not a global nobody registered. A registered
  * global is unusable when this copy resolves something else in its place. With
  * `owned` (the registrations this SDK just attempted), a refused one is unusable
  * too when nothing held it, since only a version mismatch refuses that.
  */
-function unreadableOtelApiVersion(owned?: OtelGlobals): string | undefined {
+function otelApiSkew(owned?: OtelGlobals): OtelApiSkew | undefined {
   // biome-ignore lint/suspicious/noExplicitAny: the registry is an untyped, process-global object
   const registry = (globalThis as any)[OTEL_API_REGISTRY];
   if (registry?.version == null) return undefined;
@@ -95,30 +106,39 @@ function unreadableOtelApiVersion(owned?: OtelGlobals): string | undefined {
     registry.trace != null ? trace.getTracerProvider() !== registry.trace : owned !== undefined && !owned.trace;
   const contextUnusable =
     registry.context != null ? !owned?.context && !contextManagerStoresValues() : owned !== undefined && !owned.context;
-  return tracerUnusable || contextUnusable ? String(registry.version) : undefined;
+  return tracerUnusable || contextUnusable
+    ? { version: String(registry.version), tracer: tracerUnusable, context: contextUnusable }
+    : undefined;
 }
 
 /**
  * Warns, once per init/shutdown cycle, when this SDK cannot use the OTel
- * globals; see {@link unreadableOtelApiVersion}. Returns whether they are
- * unusable, so the caller can skip a warning that would misdirect.
+ * globals; see {@link otelApiSkew}. Returns what it found, so the caller can
+ * skip a warning that would misdirect.
  */
-function warnIfOtelApiUnreadable(owned?: OtelGlobals): boolean {
-  const version = unreadableOtelApiVersion(owned);
-  if (version === undefined) return false;
+function warnIfOtelApiUnreadable(owned?: OtelGlobals): OtelApiSkew | undefined {
+  const skew = otelApiSkew(owned);
+  if (skew === undefined) return undefined;
   if (!warnedAboutUnreadableOtelApi) {
     warnedAboutUnreadableOtelApi = true;
+    const effect = skew.tracer
+      ? "and this SDK's copy of the API cannot use them, so its spans and their feature_flag events " +
+        'are dropped and AI Configs will show no traces from this process.'
+      : "and this SDK's copy of the API cannot use a context manager there. " +
+        'Its spans still reach the tracer provider, if one is registered, but the active context is ' +
+        'always empty: they do not nest under the active span or one another, and they lose the ' +
+        'conversation ID and other attributes this SDK keeps in the context.';
     // biome-ignore lint/suspicious/noConsole: OTel reports neither refusal anywhere a user would see
     console.warn(
-      `[LaunchDarkly] The OpenTelemetry globals were registered by @opentelemetry/api ${version}, ` +
-        "and this SDK's copy of the API cannot use them, so its spans and their feature_flag events " +
-        'are dropped and AI Configs will show no traces from this process. A copy of the API reads ' +
-        'the globals only when they were registered by the same minor version or newer, and adds ' +
-        'its own only when the versions match exactly. Run `npm ls @opentelemetry/api` to find the ' +
-        'other copy, and make the application resolve a single version.',
+      `[LaunchDarkly] The OpenTelemetry globals were registered by @opentelemetry/api ${skew.version}, ` +
+        effect +
+        ' A copy of the API reads the globals only when they were registered by the same minor ' +
+        'version or newer, and adds its own only when the versions match exactly. Run ' +
+        '`npm ls @opentelemetry/api` to find the other copy, and make the application resolve a ' +
+        'single version.',
     );
   }
-  return true;
+  return skew;
 }
 
 const LD_OTEL_PEER_DEPS = [
@@ -239,7 +259,8 @@ async function setupTelemetry(options: InitBaseClientOptions, sdkKey: string): P
     ),
   };
   if (!owned.context) contextManager.disable();
-  if (!warnIfOtelApiUnreadable(owned) && !owned.trace) {
+  // Spans do reach that provider unless this SDK cannot read it, which the skew warning reports.
+  if (!warnIfOtelApiUnreadable(owned)?.tracer && !owned.trace) {
     // biome-ignore lint/suspicious/noConsole: OTel's own refusal goes to its diag logger, which is unset by default
     console.warn(
       '[LaunchDarkly] An OpenTelemetry tracer provider was already registered by something ' +
@@ -783,7 +804,7 @@ export async function fetchVariation(
     // biome-ignore lint/suspicious/noExplicitAny: the registry is an untyped, process-global object
     const registry = (globalThis as any)[OTEL_API_REGISTRY];
     otelApiCheckSettled =
-      warnIfOtelApiUnreadable(tracerProvider ? ownedOtelGlobals : undefined) ||
+      warnIfOtelApiUnreadable(tracerProvider ? ownedOtelGlobals : undefined) !== undefined ||
       (registry?.trace != null && registry?.context != null);
   }
   const client = getClient() as DetailClient;

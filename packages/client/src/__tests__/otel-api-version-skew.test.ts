@@ -109,6 +109,7 @@ describe('initClient when another copy of @opentelemetry/api holds the OTel glob
       expect(skew).toHaveLength(1);
       expect(skew[0]).toContain(STALE_API_VERSION);
       expect(skew[0]).toContain('npm ls @opentelemetry/api');
+      expect(skew[0]).toContain('feature_flag events are dropped');
     });
 
     it('does not claim spans go to the provider that registered first', async () => {
@@ -178,6 +179,39 @@ describe('initClient when another copy of @opentelemetry/api holds the OTel glob
       const skew = warnings(warn).filter((message) => message.includes('npm ls @opentelemetry/api'));
       expect(skew).toHaveLength(1);
       expect(skew[0]).toContain('1.99.0');
+    });
+  });
+
+  describe('from another patch of the same minor, which this SDK reads but cannot register into', () => {
+    /** This SDK's own API version, as its `registerGlobal` writes it into a fresh registry. */
+    const ownApiVersion = (): string => {
+      trace.setGlobalTracerProvider(new BasicTracerProvider());
+      const version = String(registry[OTEL_API_REGISTRY].version);
+      trace.disable();
+      delete registry[OTEL_API_REGISTRY];
+      return version;
+    };
+
+    it('warns that context is lost, without claiming the readable provider drops spans', async () => {
+      // Reading ignores the patch, so the host provider is readable and this SDK's spans export
+      // through it. Registering needs an exact match, so this SDK's context manager is refused.
+      const [major, minor, patch] = ownApiVersion().split('.').map(Number);
+      const otherPatch = `${major}.${minor}.${patch + 1}`;
+      registerFromApiCopy(otherPatch, { trace: new BasicTracerProvider() });
+
+      const { initClient } = await import('../lifecycle.js');
+      await initClient();
+
+      expect(trace.getTracer('@launchdarkly/ai-server').startSpan('invoke_agent').isRecording()).toBe(true);
+      const messages = warnings(warn);
+      const skew = messages.filter((message) => message.includes('npm ls @opentelemetry/api'));
+      expect(skew).toHaveLength(1);
+      expect(skew[0]).toContain(otherPatch);
+      expect(skew[0]).toContain('cannot use a context manager');
+      expect(skew[0]).toContain('conversation ID');
+      expect(skew[0]).not.toContain('dropped');
+      // The spans do go to the host's provider, so the foreign-provider warning still applies.
+      expect(messages.some((message) => message.includes('go wherever that provider sends them'))).toBe(true);
     });
   });
 
