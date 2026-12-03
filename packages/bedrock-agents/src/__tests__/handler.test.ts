@@ -31,7 +31,11 @@ vi.mock('@strands-agents/sdk', () => ({
   tool: vi.fn((definition) => definition),
 }));
 
+import { NativeTool } from '@launchdarkly/ai-server';
+import { tool } from '@strands-agents/sdk';
 import { createBedrockAgentsHandler } from '../handler.js';
+
+const toolDefinition = (name: string) => ({ name, description: '', parameters: { type: 'object' } });
 
 const baseConfig = {
   model: {
@@ -175,5 +179,102 @@ describe('createBedrockAgentsHandler', () => {
     const agentOptions = Agent.mock.calls[0][0];
     expect(agentOptions).not.toHaveProperty('structuredOutputSchema');
     expect(agentOptions.systemPrompt).toBe('Help {{name}}.');
+  });
+
+  describe('tool authorization', () => {
+    const offered = () => vi.mocked(tool).mock.calls.map(([definition]) => (definition as { name: string }).name);
+
+    it('offers only config-attached tools that have an own handler', async () => {
+      const config = { ...baseConfig, tools: { allowed: toolDefinition('allowed') } };
+
+      await createBedrockAgentsHandler()(config as any, 'hello', {
+        allowed: vi.fn(),
+        unattached: vi.fn(),
+        secret: vi.fn(),
+      });
+
+      expect(offered()).toEqual(['allowed']);
+    });
+
+    it('does not treat a config tool with no handler as offered', async () => {
+      const config = { ...baseConfig, tools: { missing: toolDefinition('missing') } };
+
+      await createBedrockAgentsHandler()(config as any, 'hello', {});
+
+      expect(offered()).toEqual([]);
+    });
+
+    it('does not treat an inherited property name as a registered tool', async () => {
+      const config = { ...baseConfig, tools: { constructor: toolDefinition('constructor') } };
+
+      await createBedrockAgentsHandler()(config as any, 'hello', {});
+
+      expect(offered()).toEqual([]);
+    });
+
+    it('skips a NativeTool instead of offering it as a function tool, warning once', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const config = { ...baseConfig, tools: { nativeLookup: toolDefinition('nativeLookup') } };
+      const handlers = { nativeLookup: new NativeTool(Symbol('web'), 'WebSearch') };
+      const handler = createBedrockAgentsHandler();
+
+      await handler(config as any, 'hello', handlers);
+      await handler(config as any, 'hello', handlers);
+
+      expect(offered()).toEqual([]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      warn.mockRestore();
+    });
+  });
+
+  describe('input construction', () => {
+    it('preserves a lone history user message when the input is empty', async () => {
+      await createBedrockAgentsHandler()(baseConfig as any, '', {}, {}, [{ role: 'user', content: 'remember this' }]);
+
+      expect(agentInvoke).toHaveBeenCalledWith([{ role: 'user', content: [{ text: 'remember this' }] }]);
+    });
+
+    it('preserves a lone configured user message when the input is empty', async () => {
+      const config = {
+        model: baseConfig.model,
+        provider: baseConfig.provider,
+        messages: [{ role: 'user', content: 'remember this' }],
+      };
+
+      await createBedrockAgentsHandler()(config as any, '');
+
+      expect(agentInvoke).toHaveBeenCalledWith([{ role: 'user', content: [{ text: 'remember this' }] }]);
+    });
+
+    it('uses a nonblank sentinel for instructions-only empty input', async () => {
+      await createBedrockAgentsHandler()(baseConfig as any, '');
+
+      expect(agentInvoke).toHaveBeenCalledWith('.');
+    });
+  });
+
+  describe('structured output fallback', () => {
+    it('falls back to a system instruction when the schema cannot convert', async () => {
+      const outputFormat = JSON.parse(
+        '{"type":"object","if":{"properties":{"kind":{"const":"a"}}},"then":{"required":["a"]}}',
+      );
+      const config = { ...baseConfig, outputFormat };
+
+      await createBedrockAgentsHandler()(config as any, 'hello', {}, { name: 'Ada' });
+
+      const agentOptions = Agent.mock.calls[0][0];
+      expect(agentOptions).not.toHaveProperty('structuredOutputSchema');
+      expect(agentOptions.systemPrompt).toContain('Help Ada.');
+      expect(agentOptions.systemPrompt).toContain('Respond with valid JSON matching this schema:');
+      expect(agentOptions.systemPrompt).toContain(JSON.stringify(outputFormat));
+    });
+
+    it('treats an empty schema as present and still uses native structured output', async () => {
+      await createBedrockAgentsHandler()({ ...baseConfig, outputFormat: {} } as any, 'hello', {}, { name: 'Ada' });
+
+      const agentOptions = Agent.mock.calls[0][0];
+      expect(agentOptions.structuredOutputSchema).toBeDefined();
+      expect(agentOptions.systemPrompt).toBe('Help Ada.');
+    });
   });
 });

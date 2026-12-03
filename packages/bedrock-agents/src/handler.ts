@@ -7,6 +7,7 @@ import {
   configInternal,
   createHandlerInternal,
   endSpanOnce,
+  isFunctionTool,
   type LDContext,
   type Message,
   type NativeTool,
@@ -67,15 +68,26 @@ function numberOrZero(value: unknown): number {
   return Number.isFinite(number) ? number : 0;
 }
 
-function mapUsage(usage: Record<string, unknown> | undefined): RawUsage {
-  const input = numberOrZero(usage?.inputTokens);
-  const output = numberOrZero(usage?.outputTokens);
+function mapUsage(usage: Record<string, unknown> | undefined): RawUsage | undefined {
+  if (!usage) return undefined;
+  const input = numberOrZero(usage.inputTokens);
+  const output = numberOrZero(usage.outputTokens);
   return {
     input_tokens: input,
     output_tokens: output,
-    total_tokens: numberOrZero(usage?.totalTokens) || input + output,
-    cache_read_input_tokens: numberOrZero(usage?.cacheReadInputTokens),
-    cache_creation_input_tokens: numberOrZero(usage?.cacheWriteInputTokens),
+    total_tokens: numberOrZero(usage.totalTokens) || input + output,
+    cache_read_input_tokens: numberOrZero(usage.cacheReadInputTokens),
+    cache_creation_input_tokens: numberOrZero(usage.cacheWriteInputTokens),
+  };
+}
+
+function emptyUsage(): RawUsage {
+  return {
+    input_tokens: 0,
+    output_tokens: 0,
+    total_tokens: 0,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
   };
 }
 
@@ -107,22 +119,49 @@ function systemPrompt(config: AiConfigRep, variables: Record<string, unknown>): 
   return undefined;
 }
 
-/** The Strands structured-output schema, or `undefined` when none is configured. */
-function structuredOutputSchema(outputFormat: Record<string, unknown> | undefined): z.ZodType | undefined {
-  return outputFormat && Object.keys(outputFormat).length ? z.fromJSONSchema(outputFormat) : undefined;
+function structuredOutputInstruction(outputFormat: Record<string, unknown>): string {
+  return `Respond with valid JSON matching this schema:\n${JSON.stringify(outputFormat)}`;
+}
+
+/**
+ * Strands native structured output when the schema converts, otherwise the same best-effort system
+ * instruction `bedrock-messages` uses. An empty `{}` is a present (unconstrained) schema, not an
+ * absent one, so it still takes the native path.
+ */
+function structuredOutputPlan(outputFormat: Record<string, unknown> | undefined): {
+  schema?: z.ZodType;
+  instruction?: string;
+} {
+  if (!outputFormat) return {};
+  try {
+    return { schema: z.fromJSONSchema(outputFormat) };
+  } catch {
+    return { instruction: structuredOutputInstruction(outputFormat) };
+  }
+}
+
+// Strands (like Converse) rejects blank user input, so blank text is dropped and an otherwise
+// empty turn carries this provider-safe sentinel.
+const EMPTY_TEXT = '.';
+
+function textBlock(text: string): MessageData['content'] {
+  return [{ text: text.trim() ? text : EMPTY_TEXT }];
 }
 
 function contentData(content: unknown): MessageData['content'] {
-  if (typeof content === 'string') return [{ text: content }];
-  if (!Array.isArray(content)) return [];
-  return (
+  if (typeof content === 'string') return textBlock(content);
+  if (!Array.isArray(content)) return textBlock('');
+  const blocks = (
     content as Array<{
       type?: unknown;
       text?: unknown;
       source?: { type?: unknown; media_type?: unknown; data?: unknown };
     }>
   ).flatMap((block): MessageData['content'] => {
-    if (block.type === 'text') return [{ text: String(block.text ?? '') }];
+    if (block.type === 'text') {
+      const text = String(block.text ?? '');
+      return text.trim() ? [{ text }] : [];
+    }
     if (block.type !== 'image') return [];
     if (block.source?.type === 'url') {
       throw new Error('Bedrock URL image history requires an explicit download-to-bytes policy');
@@ -142,39 +181,43 @@ function contentData(content: unknown): MessageData['content'] {
     }
     return [];
   });
+  return blocks.length ? blocks : textBlock('');
 }
 
 function buildInput(config: AiConfigRep, userInput: string, variables: Record<string, unknown>, history?: Message[]) {
   const messages: MessageData[] = [];
   for (const message of config.messages ?? []) {
     if (message.role !== 'user' && message.role !== 'assistant') continue;
-    messages.push({ role: message.role, content: [{ text: parseTemplate(message.content, variables) }] });
+    messages.push({ role: message.role, content: textBlock(parseTemplate(message.content, variables)) });
   }
   for (const message of history ?? []) {
     if (message.role !== 'user' && message.role !== 'assistant') continue;
     messages.push({ role: message.role, content: contentData(message.content) });
   }
-  if (userInput || messages.at(-1)?.role !== 'user') messages.push({ role: 'user', content: [{ text: userInput }] });
-  return messages.length === 1 && messages[0].role === 'user' && messages[0].content.length === 1
-    ? userInput
-    : messages;
+  const appendedInput = Boolean(userInput || messages.at(-1)?.role !== 'user');
+  if (appendedInput) messages.push({ role: 'user', content: textBlock(userInput) });
+  // Collapse to a bare string only when the sole turn is the input just appended. A lone
+  // configured or history user turn keeps its content instead of being replaced by empty input.
+  const content = messages[0]?.content[0];
+  return appendedInput && messages.length === 1 && content && 'text' in content ? content.text : messages;
 }
 
 function buildTools(configTools: Record<string, Tool>, handlers: Record<string, ToolHandlerFn | NativeTool>) {
-  return Object.entries(configTools)
-    .filter(([name]) => typeof handlers[name] === 'function')
-    .map(([name, definition]) =>
+  return Object.entries(configTools).flatMap(([name, definition]) => {
+    // `config.tools` is the allowlist; only its names with an own callable handler are offered.
+    if (!Object.hasOwn(handlers, name)) return [];
+    const handler = handlers[name];
+    if (!isFunctionTool(name, handler)) return [];
+    return [
       tool({
         name,
         description: definition.description ?? '',
         inputSchema: definition.parameters,
-        callback: async (input) => {
-          const handler = handlers[name];
-          if (typeof handler !== 'function') throw new Error(`No handler registered for tool "${name}"`);
-          return (await (handler as (input: unknown) => unknown)(input)) as JSONValue;
-        },
+        // Closed over, not looked up by name: the Strands loop can only dispatch what it was given.
+        callback: async (input) => (await (handler as (input: unknown) => unknown)(input)) as JSONValue,
       }),
-    );
+    ];
+  });
 }
 
 function modelOptions(config: AiConfigRep, options: BedrockAgentsHandlerOptions, modelId: string): BedrockModelOptions {
@@ -309,7 +352,8 @@ function attachSpans(
         event.stopData.stopReason === 'toolUse' ? 'tool_calls' : 'stop',
       ]);
     }
-    setUsageSpanAttributes(span, addCachedTokensToInput(usage));
+    // Absent usage stays absent: writing zeros would claim the turn cost nothing.
+    if (usage) setUsageSpanAttributes(span, addCachedTokensToInput(usage));
     setOutputContentAttributes(span, captureContent, [
       { role: 'assistant', parts: textParts(event.stopData?.message.content) },
     ]);
@@ -369,22 +413,28 @@ function createAgent(
   const model = new BedrockModel(modelOptions(config, options, modelId));
   installClient(model, options.client);
   const tools = config.tools ? buildTools(config.tools, toolHandlers) : [];
-  const outputSchema = includeStructuredOutput ? structuredOutputSchema(config.outputFormat) : undefined;
-  const prompt = systemPrompt(config, variables);
+  const plan = includeStructuredOutput ? structuredOutputPlan(config.outputFormat) : {};
+  const prompt = [systemPrompt(config, variables), plan.instruction].filter(Boolean).join('\n\n') || undefined;
   const agent = new Agent({
     model,
     ...(prompt ? { systemPrompt: prompt } : {}),
     ...(tools.length ? { tools } : {}),
-    ...(outputSchema ? { structuredOutputSchema: outputSchema } : {}),
+    ...(plan.schema ? { structuredOutputSchema: plan.schema } : {}),
     printer: false,
   });
   suppressStrandsOtel(agent);
   return { agent, modelId, prompt };
 }
 
-function finishRoot(root: Span, modelId: string, usage: RawUsage, output: string, captureContent: boolean): void {
+function finishRoot(
+  root: Span,
+  modelId: string,
+  usage: RawUsage | undefined,
+  output: string,
+  captureContent: boolean,
+): void {
   root.setAttribute('gen_ai.response.model', modelId);
-  setUsageSpanAttributes(root, addCachedTokensToInput(usage));
+  if (usage) setUsageSpanAttributes(root, addCachedTokensToInput(usage));
   setOutputContentAttributes(root, captureContent, [{ role: 'assistant', parts: [{ type: 'text', content: output }] }]);
 }
 
@@ -395,11 +445,13 @@ export function createBedrockAgentsHandler(options: BedrockAgentsHandlerOptions 
 
 /** @internal Builds the handler without reporting helper usage. */
 export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandlerOptions = {}): ProviderHandler {
-  const captureContent = options.captureContent ?? false;
-  return createHandlerInternal(
+  const handler = createHandlerInternal(
     ['Bedrock', 'agent'],
-    async (config, userInput = '', toolHandlers = {}, variables = {}, history) =>
-      trace.getTracer(TRACER_NAME).startActiveSpan('invoke_agent', async (root) => {
+    async (config, userInput = '', toolHandlers = {}, variables = {}, history) => {
+      // Resolved per run, not per factory call, so an unset option follows `configure()` and
+      // defaults on.
+      const captureContent = handler.captureContent === true;
+      return trace.getTracer(TRACER_NAME).startActiveSpan('invoke_agent', async (root) => {
         const { agent, modelId, prompt } = createAgent(config, toolHandlers, variables, options, true);
         root.setAttribute('gen_ai.operation.name', 'invoke_agent');
         setModelIdentityAttributes(root, 'aws.bedrock', modelId);
@@ -422,14 +474,16 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
           finishRoot(root, modelId, usage, textOutput, captureContent);
           root.setStatus({ code: SpanStatusCode.OK });
           root.end();
-          return { output, usage: responseUsage(usage) };
+          return { output, usage: responseUsage(usage ?? emptyUsage()) };
         } catch (error) {
           hooks.close(error);
           failSpan(root, error);
           throw error;
         }
-      }),
+      });
+    },
     async function* streamHandler(config, userInput = '', toolHandlers = {}, variables = {}, history) {
+      const captureContent = handler.captureContent === true;
       const root = trace.getTracer(TRACER_NAME).startSpan('invoke_agent');
       const ended = new Set<Span>();
       const { agent, modelId, prompt } = createAgent(config, toolHandlers, variables, options, false);
@@ -446,7 +500,7 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
       });
       const hooks = attachSpans(agent, modelId, trace.setSpan(context.active(), root), captureContent);
       let output = '';
-      let usage = mapUsage(undefined);
+      let usage: RawUsage | undefined;
       try {
         for await (const rawEvent of agent.stream(input)) {
           const event = rawEvent as unknown as {
@@ -471,7 +525,7 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
         finishRoot(root, modelId, usage, output, captureContent);
         root.setStatus({ code: SpanStatusCode.OK });
         endSpanOnce(root, ended);
-        yield { type: 'done' as const, output, usage: responseUsage(usage) };
+        yield { type: 'done' as const, output, usage: responseUsage(usage ?? emptyUsage()) };
       } catch (error) {
         hooks.close(error);
         failSpan(root, error, ended);
@@ -486,8 +540,9 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
         endSpanOnce(root, ended, true);
       }
     },
-    captureContent,
+    options.captureContent,
   );
+  return handler;
 }
 
 export const bedrockAgents = (
