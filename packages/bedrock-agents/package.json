@@ -49,21 +49,24 @@
     "build:watch": "tsup-node --watch",
     "clean": "rm -rf dist",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "api:check": "tsc --emitDeclarationOnly --declarationMap false --outDir temp/dts && api-extractor run",
+    "api:update": "tsc --emitDeclarationOnly --declarationMap false --outDir temp/dts && api-extractor run --local"
   },
   "dependencies": {
     "@aws-sdk/client-bedrock-runtime": "^3.1124.0",
-    "@launchdarkly/ai-server": "^0.4.0",
-    "@modelcontextprotocol/sdk": "1.30.0",
+    "@launchdarkly/ai-server": "^1.2.0",
+    "@modelcontextprotocol/client": "^2.4.0",
     "@opentelemetry/api": "^1.9.1",
     "@strands-agents/sdk": "^1.16.0",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@microsoft/api-extractor": "^7.60.1",
     "@opentelemetry/context-async-hooks": "^2.8.0",
     "@opentelemetry/sdk-trace-base": "^2.8.0",
     "@types/node": "^22.0.0",
     "typescript": "^5.8.0",
-    "vitest": "latest"
+    "vitest": "^4.1.9"
   }
 }

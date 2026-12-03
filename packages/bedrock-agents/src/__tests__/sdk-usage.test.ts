@@ -1,5 +1,5 @@
 /**
- * TESTING.md §3.27 — `$ld:ai:sdk:usage` for bedrock-agents.
+ * `$ld:ai:sdk:usage` for bedrock-agents.
  */
 
 import type { LDClientInterface, LDContext } from '@launchdarkly/ai-server';
@@ -32,7 +32,7 @@ async function settle(value: unknown): Promise<void> {
   }
 }
 
-describe('§3.27 bedrock-agents helper usage', () => {
+describe('bedrock-agents helper usage', () => {
   let client: ReturnType<typeof fakeClient>;
 
   beforeEach(async () => {

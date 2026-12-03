@@ -3,6 +3,7 @@ import {
   type AiConfigRep,
   addCachedTokensToInput,
   type ContentCaptureOptions,
+  type config,
   configInternal,
   createHandlerInternal,
   endSpanOnce,
@@ -37,6 +38,7 @@ import {
   type ModelStreamUpdateEvent,
   tool,
 } from '@strands-agents/sdk';
+import { z } from 'zod';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
 const TRACER_NAME = '@launchdarkly/ai-bedrock-agents';
@@ -93,20 +95,21 @@ export function resolveBedrockModelId(config: AiConfigRep): string {
 }
 
 function systemPrompt(config: AiConfigRep, variables: Record<string, unknown>): string | undefined {
-  let prompt: string | undefined;
   if (config.instructions) {
-    prompt = parseTemplate(config.instructions, variables);
-  } else if (config.messages?.length) {
+    return parseTemplate(config.instructions, variables);
+  }
+  if (config.messages?.length) {
     const systemMessages = config.messages.filter((message) => message.role === 'system');
     if (systemMessages.length) {
-      prompt = parseTemplate(systemMessages.map((message) => message.content).join('\n'), variables);
+      return parseTemplate(systemMessages.map((message) => message.content).join('\n'), variables);
     }
   }
-  if (config.outputFormat) {
-    const format = `Respond with valid JSON matching this schema:\n${JSON.stringify(config.outputFormat)}`;
-    prompt = prompt ? `${prompt}\n\n${format}` : format;
-  }
-  return prompt;
+  return undefined;
+}
+
+/** The Strands structured-output schema, or `undefined` when none is configured. */
+function structuredOutputSchema(outputFormat: Record<string, unknown> | undefined): z.ZodType | undefined {
+  return outputFormat && Object.keys(outputFormat).length ? z.fromJSONSchema(outputFormat) : undefined;
 }
 
 function contentData(content: unknown): MessageData['content'] {
@@ -360,16 +363,19 @@ function createAgent(
   toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
   variables: Record<string, unknown>,
   options: BedrockAgentsHandlerOptions,
+  includeStructuredOutput: boolean,
 ) {
   const modelId = resolveBedrockModelId(config);
   const model = new BedrockModel(modelOptions(config, options, modelId));
   installClient(model, options.client);
   const tools = config.tools ? buildTools(config.tools, toolHandlers) : [];
+  const outputSchema = includeStructuredOutput ? structuredOutputSchema(config.outputFormat) : undefined;
   const prompt = systemPrompt(config, variables);
   const agent = new Agent({
     model,
     ...(prompt ? { systemPrompt: prompt } : {}),
     ...(tools.length ? { tools } : {}),
+    ...(outputSchema ? { structuredOutputSchema: outputSchema } : {}),
     printer: false,
   });
   suppressStrandsOtel(agent);
@@ -394,7 +400,7 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
     ['Bedrock', 'agent'],
     async (config, userInput = '', toolHandlers = {}, variables = {}, history) =>
       trace.getTracer(TRACER_NAME).startActiveSpan('invoke_agent', async (root) => {
-        const { agent, modelId, prompt } = createAgent(config, toolHandlers, variables, options);
+        const { agent, modelId, prompt } = createAgent(config, toolHandlers, variables, options, true);
         root.setAttribute('gen_ai.operation.name', 'invoke_agent');
         setModelIdentityAttributes(root, 'aws.bedrock', modelId);
         setLdSpanAttributes(root, variables);
@@ -426,7 +432,7 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
     async function* streamHandler(config, userInput = '', toolHandlers = {}, variables = {}, history) {
       const root = trace.getTracer(TRACER_NAME).startSpan('invoke_agent');
       const ended = new Set<Span>();
-      const { agent, modelId, prompt } = createAgent(config, toolHandlers, variables, options);
+      const { agent, modelId, prompt } = createAgent(config, toolHandlers, variables, options, false);
       root.setAttribute('gen_ai.operation.name', 'invoke_agent');
       setModelIdentityAttributes(root, 'aws.bedrock', modelId);
       setLdSpanAttributes(root, variables);
@@ -496,7 +502,7 @@ export const bedrockAgents = (
     modelOptions: optionsForModel,
     variables,
     ...options
-  }: Omit<Parameters<typeof configInternal>[0], 'handler' | 'key'> &
+  }: Omit<Parameters<typeof config>[0], 'handler' | 'key'> &
     BedrockAgentsHandlerOptions & { variables?: Record<string, unknown> } = {},
 ) => {
   reportUsage('bedrock-agents.bedrockAgents', LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);

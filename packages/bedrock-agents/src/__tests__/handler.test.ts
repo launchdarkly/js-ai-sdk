@@ -6,6 +6,12 @@ const { Agent, BedrockModel, agentInvoke, modelInstances } = vi.hoisted(() => {
   const Agent = vi.fn(
     class {
       invoke = agentInvoke;
+      stream = vi.fn(async function* () {
+        yield {
+          type: 'agentResultEvent',
+          result: { lastMessage: { content: [{ text: 'ok' }] }, metrics: { accumulatedUsage: {} } },
+        };
+      });
     },
   );
   const BedrockModel = vi.fn(
@@ -131,5 +137,43 @@ describe('createBedrockAgentsHandler', () => {
       region: 'us-east-1',
       modelId: 'us.anthropic.claude-sonnet-4-5',
     });
+  });
+
+  it('passes outputFormat through Strands structured output and returns the parsed object', async () => {
+    const config = {
+      ...baseConfig,
+      outputFormat: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+    };
+    agentInvoke.mockResolvedValue({ ...result(), structuredOutput: { name: 'Ada' } });
+
+    const output = await createBedrockAgentsHandler()(config as any, 'hello', {}, { name: 'Ada' });
+
+    const agentOptions = Agent.mock.calls[0][0];
+    expect(agentOptions.structuredOutputSchema.safeParse({ name: 'Ada' }).success).toBe(true);
+    expect(agentOptions.structuredOutputSchema.safeParse({}).success).toBe(false);
+    expect(agentOptions.systemPrompt).toBe('Help Ada.');
+    expect(output.output).toEqual({ name: 'Ada' });
+  });
+
+  it('configures no structured output when outputFormat is absent', async () => {
+    await createBedrockAgentsHandler()(baseConfig as any, 'hello');
+
+    expect(Agent.mock.calls[0][0]).not.toHaveProperty('structuredOutputSchema');
+  });
+
+  it('ignores outputFormat when streaming', async () => {
+    const config = {
+      ...baseConfig,
+      outputFormat: { type: 'object', properties: { name: { type: 'string' } } },
+    };
+    const handler = createBedrockAgentsHandler();
+
+    for await (const _event of handler.stream?.(config as any, 'hello') ?? []) {
+      // Drain the stream so the agent is constructed.
+    }
+
+    const agentOptions = Agent.mock.calls[0][0];
+    expect(agentOptions).not.toHaveProperty('structuredOutputSchema');
+    expect(agentOptions.systemPrompt).toBe('Help {{name}}.');
   });
 });
