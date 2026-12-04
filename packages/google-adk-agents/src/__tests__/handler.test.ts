@@ -95,6 +95,7 @@ vi.mock('@google/adk', () => {
   class BasePlugin {}
   return {
     BasePlugin,
+    createEvent: (event: unknown) => event,
     FunctionTool,
     Gemini,
     InMemoryRunner,
@@ -365,6 +366,28 @@ describe('run, tools, and telemetry', () => {
     expect(toolSpan.attributes['gen_ai.tool.call.arguments']).toContain('ada');
   });
 
+  it('records seeded turns and runtime history on the model span input', async () => {
+    await createGoogleAdkAgentsHandler({ captureContent: true })(
+      {
+        ...baseConfig,
+        instructions: undefined,
+        messages: [
+          { role: 'user', content: 'Example for {{name}}' },
+          { role: 'assistant', content: 'Prior answer' },
+        ],
+      },
+      'hello',
+      {},
+      { name: 'Ada' },
+      [{ role: 'user', content: 'earlier' }],
+    );
+    const modelSpan = spans.startModelSpan.mock.results.at(-1)?.value as { attributes: Record<string, string> };
+    expect(modelSpan.attributes['gen_ai.input.messages']).toContain('Example for Ada');
+    expect(modelSpan.attributes['gen_ai.input.messages']).toContain('Prior answer');
+    expect(modelSpan.attributes['gen_ai.input.messages']).toContain('earlier');
+    expect(modelSpan.attributes['gen_ai.input.messages']).toContain('hello');
+  });
+
   it('fails an open tool span when the runner throws', async () => {
     const toolSpan = recordingSpan();
     spans.startToolSpan.mockReturnValue(toolSpan);
@@ -388,5 +411,25 @@ describe('run, tools, and telemetry', () => {
     expect(image.mimeType).toBe('image/png');
     expect(image.data).toBe('aGVsbG8=');
     expect(String(image.data)).not.toContain('data:');
+  });
+
+  it('suppresses config turns when instructions are set', async () => {
+    await createGoogleAdkAgentsHandler()(
+      {
+        ...baseConfig,
+        instructions: 'Be brief.',
+        messages: [
+          { role: 'user', content: 'Example' },
+          { role: 'assistant', content: 'Prior answer' },
+        ],
+      },
+      'hello',
+      {},
+      {},
+      [{ role: 'user', content: 'earlier' }],
+    );
+    const appended = created.runners[0]?.sessionService.appendEvent.mock.calls ?? [];
+    expect(appended).toHaveLength(1);
+    expect(appended[0]?.[0]?.event.content.parts[0]?.text).toBe('earlier');
   });
 });

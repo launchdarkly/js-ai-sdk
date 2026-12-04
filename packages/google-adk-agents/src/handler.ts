@@ -70,7 +70,7 @@ class LaunchDarklyTelemetryPlugin extends BasePlugin {
   private modelSpan: Span | undefined;
   private nativeStubs = new Map<string, () => unknown>();
   private instruction = '';
-  private userText = '';
+  private messages: Message[] = [];
 
   constructor(
     private readonly ldConfig: AiConfigRep,
@@ -80,9 +80,9 @@ class LaunchDarklyTelemetryPlugin extends BasePlugin {
     super('launchdarkly');
   }
 
-  bindTurn(instruction: string, userText: string, handlers: Record<string, ToolFn> | undefined): void {
+  bindTurn(instruction: string, messages: Message[], handlers: Record<string, ToolFn> | undefined): void {
     this.instruction = instruction;
-    this.userText = userText;
+    this.messages = messages;
     this.nativeStubs = nativeStubs(handlers);
   }
 
@@ -91,7 +91,7 @@ class LaunchDarklyTelemetryPlugin extends BasePlugin {
     const span = startModelSpan(this.ldConfig, this.parent);
     setInputContentAttributes(span, this.captureContent, {
       systemInstructions: this.instruction || undefined,
-      messages: this.userText ? [textMessage('user', this.userText)] : [],
+      messages: spanMessagesOf(this.messages),
     });
     this.modelSpan = span;
     return undefined;
@@ -408,13 +408,17 @@ async function openRun(
     ...(outputSchema ? { outputSchema: geminiSchema(outputSchema as Record<string, unknown>) as never } : {}),
     ...(generateContentConfig ? { generateContentConfig: generateContentConfig as never } : {}),
   });
-  plugin.bindTurn(instructionOf(ldConfig, variables), userInput ?? '', toolHandlers);
   const runner = new InMemoryRunner({ agent, appName: APP_NAME, plugins: [plugin] });
   const session = await runner.sessionService.createSession({
     appName: APP_NAME,
     userId: userId(variables),
   });
   const turns = [...configTurns(ldConfig, variables), ...(history ?? [])];
+  plugin.bindTurn(
+    instructionOf(ldConfig, variables),
+    [...turns, { role: 'user', content: userInput ?? '' }],
+    toolHandlers,
+  );
   for (const content of historyContents(turns)) {
     await runner.sessionService.appendEvent({
       session,
@@ -426,6 +430,7 @@ async function openRun(
 
 /** Variation user/assistant turns, templated, seeded ahead of runtime history. */
 export function configTurns(ldConfig: AiConfigRep, variables: Record<string, unknown> | undefined): Message[] {
+  if (ldConfig.instructions) return [];
   return (ldConfig.messages ?? []).map((message) => ({
     role: message.role,
     content: typeof message.content === 'string' ? parseTemplate(message.content, variables ?? {}) : message.content,
@@ -525,6 +530,26 @@ function nativeStubs(handlers: Record<string, ToolFn> | undefined): Map<string, 
     stubs.set(key, fn as () => unknown);
   }
   return stubs;
+}
+
+function spanMessagesOf(messages: Message[]): Array<ReturnType<typeof textMessage>> {
+  return messages.map((message) => textMessage(spanRoleOf(message.role), spanTextOf(message.content)));
+}
+
+function spanRoleOf(role: string): ReturnType<typeof textMessage>['role'] {
+  return role === 'assistant' ? 'assistant' : role === 'system' ? 'system' : 'user';
+}
+
+function spanTextOf(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .flatMap((block) =>
+      block && typeof block === 'object' && (block as { type?: string }).type === 'text'
+        ? [String((block as { text?: unknown }).text ?? '')]
+        : [],
+    )
+    .join('');
 }
 
 function callId(
