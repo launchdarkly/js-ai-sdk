@@ -533,11 +533,14 @@ function nativeStubs(handlers: Record<string, ToolFn> | undefined): Map<string, 
 }
 
 function spanMessagesOf(messages: Message[]): Array<ReturnType<typeof textMessage>> {
-  return messages.map((message) => textMessage(spanRoleOf(message.role), spanTextOf(message.content)));
+  // System text already goes on systemInstructions; keep the span input aligned with historyContents.
+  return messages
+    .filter((message) => message.role !== 'system')
+    .map((message) => textMessage(spanRoleOf(message.role), spanTextOf(message.content)));
 }
 
 function spanRoleOf(role: string): ReturnType<typeof textMessage>['role'] {
-  return role === 'assistant' ? 'assistant' : role === 'system' ? 'system' : 'user';
+  return role === 'assistant' ? 'assistant' : 'user';
 }
 
 function spanTextOf(content: unknown): string {
