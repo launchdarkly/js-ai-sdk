@@ -2,13 +2,18 @@
  * Compiles a LaunchDarkly agent graph into ADK agents with transfer tools.
  * Transfer tools select the next node; there is no unconditional Workflow chain.
  */
+import * as adk from '@google/adk';
 import { FunctionTool, InMemoryRunner, isFinalResponse, LlmAgent } from '@google/adk';
 import {
   getClient,
+  isFunctionTool,
   makeGraphTrackData,
   makeNodeTrackData,
+  NATIVE_TOOL_KEY,
+  NativeTool,
   reportUsage,
   setLdSpanAttributes,
+  type ToolHandlerFn,
 } from '@launchdarkly/ai-server';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import {
@@ -47,7 +52,7 @@ export interface AdkGraphDefinition {
 }
 
 export interface AdkGraphOptions extends GoogleAdkAgentsOptions {
-  toolHandlers?: Record<string, (input: unknown) => unknown>;
+  toolHandlers?: Record<string, ToolHandlerFn | NativeTool>;
   context?: Record<string, unknown>;
 }
 
@@ -87,6 +92,7 @@ export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOpt
         let current: AdkGraphNode | null = definition.root;
         const seen = new Set<string>();
         let history = callOptions.history;
+        let currentInput = userInput;
         while (current && !seen.has(current.key)) {
           seen.add(current.key);
           if (ldContext) {
@@ -100,9 +106,10 @@ export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOpt
           path.push(current.key);
           handoff.target = undefined;
           const seed = [...configTurns(current.config as never, variables), ...(history ?? [])];
-          const step = await runAgent(agents.get(current.key) as LlmAgent, userInput, seed);
+          const step = await runAgent(agents.get(current.key) as LlmAgent, currentInput, seed);
           history = undefined;
           response = step.response;
+          currentInput = step.response;
           usage.input += step.usage.input;
           usage.output += step.usage.output;
           usage.total += step.usage.total;
@@ -150,7 +157,16 @@ function trackData(node: AdkGraphNode, graphKey: string, runId: string) {
         provider: { name: node.config?.provider?.name ?? '' },
         instructions: node.config?.instructions ?? '',
       },
-      meta: { variationKey: node.meta?.variationKey ?? '', version: node.meta?.version ?? 1 },
+      meta: {
+        variationKey: node.meta?.variationKey ?? '',
+        version: node.meta?.version ?? 1,
+        ...(typeof (node.meta as { modelKey?: unknown } | undefined)?.modelKey === 'string'
+          ? { modelKey: (node.meta as { modelKey?: string }).modelKey }
+          : {}),
+        ...(typeof (node.meta as { modelVersion?: unknown } | undefined)?.modelVersion === 'number'
+          ? { modelVersion: (node.meta as { modelVersion?: number }).modelVersion }
+          : {}),
+      },
       edges: [],
       isTerminal: false,
     } as never,
@@ -176,7 +192,7 @@ function trackSuccess(
 function buildAgents(
   definition: AdkGraphDefinition,
   variables: Record<string, unknown>,
-  toolHandlers: Record<string, (input: unknown) => unknown>,
+  toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
   handoff: { target?: string },
   options: AdkGraphOptions,
   vertex: ReturnType<typeof resolveVertex>,
@@ -191,7 +207,7 @@ function visit(
   node: AdkGraphNode,
   agents: Map<string, LlmAgent>,
   variables: Record<string, unknown>,
-  toolHandlers: Record<string, (input: unknown) => unknown>,
+  toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
   handoff: { target?: string },
   options: AdkGraphOptions,
   vertex: ReturnType<typeof resolveVertex>,
@@ -201,14 +217,22 @@ function visit(
   const targets: string[] = [];
   for (const [name, spec] of Object.entries(node.config?.tools ?? {})) {
     const toolName = spec.name || name;
-    const fn = toolHandlers[toolName] ?? toolHandlers[name];
+    const byName = Object.hasOwn(toolHandlers, toolName) ? toolHandlers[toolName] : undefined;
+    const fn = byName ?? (Object.hasOwn(toolHandlers, name) ? toolHandlers[name] : undefined);
     if (!fn) continue;
+    const native = nativeOf(fn);
+    if (native) {
+      const builtin = (adk as unknown as Record<string, unknown>)[native.toolName];
+      if (builtin && builtin !== FunctionTool) tools.push(builtin as FunctionTool);
+      continue;
+    }
+    if (!isFunctionTool(toolName, fn)) continue;
     tools.push(
       new FunctionTool({
         name: toolName,
         description: spec.description ?? '',
         parameters: spec.parameters as never,
-        execute: async (input: unknown) => fn(input),
+        execute: async (input: unknown) => (fn as (input: unknown) => unknown)(input),
       }),
     );
   }
@@ -218,7 +242,7 @@ function visit(
     targets.push(targetKey);
     tools.push(
       new FunctionTool({
-        name: `transfer_to_${targetKey}`,
+        name: transferName(targetKey),
         description: `Transfer to ${targetKey}`,
         execute: () => {
           handoff.target = targetKey;
@@ -241,6 +265,16 @@ function visit(
   );
   for (const targetKey of targets)
     visit(definition, definition.getNode(targetKey), agents, variables, toolHandlers, handoff, options, vertex);
+}
+
+function transferName(targetKey: string): string {
+  return `transfer_to_${targetKey.replace(/[^A-Za-z0-9_]/g, '_')}`;
+}
+
+function nativeOf(fn: ToolHandlerFn | NativeTool): NativeTool | undefined {
+  if (fn instanceof NativeTool) return fn;
+  const attached = (fn as { [NATIVE_TOOL_KEY]?: unknown })[NATIVE_TOOL_KEY];
+  return attached instanceof NativeTool ? attached : undefined;
 }
 
 async function runAgent(
