@@ -782,10 +782,12 @@ describe('run create body from GitHub Actions', () => {
 
   it.each([
     [{ repository: 'no-slash' }, /github\.repository/],
+    [{ repository: `${'a'.repeat(100)}/${'b'.repeat(100)}` }, /github\.repository/],
     [{ commitSha: 'NOT-A-SHA' }, /github\.commitSha/],
     [{ pullRequestNumber: 0 }, /github\.pullRequestNumber/],
     [{ pullRequestNumber: 1.5 }, /github\.pullRequestNumber/],
     [{ pullRequestNumber: 2_147_483_648 }, /github\.pullRequestNumber/],
+    [{ pullRequestNumber: true }, /github\.pullRequestNumber/],
     ['yes', /github must be an object or false/],
   ])('rejects github %j before any network I/O', async (github, message) => {
     const api = routeHostedRun(new FakeApi());
