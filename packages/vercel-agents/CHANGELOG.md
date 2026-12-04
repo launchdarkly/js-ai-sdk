@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.3](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-vercel-agents-1.0.2...@launchdarkly/ai-vercel-agents-1.0.3) (2026-12-04)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @launchdarkly/ai-server bumped from ^1.2.0 to ^1.3.0
+
 ## [1.0.2](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-vercel-agents-1.0.1...@launchdarkly/ai-vercel-agents-1.0.2) (2026-12-02)
 
 

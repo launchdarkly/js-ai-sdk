@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-server-1.2.0...@launchdarkly/ai-server-1.3.0) (2026-12-04)
+
+
+### Features
+
+* add launchdarkly.environment.id to every root span, shadows included ([#266](https://github.com/launchdarkly/js-ai-sdk/issues/266)) ([17c924d](https://github.com/launchdarkly/js-ai-sdk/commit/17c924d68000b4f8a7fbd3bade7f15854bc7ac71))
+
 ## [1.2.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-server-1.1.0...@launchdarkly/ai-server-1.2.0) (2026-12-02)
 
 
