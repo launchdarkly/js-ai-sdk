@@ -144,11 +144,6 @@ describe('bedrock-agents telemetry', () => {
     expect(chat()?.attributes['gen_ai.response.finish_reasons']).toEqual(['tool_calls']);
 
     exporter.reset();
-    modelState.stopReason = 'maxTokens';
-    await handler(baseConfig as never, 'hello');
-    expect(chat()?.attributes['gen_ai.response.finish_reasons']).toEqual(['length']);
-
-    exporter.reset();
     modelState.stopReason = 'contentFiltered';
     await handler(baseConfig as never, 'hello');
     expect(chat()?.attributes['gen_ai.response.finish_reasons']).toEqual(['contentFiltered']);

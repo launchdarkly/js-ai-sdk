@@ -36,6 +36,7 @@ import {
   type BedrockModelOptions,
   BeforeModelCallEvent,
   BeforeToolCallEvent,
+  MaxTokensError,
   type MessageData,
   type ModelStreamUpdateEvent,
   tool,
@@ -348,6 +349,11 @@ function attachSpans(
     const span = modelSpans.pop();
     if (!span) return;
     if (event.error) {
+      // Strands throws MaxTokensError instead of returning stopData for a max-token stop, so this is
+      // the only place that turn's reason is visible. The span still fails with the exception.
+      if (event.error instanceof MaxTokensError) {
+        span.setAttribute('gen_ai.response.finish_reasons', ['length']);
+      }
       failSpan(span, event.error);
       return;
     }
