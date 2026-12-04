@@ -14,6 +14,7 @@ import {
   configInternal,
   createHandlerInternal,
   type HandlerStreamEvent,
+  isFunctionTool,
   type LDContext,
   type Message,
   NATIVE_TOOL_KEY,
@@ -25,6 +26,7 @@ import {
   setInputContentAttributes,
   setOutputContentAttributes,
   setToolCallContentAttributes,
+  type ToolHandlerFn,
   textMessage,
 } from '@launchdarkly/ai-server';
 import type { Context, Span } from '@opentelemetry/api';
@@ -59,7 +61,7 @@ export interface GoogleAdkAgentsOptions {
   captureContent?: boolean;
 }
 
-type ToolFn = ((...args: unknown[]) => unknown) | NativeTool;
+type ToolFn = ToolHandlerFn | NativeTool;
 type Usage = { input: number; output: number; total: number };
 type Vertex = { project: string; location: string };
 
@@ -266,7 +268,7 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
         plugin,
         options,
         vertex,
-        undefined,
+        ldConfig.outputFormat,
       );
       let output = '';
       let usage = zeroUsage();
@@ -285,9 +287,9 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
           usage = addUsage(usage, event.usageMetadata);
         }
       }
-      yield { type: 'done', output, usage };
       finishRootSpan(root, ldConfig, toSpanUsage(usage));
       endSpan(root);
+      yield { type: 'done', output, usage };
     } catch (error) {
       plugin.closeOpenSpans(error);
       failSpan(root, error);
@@ -464,7 +466,8 @@ export function instructionOf(ldConfig: AiConfigRep, variables: Record<string, u
 function toolsOf(ldConfig: AiConfigRep, handlers: Record<string, ToolFn> | undefined): unknown[] {
   const built: unknown[] = [];
   for (const [key, spec] of Object.entries(ldConfig.tools ?? {})) {
-    const fn = handlers?.[spec.name] ?? handlers?.[key];
+    const byName = spec.name && handlers && Object.hasOwn(handlers, spec.name) ? handlers[spec.name] : undefined;
+    const fn = byName ?? (handlers && Object.hasOwn(handlers, key) ? handlers[key] : undefined);
     if (!fn) continue;
     const native = nativeOf(fn);
     if (native) {
@@ -472,13 +475,13 @@ function toolsOf(ldConfig: AiConfigRep, handlers: Record<string, ToolFn> | undef
       if (exported && exported !== FunctionTool) built.push(exported);
       continue;
     }
-    if (typeof fn !== 'function') continue;
+    if (!isFunctionTool(spec.name || key, fn)) continue;
     built.push(
       new FunctionTool({
         name: spec.name || key,
         description: spec.description ?? '',
         parameters: spec.parameters as never,
-        execute: async (input: unknown) => fn(input),
+        execute: async (input: unknown) => (fn as (input: unknown) => unknown)(input),
       }),
     );
   }
