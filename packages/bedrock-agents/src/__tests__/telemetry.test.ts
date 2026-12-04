@@ -20,7 +20,7 @@ const {
   class AfterModelCallEvent {}
   class BeforeToolCallEvent {}
   class AfterToolCallEvent {}
-  const modelState: { usage?: Record<string, unknown> } = {};
+  const modelState: { usage?: Record<string, unknown>; stopReason?: string } = {};
 
   class Agent {
     cancel = vi.fn();
@@ -47,7 +47,7 @@ const {
             content: [{ text: 'hi' }],
             ...(modelState.usage ? { metadata: { usage: modelState.usage } } : {}),
           },
-          stopReason: 'endTurn',
+          stopReason: modelState.stopReason ?? 'endTurn',
         },
       });
       return {
@@ -110,6 +110,7 @@ describe('bedrock-agents telemetry', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     modelState.usage = undefined;
+    modelState.stopReason = undefined;
     exporter.reset();
   });
 
@@ -133,6 +134,24 @@ describe('bedrock-agents telemetry', () => {
     exporter.reset();
     await createBedrockAgentsHandler({ captureContent: true })(baseConfig as never, 'hello');
     expect(root()?.attributes['gen_ai.input.messages']).toBeDefined();
+  });
+
+  it('maps finish reasons through the shared table and passes unmapped ones through', async () => {
+    const handler = createBedrockAgentsHandler();
+
+    modelState.stopReason = 'toolUse';
+    await handler(baseConfig as never, 'hello');
+    expect(chat()?.attributes['gen_ai.response.finish_reasons']).toEqual(['tool_calls']);
+
+    exporter.reset();
+    modelState.stopReason = 'maxTokens';
+    await handler(baseConfig as never, 'hello');
+    expect(chat()?.attributes['gen_ai.response.finish_reasons']).toEqual(['length']);
+
+    exporter.reset();
+    modelState.stopReason = 'contentFiltered';
+    await handler(baseConfig as never, 'hello');
+    expect(chat()?.attributes['gen_ai.response.finish_reasons']).toEqual(['contentFiltered']);
   });
 
   it('writes no usage attributes when the provider reports none', async () => {

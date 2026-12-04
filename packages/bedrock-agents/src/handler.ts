@@ -25,6 +25,7 @@ import {
   type Tool,
   type ToolHandlerFn,
   toolResultString,
+  toSemconvFinishReason,
 } from '@launchdarkly/ai-server';
 import { type Context, context, INVALID_SPAN_CONTEXT, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
 import {
@@ -352,11 +353,8 @@ function attachSpans(
     }
     const usage = mapUsage(event.stopData?.message.metadata?.usage as unknown as Record<string, unknown> | undefined);
     span.setAttribute('gen_ai.response.model', modelId);
-    if (event.stopData?.stopReason) {
-      span.setAttribute('gen_ai.response.finish_reasons', [
-        event.stopData.stopReason === 'toolUse' ? 'tool_calls' : 'stop',
-      ]);
-    }
+    const finishReason = toSemconvFinishReason(event.stopData?.stopReason);
+    if (finishReason) span.setAttribute('gen_ai.response.finish_reasons', [finishReason]);
     // Absent usage stays absent: writing zeros would claim the turn cost nothing.
     if (usage) setUsageSpanAttributes(span, addCachedTokensToInput(usage));
     setOutputContentAttributes(span, captureContent, [

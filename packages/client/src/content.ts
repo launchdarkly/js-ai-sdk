@@ -154,8 +154,8 @@ function setOpenLLMetryMessages(span: Span, prefix: string, messages: SpanMessag
 /**
  * Every provider spelling this SDK actually serves, mapped onto semconv's finish-reason vocabulary.
  *
- * The vocabulary is `stop`, `length`, `content_filter`, `tool_calls` and `error`. Anthropic and
- * OpenAI are the only two vendors behind these six handlers, so they are the only two rows here —
+ * The vocabulary is `stop`, `length`, `content_filter`, `tool_calls` and `error`. Anthropic, AWS
+ * Bedrock and OpenAI are the only vendors behind these handlers, so they are the only rows here —
  * a spelling from a vendor nothing in this SDK talks to is a guess, and the passthrough below is
  * already the right answer for one.
  *
@@ -173,6 +173,11 @@ const SEMCONV_FINISH_REASONS: Record<string, string> = {
   max_tokens: 'length',
   tool_use: 'tool_calls',
   refusal: 'content_filter',
+  // Bedrock stop reasons as camelCased by Strands, for the `bedrock-agents` handler
+  endturn: 'stop',
+  stopsequence: 'stop',
+  maxtokens: 'length',
+  tooluse: 'tool_calls',
   // OpenAI Chat Completions `finish_reason` — mostly already the vocabulary
   stop: 'stop',
   length: 'length',
