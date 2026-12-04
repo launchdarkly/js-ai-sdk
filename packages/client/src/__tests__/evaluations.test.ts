@@ -119,6 +119,14 @@ describe('initEvaluations', () => {
   describe('hosts', () => {
     const keys = { projectKey: PROJECT, apiKey: 't', sdkKey: 's' };
 
+    // initEvaluations() reads process.env for GitHub detection, and CI itself runs in
+    // GitHub Actions: clear those variables so the run is created the same way everywhere.
+    beforeEach(() => {
+      for (const name of ['GITHUB_ACTIONS', 'GITHUB_REPOSITORY', 'GITHUB_SHA', 'GITHUB_REF', 'GITHUB_EVENT_PATH']) {
+        vi.stubEnv(name, '');
+      }
+    });
+
     async function hostsUsed(options: Parameters<typeof initEvaluations>[0] = {}) {
       lifecycle.client = stubClient();
       const api = routeHostedRun(new FakeApi());
