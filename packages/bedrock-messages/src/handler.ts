@@ -124,7 +124,10 @@ function createClient(options: BedrockMessagesHandlerOptions): BedrockRuntimeCli
   const token = options.apiKey ?? process.env.AWS_BEARER_TOKEN_BEDROCK;
   const clientConfig: BedrockRuntimeClientConfig = {
     ...(options.region ? { region: options.region } : {}),
-    ...(token ? { token: { token } } : {}),
+    // A token alone only registers the bearer identity provider; SigV4 stays first in the
+    // client's default scheme order and signs instead. Preferring the bearer scheme is the
+    // same preference the SDK itself applies when AWS_BEARER_TOKEN_BEDROCK is set.
+    ...(token ? { token: { token }, authSchemePreference: ['httpBearerAuth'] } : {}),
   };
   return new BedrockRuntimeClient(clientConfig);
 }
