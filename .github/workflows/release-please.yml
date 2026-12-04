@@ -43,6 +43,8 @@ on:
           - packages/typesafe
           - packages/litellm-agents
           - packages/litellm-messages
+          - packages/bedrock-agents
+          - packages/bedrock-messages
       prerelease:
         description: 'Is this a prerelease. If so, then the latest tag will not be updated in npm.'
         type: boolean
@@ -94,7 +96,9 @@ jobs:
       package-litellm-messages-released: ${{ steps.release.outputs['packages/litellm-messages--release_created'] }}
       package-litellm-messages-tag-name: ${{ steps.release.outputs['packages/litellm-messages--tag_name'] }}
       package-bedrock-agents-released: ${{ steps.release.outputs['packages/bedrock-agents--release_created'] }}
+      package-bedrock-agents-tag-name: ${{ steps.release.outputs['packages/bedrock-agents--tag_name'] }}
       package-bedrock-messages-released: ${{ steps.release.outputs['packages/bedrock-messages--release_created'] }}
+      package-bedrock-messages-tag-name: ${{ steps.release.outputs['packages/bedrock-messages--tag_name'] }}
     steps:
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         id: release
