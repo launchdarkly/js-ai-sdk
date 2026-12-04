@@ -29,10 +29,12 @@ import {
 } from '@launchdarkly/ai-server';
 import type { Context, Span } from '@opentelemetry/api';
 import { context, SpanStatusCode, trace } from '@opentelemetry/api';
+import { buildGenerateContentConfig } from './model-parameters.js';
 import {
   abandonOpenSpans as abandonToolSpans,
   failSpan,
   finishModelSpan,
+  finishReasonOf,
   finishRootSpan,
   startModelSpan,
   startRootSpan,
@@ -63,6 +65,7 @@ type Vertex = { project: string; location: string };
 
 class LaunchDarklyTelemetryPlugin extends BasePlugin {
   private readonly toolSpans = new Map<string, Span>();
+  private modelSpan: Span | undefined;
   private nativeStubs = new Map<string, () => unknown>();
   private instruction = '';
   private userText = '';
@@ -81,19 +84,46 @@ class LaunchDarklyTelemetryPlugin extends BasePlugin {
     this.nativeStubs = nativeStubs(handlers);
   }
 
-  override async afterModelCallback({
-    llmResponse,
-  }: {
-    llmResponse: { usageMetadata?: unknown; content?: { parts?: Array<{ text?: string }> } };
-  }): Promise<undefined> {
+  override async beforeModelCallback(): Promise<undefined> {
+    if (this.modelSpan) abandonToolSpans([this.modelSpan], new Set());
     const span = startModelSpan(this.ldConfig, this.parent);
-    const output = (llmResponse?.content?.parts ?? []).map((part) => part.text ?? '').join('');
     setInputContentAttributes(span, this.captureContent, {
       systemInstructions: this.instruction || undefined,
       messages: this.userText ? [textMessage('user', this.userText)] : [],
     });
+    this.modelSpan = span;
+    return undefined;
+  }
+
+  override async afterModelCallback({
+    llmResponse,
+  }: {
+    llmResponse: {
+      partial?: boolean;
+      finishReason?: unknown;
+      usageMetadata?: unknown;
+      content?: { parts?: Array<{ text?: string }> };
+    };
+  }): Promise<undefined> {
+    if (llmResponse?.partial) return undefined;
+    const span = this.modelSpan;
+    this.modelSpan = undefined;
+    if (!span) return undefined;
+    const output = (llmResponse?.content?.parts ?? []).map((part) => part.text ?? '').join('');
     if (output) setOutputContentAttributes(span, this.captureContent, [textMessage('assistant', output)]);
-    finishModelSpan(span, this.ldConfig, toSpanUsage(readUsage(llmResponse?.usageMetadata)));
+    finishModelSpan(
+      span,
+      this.ldConfig,
+      toSpanUsage(readUsage(llmResponse?.usageMetadata)),
+      finishReasonOf(llmResponse),
+    );
+    return undefined;
+  }
+
+  override async onModelErrorCallback({ error }: { error: Error }): Promise<undefined> {
+    const span = this.modelSpan;
+    this.modelSpan = undefined;
+    failSpan(span, error);
     return undefined;
   }
 
@@ -148,21 +178,31 @@ class LaunchDarklyTelemetryPlugin extends BasePlugin {
   }
 
   closeOpenSpans(error: unknown): void {
+    if (this.modelSpan) {
+      failSpan(this.modelSpan, error);
+      this.modelSpan = undefined;
+    }
     for (const span of this.toolSpans.values()) failSpan(span, error);
     this.toolSpans.clear();
   }
 
   abandonOpenSpans(): void {
+    if (this.modelSpan) {
+      abandonToolSpans([this.modelSpan], new Set());
+      this.modelSpan = undefined;
+    }
     abandonToolSpans([...this.toolSpans.values()], new Set());
     this.toolSpans.clear();
   }
 }
 
 export function historyContents(history: Array<{ role: string; content: unknown }> | undefined): AdkContent[] {
-  return (history ?? []).map((message) => ({
-    role: message.role === 'assistant' ? 'model' : 'user',
-    parts: partsOf(message.content),
-  }));
+  return (history ?? [])
+    .filter((message) => message.role !== 'system')
+    .map((message) => ({
+      role: message.role === 'assistant' ? 'model' : 'user',
+      parts: partsOf(message.content),
+    }));
 }
 
 export function createGoogleAdkAgentsHandler(options: GoogleAdkAgentsOptions = {}): ProviderHandler {
@@ -298,7 +338,7 @@ function endSpan(span: Span | undefined): void {
   if (span && typeof span.end === 'function') span.end();
 }
 
-function resolveVertex(options: GoogleAdkAgentsOptions): Vertex | undefined {
+export function resolveVertex(options: GoogleAdkAgentsOptions): Vertex | undefined {
   if (!options.useVertexai) return undefined;
   const project = options.project ?? process.env.GOOGLE_CLOUD_PROJECT;
   const location = options.location ?? process.env.GOOGLE_CLOUD_LOCATION;
@@ -357,12 +397,14 @@ async function openRun(
   vertex: Vertex | undefined,
   outputSchema: AiConfigRep['outputFormat'] | undefined,
 ) {
+  const generateContentConfig = buildGenerateContentConfig(ldConfig.model?.parameters);
   const agent = new LlmAgent({
     name: 'agent',
     model: resolveModel(ldConfig, options, vertex) as string,
     instruction: instructionOf(ldConfig, variables),
     tools: toolsOf(ldConfig, toolHandlers) as never,
     ...(outputSchema ? { outputSchema: geminiSchema(outputSchema as Record<string, unknown>) as never } : {}),
+    ...(generateContentConfig ? { generateContentConfig: generateContentConfig as never } : {}),
   });
   plugin.bindTurn(instructionOf(ldConfig, variables), userInput ?? '', toolHandlers);
   const runner = new InMemoryRunner({ agent, appName: APP_NAME, plugins: [plugin] });
@@ -370,7 +412,8 @@ async function openRun(
     appName: APP_NAME,
     userId: userId(variables),
   });
-  for (const content of historyContents(history)) {
+  const turns = [...configTurns(ldConfig, variables), ...(history ?? [])];
+  for (const content of historyContents(turns)) {
     await runner.sessionService.appendEvent({
       session,
       event: createEvent({ author: content.role, content: content as never }),
@@ -379,7 +422,19 @@ async function openRun(
   return { runAsync: runner.runAsync.bind(runner), sessionId: session.id };
 }
 
-function resolveModel(ldConfig: AiConfigRep, options: GoogleAdkAgentsOptions, vertex: Vertex | undefined): unknown {
+/** Variation user/assistant turns, templated, seeded ahead of runtime history. */
+export function configTurns(ldConfig: AiConfigRep, variables: Record<string, unknown> | undefined): Message[] {
+  return (ldConfig.messages ?? []).map((message) => ({
+    role: message.role,
+    content: typeof message.content === 'string' ? parseTemplate(message.content, variables ?? {}) : message.content,
+  }));
+}
+
+export function resolveModel(
+  ldConfig: AiConfigRep,
+  options: GoogleAdkAgentsOptions,
+  vertex: Vertex | undefined,
+): unknown {
   if (options.model !== undefined) {
     return typeof options.model === 'function' ? options.model(ldConfig) : options.model;
   }
@@ -395,7 +450,7 @@ function resolveModel(ldConfig: AiConfigRep, options: GoogleAdkAgentsOptions, ve
   return new Gemini({ model: name });
 }
 
-function instructionOf(ldConfig: AiConfigRep, variables: Record<string, unknown> | undefined): string {
+export function instructionOf(ldConfig: AiConfigRep, variables: Record<string, unknown> | undefined): string {
   let raw = ldConfig.instructions;
   if (!raw) {
     raw = (ldConfig.messages ?? [])

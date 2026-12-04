@@ -1,17 +1,25 @@
 /**
- * Compiles a LaunchDarkly agent graph into an ADK workflow.
+ * Compiles a LaunchDarkly agent graph into ADK agents with transfer tools.
+ * Transfer tools select the next node; there is no unconditional Workflow chain.
  */
-import { FunctionTool, InMemoryRunner, isFinalResponse, LlmAgent, START, Workflow } from '@google/adk';
+import { FunctionTool, InMemoryRunner, isFinalResponse, LlmAgent } from '@google/adk';
 import {
   getClient,
   makeGraphTrackData,
   makeNodeTrackData,
-  parseTemplate,
   reportUsage,
   setLdSpanAttributes,
 } from '@launchdarkly/ai-server';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
-import { historyContents } from './handler.js';
+import {
+  configTurns,
+  type GoogleAdkAgentsOptions,
+  historyContents,
+  instructionOf,
+  resolveModel,
+  resolveVertex,
+} from './handler.js';
+import { buildGenerateContentConfig } from './model-parameters.js';
 import { usageCounts } from './spans.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
@@ -20,9 +28,10 @@ const TRACER = '@launchdarkly/ai-google-adk-agents';
 export interface AdkGraphNode {
   key: string;
   config?: {
-    model?: { name?: string };
+    model?: { name?: string; parameters?: Record<string, unknown> };
     provider?: { name?: string };
     instructions?: string;
+    messages?: Array<{ role: string; content: unknown }>;
     tools?: Record<string, { name?: string; description?: string; parameters?: unknown }>;
   };
   meta?: { variationKey?: string; version?: number };
@@ -37,8 +46,9 @@ export interface AdkGraphDefinition {
   getNode: (key: string) => AdkGraphNode;
 }
 
-export interface AdkGraphOptions {
+export interface AdkGraphOptions extends GoogleAdkAgentsOptions {
   toolHandlers?: Record<string, (input: unknown) => unknown>;
+  context?: Record<string, unknown>;
 }
 
 export interface AdkGraphCallOptions {
@@ -49,6 +59,7 @@ export interface AdkGraphCallOptions {
 
 export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOptions = {}) {
   reportUsage('google-adk-agents.toAdkAgents', LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
+  const vertex = resolveVertex(options);
   return {
     async call(
       userInput: string,
@@ -59,7 +70,7 @@ export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOpt
       }
       if (!definition.root) throw new Error('Graph has no root');
 
-      const ldContext = callOptions.context;
+      const ldContext = callOptions.context ?? options.context;
       const span = trace.getTracer(TRACER).startSpan('launchdarkly.graph');
       span.setAttribute('launchdarkly.graph.key', definition.key);
       const started = Date.now();
@@ -70,9 +81,8 @@ export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOpt
       try {
         setLdSpanAttributes(span, { __ld: makeGraphTrackData(definition.key, runId), ldContext });
         const handoff: { target?: string } = {};
-        const agents = buildAgents(definition, callOptions.variables ?? {}, options.toolHandlers ?? {}, handoff);
-        const rootAgent = agents.get(definition.root.key);
-        new Workflow({ name: 'graph', edges: [[START, rootAgent as never]] });
+        const variables = callOptions.variables ?? {};
+        const agents = buildAgents(definition, variables, options.toolHandlers ?? {}, handoff, options, vertex);
 
         let current: AdkGraphNode | null = definition.root;
         const seen = new Set<string>();
@@ -89,7 +99,8 @@ export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOpt
           }
           path.push(current.key);
           handoff.target = undefined;
-          const step = await runAgent(agents.get(current.key) as LlmAgent, userInput, history);
+          const seed = [...configTurns(current.config as never, variables), ...(history ?? [])];
+          const step = await runAgent(agents.get(current.key) as LlmAgent, userInput, seed);
           history = undefined;
           response = step.response;
           usage.input += step.usage.input;
@@ -167,9 +178,11 @@ function buildAgents(
   variables: Record<string, unknown>,
   toolHandlers: Record<string, (input: unknown) => unknown>,
   handoff: { target?: string },
+  options: AdkGraphOptions,
+  vertex: ReturnType<typeof resolveVertex>,
 ): Map<string, LlmAgent> {
   const agents = new Map<string, LlmAgent>();
-  if (definition.root) visit(definition, definition.root, agents, variables, toolHandlers, handoff);
+  if (definition.root) visit(definition, definition.root, agents, variables, toolHandlers, handoff, options, vertex);
   return agents;
 }
 
@@ -180,6 +193,8 @@ function visit(
   variables: Record<string, unknown>,
   toolHandlers: Record<string, (input: unknown) => unknown>,
   handoff: { target?: string },
+  options: AdkGraphOptions,
+  vertex: ReturnType<typeof resolveVertex>,
 ): void {
   if (agents.has(node.key)) return;
   const tools: FunctionTool[] = [];
@@ -212,17 +227,20 @@ function visit(
       }),
     );
   }
+  const config = (node.config ?? {}) as never;
+  const generateContentConfig = buildGenerateContentConfig(node.config?.model?.parameters);
   agents.set(
     node.key,
     new LlmAgent({
       name: node.key.replace(/[^A-Za-z0-9_]/g, '_') || 'agent',
-      model: node.config?.model?.name ?? '',
-      instruction: parseTemplate(node.config?.instructions ?? '', variables),
+      model: resolveModel(config, options, vertex) as string,
+      instruction: instructionOf(config, variables),
       tools,
+      ...(generateContentConfig ? { generateContentConfig: generateContentConfig as never } : {}),
     }),
   );
   for (const targetKey of targets)
-    visit(definition, definition.getNode(targetKey), agents, variables, toolHandlers, handoff);
+    visit(definition, definition.getNode(targetKey), agents, variables, toolHandlers, handoff, options, vertex);
 }
 
 async function runAgent(
@@ -231,32 +249,31 @@ async function runAgent(
   history: Array<{ role: string; content: unknown }> | undefined,
 ): Promise<{ response: string; usage: { input: number; output: number; total: number } }> {
   const runner = new InMemoryRunner({ agent, appName: 'launchdarkly' });
-  const sessionId = await sessionIdOf(runner);
+  const session = await runner.sessionService.createSession({
+    appName: 'launchdarkly',
+    userId: 'graph',
+  });
   if (history?.length && runner.sessionService?.appendEvent) {
-    const session = { id: sessionId, appName: 'launchdarkly', userId: 'user' };
+    const { createEvent } = await import('@google/adk');
     for (const content of historyContents(history)) {
       await runner.sessionService.appendEvent({
         session,
-        event: { author: content.role, content },
-      } as never);
+        event: createEvent({ author: content.role, content: content as never }),
+      });
     }
   }
   let response = '';
-  const usage = { input: 0, output: 0, total: 0 };
-  const message = { role: 'user', parts: [{ text: userInput }] } as never;
-  for await (const event of runner.runAsync({ userId: 'user', sessionId, newMessage: message })) {
+  let usage = { input: 0, output: 0, total: 0 };
+  for await (const event of runner.runAsync({
+    userId: 'graph',
+    sessionId: session.id,
+    newMessage: { role: 'user', parts: [{ text: userInput ?? '' }] },
+  })) {
     if (!isFinalResponse(event)) continue;
-    response = (event.content?.parts ?? []).map((part) => part.text ?? '').join('');
-    const counts = usageCounts(event.usageMetadata);
-    usage.input += counts.input;
-    usage.output += counts.output;
-    usage.total += counts.total;
+    response = ((event as { content?: { parts?: Array<{ text?: string }> } }).content?.parts ?? [])
+      .map((part) => part.text ?? '')
+      .join('');
+    usage = usageCounts((event as { usageMetadata?: unknown }).usageMetadata);
   }
   return { response, usage };
-}
-
-async function sessionIdOf(runner: InMemoryRunner): Promise<string> {
-  if (!runner.sessionService?.createSession) return 'session';
-  const session = await runner.sessionService.createSession({ appName: 'launchdarkly', userId: 'user' });
-  return session.id;
 }

@@ -78,11 +78,14 @@ vi.mock('@google/adk', () => {
       }
       if (created.explode) throw created.explode;
       const plugin = this.plugins[0] as {
+        beforeModelCallback?: () => unknown;
         afterModelCallback?: (args: unknown) => unknown;
       };
+      await plugin?.beforeModelCallback?.();
       await plugin?.afterModelCallback?.({
         llmResponse: {
           partial: false,
+          finishReason: 'STOP',
           usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
         },
       });
@@ -121,6 +124,7 @@ const spans = vi.hoisted(() => ({
   startModelSpan: vi.fn(),
   startToolSpan: vi.fn(),
   finishModelSpan: vi.fn(),
+  finishReasonOf: vi.fn(() => 'stop'),
   finishRootSpan: vi.fn(),
   failSpan: vi.fn(),
   succeedSpan: vi.fn(),
@@ -204,6 +208,24 @@ describe('factory and auth', () => {
     await createGoogleAdkAgentsHandler({ model })(baseConfig, 'hello');
     expect(created.agents[0]?.config.model).toBe(model);
     expect(created.gems).toHaveLength(0);
+  });
+
+  it('forwards allowlisted model.parameters as generateContentConfig', async () => {
+    await createGoogleAdkAgentsHandler()(
+      {
+        ...baseConfig,
+        model: {
+          name: 'gemini-2.5-flash',
+          parameters: { temperature: 0.2, max_tokens: 128, api_key: 'nope', top_p: 0.8 },
+        },
+      },
+      'hello',
+    );
+    expect(created.agents[0]?.config.generateContentConfig).toEqual({
+      temperature: 0.2,
+      maxOutputTokens: 128,
+      topP: 0.8,
+    });
   });
 
   it('refuses a non-Gemini provider when no model is injected', async () => {

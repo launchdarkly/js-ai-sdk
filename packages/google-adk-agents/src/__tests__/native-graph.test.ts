@@ -130,12 +130,11 @@ describe('toAdkAgents', () => {
     await expect(toAdkAgents(graphDef(false) as never).call('hi')).rejects.toThrow(/graph-flag/);
   });
 
-  it('builds two agents, a START edge, and one transfer tool', async () => {
+  it('builds two agents and one transfer tool', async () => {
     const result = await toAdkAgents(graphDef() as never).call('hi');
     expect(created.agents).toHaveLength(2);
     expect(created.tools.map((tool) => tool.name)).toEqual(['transfer_to_leaf']);
-    const edges = created.workflows[0]?.config.edges as unknown[];
-    expect(edges[0]).toEqual(expect.arrayContaining(['START']));
+    expect(created.workflows).toHaveLength(0);
     expect(result).toMatchObject({ response: 'leaf-answer', usage: { total: 5 } });
   });
 
