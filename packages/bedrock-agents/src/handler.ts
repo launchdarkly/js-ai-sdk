@@ -239,12 +239,24 @@ function modelOptions(config: AiConfigRep, options: BedrockAgentsHandlerOptions,
   if (Array.isArray(parameters.stopSequences)) documented.stopSequences = parameters.stopSequences as string[];
   else if (Array.isArray(parameters.stop_sequences)) documented.stopSequences = parameters.stop_sequences as string[];
 
+  const token = options.client === undefined ? (options.apiKey ?? process.env.AWS_BEARER_TOKEN_BEDROCK) : undefined;
   const endpoint =
     options.client === undefined
       ? {
           ...(options.region ? { region: options.region } : {}),
-          ...((options.apiKey ?? process.env.AWS_BEARER_TOKEN_BEDROCK)
-            ? { apiKey: options.apiKey ?? process.env.AWS_BEARER_TOKEN_BEDROCK }
+          ...(token ? { apiKey: token } : {}),
+          // Strands' apiKey only overwrites the Authorization header after SigV4 identity
+          // resolution, which throws first when no ambient credentials exist. Registering the
+          // bearer token on the client lets it win before signing. Caller clientConfig keys
+          // survive; the token entries win, matching the documented apiKey precedence.
+          ...(token
+            ? {
+                clientConfig: {
+                  ...explicit.clientConfig,
+                  token: { token },
+                  authSchemePreference: ['httpBearerAuth'],
+                },
+              }
             : {}),
         }
       : {};

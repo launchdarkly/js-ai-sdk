@@ -40,8 +40,8 @@ describe('apiKey auth scheme', () => {
   beforeEach(() => {
     captured.length = 0;
     delete process.env.AWS_BEARER_TOKEN_BEDROCK;
-    vi.stubEnv('AWS_ACCESS_KEY_ID', 'AKIADUMMYDUMMYDUMMY');
-    vi.stubEnv('AWS_SECRET_ACCESS_KEY', 'dummysecretdummysecretdummysecret00000');
+    // No static credentials are stubbed: the apiKey case must authenticate with the bearer
+    // token alone, so these stubs keep "no ambient credentials" true on a developer machine.
     vi.stubEnv('AWS_EC2_METADATA_DISABLED', 'true');
     vi.stubEnv('AWS_CONFIG_FILE', '/nonexistent/aws-config');
     vi.stubEnv('AWS_SHARED_CREDENTIALS_FILE', '/nonexistent/aws-credentials');
@@ -59,7 +59,9 @@ describe('apiKey auth scheme', () => {
       region: 'us-east-1',
       modelOptions: () => ({ clientConfig: { requestHandler: recordingHandler } }),
     });
-    await handler(config, 'hi').catch(() => undefined);
+    // Reaching the recording handler at all proves credential resolution was skipped: SigV4
+    // resolution runs before the request and would have thrown with no ambient credentials.
+    await expect(handler(config, 'hi')).rejects.toThrow('request captured; no network');
 
     expect(captured).toHaveLength(1);
     expect(authorizationOf(captured[0])).toBe('Bearer sk-bedrock-dummy');
