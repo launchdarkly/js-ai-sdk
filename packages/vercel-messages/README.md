@@ -80,4 +80,6 @@ console.log(result.answers);
 - Preserves gateway model ids and forwards safe generation parameters.
 - Uses native structured messages, JSON Schema output, tools, and streaming.
 - Maps text and image history into AI SDK model messages.
-- Emits LaunchDarkly-correlated OpenTelemetry spans. Content capture is off by default.
+- Emits LaunchDarkly-correlated OpenTelemetry spans. Content capture follows the `configure()` default, which is on; pass `captureContent: false` to turn it off for this handler.
+- `maxRetries` is passed to every `generateText` / `streamText` call; omit it to keep the AI SDK's default of 2.
+- Sets `gen_ai.provider.name` to the configured provider name lower-cased (`unknown` when empty); Bedrock is `aws.bedrock`.

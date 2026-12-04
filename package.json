@@ -21,6 +21,13 @@
     "lint:fix": "biome lint --write .",
     "code:check": "biome check .",
     "code:fix": "biome check --write .",
+    "api:check": "s=0; for d in packages/*/; do [ -f \"$d/api-extractor.json\" ] || continue; yarn --cwd \"$d\" -s api:check || { echo \"$d: an API report is out of date; run yarn api:update and commit the result\" >&2; s=1; }; done; exit $s",
+    "api:update": "s=0; for d in packages/*/; do [ -f \"$d/api-extractor.json\" ] || continue; yarn --cwd \"$d\" -s api:update || s=1; done; exit $s",
+    "api:surface": "node scripts/api-surface.mjs",
+    "test:api-surface": "node --test scripts/api-surface.test.mjs",
+    "test:api-breaking": "node --test scripts/api-breaking.test.mjs",
+    "check:packaging": "node scripts/check-packaging.mjs",
+    "test:check-packaging": "node --test scripts/check-packaging.test.mjs",
     "lint:pkg": "sherif",
     "lint:pkg:fix": "sherif -f",
     "size": "sh -c 'cd packages/$0 && npm pack --dry-run 2>&1 | grep \"npm notice package size\"'",
@@ -43,6 +50,7 @@
     "@launchdarkly/ai-openai-messages": "*",
     "@launchdarkly/ai-otel": "*",
     "@launchdarkly/ai-server": "*",
+    "@launchdarkly/ai-typesafe": "*",
     "@launchdarkly/ai-vercel-agents": "*",
     "@launchdarkly/ai-vercel-messages": "*",
     "@launchdarkly/node-server-sdk": "^9.7.3",
@@ -51,8 +59,8 @@
     "lefthook": "2.1.9",
     "sherif": "1.11.1",
     "tsup": "^8.5.1",
-    "tsx": "^4.19.0",
+    "tsx": "^4.23.15",
     "typescript": "^5.8.0",
-    "vitest": "latest"
+    "vitest": "^4.1.9"
   }
 }

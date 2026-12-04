@@ -4,10 +4,12 @@ LangChain handler for `@launchdarkly/ai-server` using **LangGraph's `createReact
 
 **`providesFor`:** `['*', 'agent']` — matches any flag variation where `meta.mode` is `"agent"` and no more-specific handler is registered. LangChain is a framework adapter, not a provider: it routes through `langchain-anthropic`, `langchain-openai`, and others at runtime based on `config.provider.name`. Use `'*'` so that flags configured with `provider.name = "Anthropic"` or `"OpenAI"` are automatically handled without requiring a separate Anthropic or OpenAI handler.
 
+Pass `{ providers: ['Bedrock'] }` to `createLangChainAgentsHandler`, `langchainAgents`, or `langchainGraph` to accept only those `config.provider.name` values. Names must match the config exactly. `langchainGraph` forwards `providers` to the handler and not to `graph()`. Several scoped handlers can be registered together; the shortest list that contains the name wins. Omit `providers` to keep matching every provider.
+
 ## Installation
 
 ```bash
-yarn add @launchdarkly/ai-server @launchdarkly/ai-langchain-agents
+yarn add @launchdarkly/ai-server @launchdarkly/ai-langchain-agents dotenv
 ```
 
 The default model is `ChatOpenAI`, so set `OPENAI_API_KEY` unless you pass a custom `BaseChatModel`.
@@ -55,7 +57,8 @@ const handler = createLangChainAgentsHandler((config) => new ChatAnthropic({
 Pick out the settings you want by name. Don't spread `config.model.parameters` into the constructor:
 it comes from the AI Config, and a spread would let it set constructor options such as `apiKey`,
 `anthropicApiUrl` or `clientOptions`. If you pass no model, the handler builds one itself and
-forwards only an allowlist of generation settings.
+forwards only an allowlist of generation settings. Parameter keys are snake_case (`max_tokens`,
+`top_p`, `stop_sequences`); camelCase keys such as `maxTokens` are ignored.
 
 ### Convenience wrapper
 
@@ -97,6 +100,7 @@ console.log(result.response);
 - Template placeholders (`{{variable}}`) in the prompt are substituted using `variables` before the call.
 - The LangGraph ReAct agent manages the full reasoning and tool-call loop autonomously — reasoning through steps, calling tools, and deciding when to stop.
 - Emits an OTel span and LaunchDarkly telemetry for every call.
+- For a Bedrock variation, the variation's `model.region` (`us`, `global`, ...) is added as a prefix on the model id, unless the id already starts with it. The model the handler builds gets the prefixed id, and so does `config.model.name` passed to a `(config) => model` factory, so don't add the region again there. A model instance you pass is used as is.
 
 ## Choosing Between `langchain-agents` and `langchain-messages`
 

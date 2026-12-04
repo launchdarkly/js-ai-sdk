@@ -1,6 +1,6 @@
 {
   "name": "@launchdarkly/ai-litellm-messages",
-  "version": "0.1.0",
+  "version": "1.1.1",
   "license": "Apache-2.0",
   "author": "LaunchDarkly <team@launchdarkly.com>",
   "description": "LiteLLM OpenAI-compatible messages provider for @launchdarkly/ai-server",
@@ -47,18 +47,21 @@
     "build:watch": "tsup-node --watch",
     "clean": "rm -rf dist",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "api:check": "tsc --emitDeclarationOnly --declarationMap false --outDir temp/dts && api-extractor run",
+    "api:update": "tsc --emitDeclarationOnly --declarationMap false --outDir temp/dts && api-extractor run --local"
   },
   "dependencies": {
-    "@launchdarkly/ai-server": "^0.4.0",
+    "@launchdarkly/ai-server": "^1.2.0",
     "@opentelemetry/api": "^1.9.1",
     "openai": "^6.42.0"
   },
   "devDependencies": {
+    "@microsoft/api-extractor": "^7.60.1",
     "@opentelemetry/context-async-hooks": "^2.8.0",
     "@opentelemetry/sdk-trace-base": "^2.8.0",
     "@types/node": "^22.0.0",
     "typescript": "^5.8.0",
-    "vitest": "latest"
+    "vitest": "^4.1.9"
   }
 }

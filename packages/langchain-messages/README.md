@@ -4,10 +4,12 @@ LangChain handler for `@launchdarkly/ai-server` using **LangChain chat models** 
 
 **`providesFor`:** `['*', 'messages']` — matches any flag variation where `meta.mode` is `"messages"` and no more-specific handler is registered. LangChain is a framework adapter, not a provider: it routes through `langchain-anthropic`, `langchain-openai`, and others at runtime based on `config.provider.name`. Use `'*'` so that flags configured with `provider.name = "Anthropic"` or `"OpenAI"` are automatically handled without requiring a separate Anthropic or OpenAI handler.
 
+Pass `{ providers: ['Bedrock'] }` to `createLangChainMessagesHandler` (and to `langchainMessages`) to accept only those `config.provider.name` values. Names must match the config exactly. Several scoped handlers can be registered together; the shortest list that contains the name wins. Omit `providers` to keep matching every provider.
+
 ## Installation
 
 ```bash
-yarn add @launchdarkly/ai-server @launchdarkly/ai-langchain-messages
+yarn add @launchdarkly/ai-server @launchdarkly/ai-langchain-messages dotenv
 ```
 
 The default model is `ChatOpenAI`, so set `OPENAI_API_KEY` unless you pass a custom `BaseChatModel`.
@@ -19,11 +21,11 @@ The default model is `ChatOpenAI`, so set `OPENAI_API_KEY` unless you pass a cus
 ```ts
 import 'dotenv/config';
 import { config, shutdown } from '@launchdarkly/ai-server';
-import { createLangChainHandler } from '@launchdarkly/ai-langchain-messages';
+import { createLangChainMessagesHandler } from '@launchdarkly/ai-langchain-messages';
 
 const result = await config({
   key: 'my-ai-config-flag',
-  handler: createLangChainHandler(),
+  handler: createLangChainMessagesHandler(),
 }).invoke('What is feature flagging?', { kind: 'user', key: 'user-123' });
 
 console.log(result.response);
@@ -34,16 +36,16 @@ await shutdown();
 
 ```ts
 import { ChatAnthropic } from '@langchain/anthropic';
-import { createLangChainHandler } from '@launchdarkly/ai-langchain-messages';
+import { createLangChainMessagesHandler } from '@launchdarkly/ai-langchain-messages';
 
-const handler = createLangChainHandler(new ChatAnthropic({ model: 'claude-opus-4-5' }));
+const handler = createLangChainMessagesHandler(new ChatAnthropic({ model: 'claude-opus-4-5' }));
 ```
 
 A constructed instance cannot see flag parameters. Pass a function instead if the model should
 be built after evaluation:
 
 ```ts
-const handler = createLangChainHandler((config) => new ChatAnthropic({
+const handler = createLangChainMessagesHandler((config) => new ChatAnthropic({
   model: config.model.name,
   temperature: typeof config.model.parameters?.temperature === 'number' ? config.model.parameters.temperature : undefined,
 }));
@@ -52,7 +54,8 @@ const handler = createLangChainHandler((config) => new ChatAnthropic({
 Pick out the settings you want by name. Don't spread `config.model.parameters` into the constructor:
 it comes from the AI Config, and a spread would let it set constructor options such as `apiKey`,
 `anthropicApiUrl` or `clientOptions`. If you pass no model, the handler builds one itself and
-forwards only an allowlist of generation settings.
+forwards only an allowlist of generation settings. Parameter keys are snake_case (`max_tokens`,
+`top_p`, `stop_sequences`); camelCase keys such as `maxTokens` are ignored.
 
 ### Convenience wrapper
 
@@ -72,6 +75,8 @@ const result = await langchainMessages(
 - Template placeholders (`{{variable}}`) in the prompt are substituted using `variables` before the call.
 - If tools are defined in the flag config, binds them to the model and executes them as requested, feeding results back until the model produces a final response.
 - Emits an OTel span and LaunchDarkly telemetry for every call.
+- `maxRetries` (in the options, the second argument: `createLangChainMessagesHandler(undefined, { maxRetries: 5 })`, or `langchainMessages(key, input, context, { maxRetries: 5 })`) sets how many times the model the handler builds retries a failed request. It throws when combined with a model or factory you pass, so set the retry count on that model instead.
+- For a Bedrock variation, the variation's `model.region` (`us`, `global`, ...) is added as a prefix on the model id, unless the id already starts with it. The model the handler builds gets the prefixed id, and so does `config.model.name` passed to a `(config) => model` factory, so don't add the region again there. A model instance you pass is used as is.
 
 ## Environment Variables
 

@@ -40,6 +40,9 @@ on:
           - packages/langchain-messages
           - packages/vercel-agents
           - packages/vercel-messages
+          - packages/typesafe
+          - packages/litellm-agents
+          - packages/litellm-messages
           - packages/google-adk-agents
       prerelease:
         description: 'Is this a prerelease. If so, then the latest tag will not be updated in npm.'
@@ -85,6 +88,12 @@ jobs:
       package-vercel-agents-tag-name: ${{ steps.release.outputs['packages/vercel-agents--tag_name'] }}
       package-vercel-messages-released: ${{ steps.release.outputs['packages/vercel-messages--release_created'] }}
       package-vercel-messages-tag-name: ${{ steps.release.outputs['packages/vercel-messages--tag_name'] }}
+      package-typesafe-released: ${{ steps.release.outputs['packages/typesafe--release_created'] }}
+      package-typesafe-tag-name: ${{ steps.release.outputs['packages/typesafe--tag_name'] }}
+      package-litellm-agents-released: ${{ steps.release.outputs['packages/litellm-agents--release_created'] }}
+      package-litellm-agents-tag-name: ${{ steps.release.outputs['packages/litellm-agents--tag_name'] }}
+      package-litellm-messages-released: ${{ steps.release.outputs['packages/litellm-messages--release_created'] }}
+      package-litellm-messages-tag-name: ${{ steps.release.outputs['packages/litellm-messages--tag_name'] }}
       package-google-adk-agents-released: ${{ steps.release.outputs['packages/google-adk-agents--release_created'] }}
       package-google-adk-agents-tag-name: ${{ steps.release.outputs['packages/google-adk-agents--tag_name'] }}
     steps:
@@ -102,7 +111,7 @@ jobs:
       attestations: write
     if: ${{ needs.release-please.outputs.package-client-released == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/ci
       - uses: ./.github/actions/build
         with:
@@ -127,7 +136,7 @@ jobs:
       attestations: write
     if: ${{ needs.release-please.outputs.package-ai-node-released == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/ci
       - uses: ./.github/actions/build
         with:
@@ -152,7 +161,7 @@ jobs:
       attestations: write
     if: ${{ needs.release-please.outputs.package-ai-otel-released == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/ci
       - uses: ./.github/actions/build
         with:
@@ -177,7 +186,7 @@ jobs:
       attestations: write
     if: ${{ needs.release-please.outputs.package-claude-agents-released == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/ci
       - uses: ./.github/actions/build
         with:
@@ -202,7 +211,7 @@ jobs:
       attestations: write
     if: ${{ needs.release-please.outputs.package-claude-messages-released == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/ci
       - uses: ./.github/actions/build
         with:
@@ -227,7 +236,7 @@ jobs:
       attestations: write
     if: ${{ needs.release-please.outputs.package-openai-agents-released == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/ci
       - uses: ./.github/actions/build
         with:
@@ -252,7 +261,7 @@ jobs:
       attestations: write
     if: ${{ needs.release-please.outputs.package-openai-messages-released == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/ci
       - uses: ./.github/actions/build
         with:
@@ -277,7 +286,7 @@ jobs:
       attestations: write
     if: ${{ needs.release-please.outputs.package-langchain-agents-released == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/ci
       - uses: ./.github/actions/build
         with:
@@ -302,7 +311,7 @@ jobs:
       attestations: write
     if: ${{ needs.release-please.outputs.package-langchain-messages-released == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/ci
       - uses: ./.github/actions/build
         with:
@@ -327,7 +336,7 @@ jobs:
       attestations: write
     if: ${{ needs.release-please.outputs.package-vercel-agents-released == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/ci
       - uses: ./.github/actions/build
         with:
@@ -352,7 +361,7 @@ jobs:
       attestations: write
     if: ${{ needs.release-please.outputs.package-vercel-messages-released == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/ci
       - uses: ./.github/actions/build
         with:
@@ -368,6 +377,82 @@ jobs:
           prerelease: 'false'
           dry_run: 'false'
 
+  release-typesafe:
+    runs-on: ubuntu-latest
+    needs: ['release-please']
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    if: ${{ needs.release-please.outputs.package-typesafe-released == 'true' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/ci
+      - uses: ./.github/actions/build
+        with:
+          workspace_path: packages/typesafe
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: 'packages/typesafe/*.tgz'
+      - uses: ./.github/actions/setup-release-node
+      - uses: ./.github/actions/publish
+        with:
+          workspace_path: packages/typesafe
+          prerelease: 'false'
+          dry_run: 'false'
+
+  release-litellm-agents:
+    runs-on: ubuntu-latest
+    needs: ['release-please']
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    if: ${{ needs.release-please.outputs.package-litellm-agents-released == 'true' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/ci
+      - uses: ./.github/actions/build
+        with:
+          workspace_path: packages/litellm-agents
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: 'packages/litellm-agents/*.tgz'
+      - uses: ./.github/actions/setup-release-node
+      - uses: ./.github/actions/publish
+        with:
+          workspace_path: packages/litellm-agents
+          prerelease: 'false'
+          dry_run: 'false'
+
+  release-litellm-messages:
+    runs-on: ubuntu-latest
+    needs: ['release-please']
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    if: ${{ needs.release-please.outputs.package-litellm-messages-released == 'true' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/ci
+      - uses: ./.github/actions/build
+        with:
+          workspace_path: packages/litellm-messages
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: 'packages/litellm-messages/*.tgz'
+      - uses: ./.github/actions/setup-release-node
+      - uses: ./.github/actions/publish
+        with:
+          workspace_path: packages/litellm-messages
+          prerelease: 'false'
+          dry_run: 'false'
+
+
   release-google-adk-agents:
     runs-on: ubuntu-latest
     needs: ['release-please']
@@ -377,7 +462,7 @@ jobs:
       attestations: write
     if: ${{ needs.release-please.outputs.package-google-adk-agents-released == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/ci
       - uses: ./.github/actions/build
         with:
@@ -402,7 +487,7 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/ci
       - uses: ./.github/actions/build
         with:
@@ -451,10 +536,10 @@ jobs:
       CANARY_STAGE: c${{ github.run_id }}-${{ github.run_attempt }}
       SLS_TELEMETRY_DISABLED: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -487,7 +572,7 @@ jobs:
 
       - name: Configure AWS credentials
         id: aws-credentials
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           audience: 'https://github.com/launchdarkly'
           role-to-assume: ${{ vars.AWS_LAMBDA_CANARY_ROLE_ARN }}

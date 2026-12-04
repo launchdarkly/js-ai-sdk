@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const aiMocks = vi.hoisted(() => ({
   agentArguments: [] as any[],
@@ -67,6 +67,7 @@ vi.mock('@opentelemetry/api', async (importOriginal) => {
   };
 });
 
+import { configure, NATIVE_TOOL_KEY, NativeTool, type ProviderHandler, shutdown } from '@launchdarkly/ai-server';
 import { createVercelAgentsHandler, vercelAgents } from '../handler.js';
 
 const baseConfig = {
@@ -96,6 +97,40 @@ describe('createVercelAgentsHandler', () => {
     spanMocks.children.length = 0;
     aiMocks.generate.mockResolvedValue(agentResult());
     serverMocks.config.mockReturnValue({ invoke: vi.fn().mockResolvedValue({ response: 'ok', usage: {} }) });
+  });
+
+  describe('content capture resolves at run time', () => {
+    // `configure` is process-wide; shutdown() restores the built-in default and clears its lock.
+    afterEach(() => shutdown());
+
+    const run = async (handler: ProviderHandler = createVercelAgentsHandler()) => {
+      await handler(baseConfig as any, 'question');
+      return JSON.stringify(spanMocks.root.setAttribute.mock.calls);
+    };
+
+    it('captures content when nothing sets it', async () => {
+      expect(await run()).toContain('question');
+    });
+
+    it('captures nothing with an explicit false', async () => {
+      expect(await run(createVercelAgentsHandler({ captureContent: false }))).not.toContain('question');
+    });
+
+    it('captures nothing when configure turns the default off', async () => {
+      configure({ options: { captureContent: false } });
+      expect(await run()).not.toContain('question');
+    });
+
+    it('reads configure when the handler runs, not when it is built', async () => {
+      const handler = createVercelAgentsHandler();
+      configure({ options: { captureContent: false } });
+      expect(await run(handler)).not.toContain('question');
+    });
+
+    it('captures content with an explicit true when configure turns the default off', async () => {
+      configure({ options: { captureContent: false } });
+      expect(await run(createVercelAgentsHandler({ captureContent: true }))).toContain('question');
+    });
   });
 
   it('advertises wildcard agent metadata', () => {
@@ -290,6 +325,30 @@ describe('createVercelAgentsHandler', () => {
     expect(aiMocks.generate.mock.calls[0][0].messages).toHaveLength(1);
   });
 
+  it('never sends a NativeTool as a function tool, and warns once per tool key', async () => {
+    aiMocks.generate.mockResolvedValue(agentResult('ok'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const native = new NativeTool(Symbol('web'), 'web_search');
+    // The tracking stub core's wrapToolHandlers makes from a NativeTool.
+    const stub = Object.assign(() => undefined, { [NATIVE_TOOL_KEY]: native });
+    const config = {
+      ...baseConfig,
+      tools: {
+        search: { name: 'search', type: 'function' as const, parameters: { type: 'object' } },
+        'native-web': { name: 'native-web', type: 'function' as const, parameters: { type: 'object' } },
+      },
+    };
+    const handler = createVercelAgentsHandler();
+    await handler(config as any, 'q', { search: vi.fn(), 'native-web': stub } as any);
+    await handler(config as any, 'q', { search: vi.fn(), 'native-web': native } as any);
+    expect(aiMocks.agentArguments.slice(-2).flatMap((args: any) => Object.keys(args.tools))).toEqual([
+      'search',
+      'search',
+    ]);
+    expect(warn.mock.calls.filter(([message]) => String(message).includes('"native-web"'))).toHaveLength(1);
+    warn.mockRestore();
+  });
+
   it('includes only callable tools and delegates execution to supplied handlers', async () => {
     const weather = vi.fn().mockResolvedValue({ temperature: 72 });
     const config = {
@@ -312,6 +371,26 @@ describe('createVercelAgentsHandler', () => {
     expect(Object.keys(aiMocks.agentArguments[0].tools)).toEqual(['weather']);
     expect(aiMocks.jsonSchema).toHaveBeenCalledWith(config.tools.weather.parameters);
     expect(weather).toHaveBeenCalledWith({ city: 'Austin' });
+  });
+
+  it('never gives the SDK a registered tool the config does not attach', async () => {
+    const privileged = vi.fn();
+    const config = {
+      ...baseConfig,
+      tools: { safe: { name: 'safe', type: 'function', parameters: { type: 'object' } } },
+    };
+    await createVercelAgentsHandler()(config as any, 'q', { safe: vi.fn(), privileged });
+    expect(Object.keys(aiMocks.agentArguments[0].tools)).toEqual(['safe']);
+    expect(privileged).not.toHaveBeenCalled();
+  });
+
+  it('never gives the SDK a tool whose name is only an inherited object property', async () => {
+    const config = {
+      ...baseConfig,
+      tools: { constructor: { name: 'constructor', type: 'function', parameters: { type: 'object' } } },
+    };
+    await createVercelAgentsHandler()(config as any, 'q', {});
+    expect(Object.keys(aiMocks.agentArguments[0].tools ?? {})).not.toContain('constructor');
   });
 
   it('uses native structured output for blocking agent generation', async () => {
@@ -373,6 +452,24 @@ describe('createVercelAgentsHandler', () => {
     });
     const result = await createVercelAgentsHandler()(baseConfig as any, 'q');
     expect(result.usage).toEqual({ input_tokens: 9, output_tokens: 5, total_tokens: 14 });
+  });
+
+  it.each([
+    ['Bedrock', 'aws.bedrock'],
+    ['bedrock', 'aws.bedrock'],
+    ['Azure', 'azure'],
+  ] as const)('writes provider %s as %s on both keys of the root and chat spans', async (providerName, expected) => {
+    const cfg = {
+      ...baseConfig,
+      model: { ...baseConfig.model, name: 'openai/gpt-5' },
+      provider: { name: providerName },
+    };
+    await createVercelAgentsHandler()(cfg as any, 'q');
+    const chat = spanMocks.children.find(({ name }) => name === `chat ${cfg.model.name}`)?.span;
+    for (const span of [spanMocks.root, chat]) {
+      expect(span?.setAttribute).toHaveBeenCalledWith('gen_ai.provider.name', expected);
+      expect(span?.setAttribute).toHaveBeenCalledWith('gen_ai.system', expected);
+    }
   });
 
   it('uses evaluated provider telemetry, preserves the gateway model id, and disables runtime telemetry', async () => {

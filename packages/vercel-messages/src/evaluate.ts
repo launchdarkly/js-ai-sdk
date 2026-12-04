@@ -1,10 +1,12 @@
 import {
   type AiConfigRep,
   type ContentCaptureOptions,
+  effectiveCaptureContent,
   getClient,
   inspectConfigInternal,
   type LDContext,
   makeRunTrackData,
+  noteAiInvocation,
   reportUsage,
   setInputContentAttributes,
   setLdSpanAttributes,
@@ -58,8 +60,10 @@ function normalizeUsage(usage: unknown): { input: number; output: number; total:
   return { input, output, total: numberOrZero(raw.totalTokens ?? raw.total_tokens) || input + output };
 }
 
+/** The configured provider, lower-cased, with Bedrock as its semconv value `aws.bedrock`. */
 function servingProvider(config: AiConfigRep): string {
-  return (config.provider?.name || 'unknown').toLowerCase();
+  const provider = (config.provider?.name || 'unknown').toLowerCase();
+  return provider === 'bedrock' ? 'aws.bedrock' : provider;
 }
 
 function assertQuestions(
@@ -102,7 +106,9 @@ export async function vercelEvaluate<const QUESTIONS extends Record<string, Expe
   reportUsage('vercel-messages.vercelEvaluate', LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
   assertQuestions(options.questions);
   const { config, meta } = await resolveConfig(configKey, context);
-  const captureContent = options.captureContent ?? false;
+  // Not a provider handler call, so it applies the handler rules itself: an explicit
+  // `captureContent`, otherwise the process default from `configure()`.
+  const captureContent = effectiveCaptureContent(options.captureContent);
   const trackData = makeRunTrackData({ configKey, config, meta });
   const model = await resolveModel(config, options);
   const startTime = Date.now();
@@ -117,6 +123,8 @@ export async function vercelEvaluate<const QUESTIONS extends Record<string, Expe
     });
 
     try {
+      // Latches `configure()` as the AI call starts, the same as a provider handler call.
+      noteAiInvocation();
       const result = await experimental_evaluate({
         model,
         state,

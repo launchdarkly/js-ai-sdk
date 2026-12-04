@@ -11,7 +11,7 @@ All handler packages (`@launchdarkly/ai-*`) depend on this package.
 ### Without telemetry
 
 ```bash
-npm install @launchdarkly/ai-server
+npm install @launchdarkly/ai-server dotenv
 ```
 
 `@launchdarkly/node-server-sdk` is an optional peer dependency — include it for standard Node.js, or pass a pre-initialized client from another LD SDK (e.g. `@launchdarkly/vercel-server-sdk`) to `initClient(client)` for edge runtimes.
@@ -23,7 +23,7 @@ The SDK works fully without the OpenTelemetry packages — feature flags evaluat
 To export traces to the LaunchDarkly Observability dashboard (or any OTLP-compatible backend), install [`@launchdarkly/ai-otel`](../ai-otel/README.md), which bundles the OTel SDK peer dependencies:
 
 ```bash
-npm install @launchdarkly/ai-server @launchdarkly/ai-otel
+npm install @launchdarkly/ai-server @launchdarkly/ai-otel dotenv
 ```
 
 No code changes are required — `initClient()` detects the packages at runtime and sets up the tracer provider automatically.
@@ -33,12 +33,20 @@ No code changes are required — `initClient()` detects the packages at runtime 
 | Variable | Required | Description |
 |---|---|---|
 | `LD_SDK_KEY` | Yes | LaunchDarkly server-side SDK key |
-| `LD_BASE_URI` | No | Override the LaunchDarkly polling base URI (e.g. for staging) |
-| `LD_STREAM_URI` | No | Override the streaming URI |
+| `LD_BASE_URI` | No | Override the LaunchDarkly polling base URI (e.g. for staging). `LaunchDarklySkillStore` reads it too when given no URI option |
+| `LD_STREAM_URI` | No | Override the streaming URI. `LaunchDarklySkillStore` reads it too when given no URI option |
 | `LD_EVENTS_URI` | No | Override the events URI |
 | `LD_SERVICE_NAME` | No | OTel `service.name` resource attribute (default: `nodejs-sdk`) |
 | `LD_ENVIRONMENT` | No | `deployment.environment` resource attribute attached to telemetry |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | No | OTLP endpoint override (default: LaunchDarkly Observability backend) |
+| `LD_PROJECT_KEY` | For evaluations | Project that holds the evaluations, datasets and tools (see [Evaluations from Code](#evaluations-from-code)) |
+| `LD_API_TOKEN` | For evaluations | Management API access token used by the evaluations harness |
+| `LD_API_BASE_URI` | No | Evaluations management API host override; separate from `LD_BASE_URI` |
+| `LD_UI_BASE_URI` | No | Host for evaluation run links (default: `https://app.launchdarkly.com`) |
+
+The SDK reads these from `process.env` and never loads a `.env` file itself. If you want `.env` loading, install `dotenv` (`npm install dotenv`) and add `import 'dotenv/config';` to your own entrypoint before importing the SDK, as the examples below do.
+
+`initClient()` also sets the `launchdarkly.project_id` resource attribute to the resolved SDK key, not the project's ID.
 
 The client uses **lazy initialization**: importing the package does not connect to LaunchDarkly. The singleton is created automatically on the first API call that needs it (`config().invoke()`, `graph().invoke()`, `resolveGraph()`, etc.), as long as `LD_SDK_KEY` is set in the environment.
 
@@ -61,7 +69,9 @@ const client = await initClient({
 // Or skip initClient() and let the first model/graph call initialize lazily.
 
 // Edge / custom runtime path — pass an already-initialized client.
-// @launchdarkly/node-server-sdk is NOT required in this case.
+// @launchdarkly/node-server-sdk is NOT required in this case. The runtime must still
+// provide Node's built-in modules (node:fs, node:path, node:os, node:crypto): the
+// package root imports them for Agent Skills when it loads.
 // import { init } from '@launchdarkly/vercel-server-sdk';
 // const vercelClient = init(clientSideId, edgeConfigClient);
 // await initClient(vercelClient);
@@ -75,10 +85,37 @@ await shutdown();
 | `initClient(options?)` | Auto-discover and initialize `@launchdarkly/node-server-sdk`. Optional — the first AI API call triggers lazy init when `LD_SDK_KEY` is set. Returns `Promise<LDClientInterface>`. |
 | `initClient(client, options?)` | **BYOC overload** — accept a pre-initialized `LDClientInterface` (e.g. from `@launchdarkly/vercel-server-sdk` or any edge runtime). Skips SDK auto-discovery. |
 | `getClient()` | Return the initialized `LDClientInterface`. Throws if `initClient` has not completed. |
-| `shutdown()` | Flush all events and telemetry, then close the client. Call before process exit. |
+| `shutdown()` | Flush all events and telemetry, then close the client. Also restores the `configure()` defaults. Call before process exit. |
+| `configure({ options })` | Set process-wide behavior defaults (`SDKOptions`). See [Conversation content on spans](#conversation-content-on-spans-configure). |
 | `waitForTelemetry()` | Wait for the OTel provider to be ready. Useful to avoid dropping early spans. |
 | `shutdownTelemetry()` | Flush and stop the OTel exporter independently of the LD client, and release the OTel globals the SDK registered. |
 | `inspectConfig(key, context)` | Read an AI Config variation without invoking the model. Never throws. Returns `{ enabled, config, meta }`. |
+
+### Conversation content on spans: `configure`
+
+Handler spans carry the conversation by default: prompts and system instructions, model output, tool definitions, tool arguments and results, and judge explanations. The AI Config variation itself also goes out, as `feature_flag.result.value` on each span's `feature_flag` event; with capture off, that attribute carries only the variation key, and is left out when there is no key. Model names, token counts, timings and tool names are written either way.
+
+Turn the default off for the whole process with `configure`, once at startup, before the first AI call:
+
+```ts
+import { configure } from '@launchdarkly/ai-server';
+
+configure({ options: { captureContent: false } });
+```
+
+`captureContent` is a default, not a ceiling. The first of these that is set wins for a run:
+
+1. `captureContent` on a convenience wrapper (`openaiMessages`, `claudeAgents`, and the others).
+2. `captureContent` on a handler factory (`createOpenAIMessagesHandler({ captureContent: false })`) or the `captureContent` option of `createHandler` (`createHandler(providesFor, fn, { captureContent: false })`).
+3. The options from the latest accepted `configure`.
+4. The built-in `true`.
+
+Leaving the option out means unset, not `false`. A handler reads the default when it runs, so a handler built before `configure` still follows it, and `handler.captureContent` returns the value a run starting now would use. `configure` can replace its options until the first AI invocation (a handler call, or the start of a handler's stream). After that, identical options are accepted and different ones throw. `shutdown()` restores the built-in defaults. `initClient` does not take this option.
+
+Migrating from an earlier version:
+
+- The default used to be off. To keep content off spans, call `configure({ options: { captureContent: false } })` at startup.
+- `createHandler` now returns a new function instead of adding `providesFor` to the one you pass in, so the function you passed no longer carries `providesFor`. Use the handler `createHandler` returns.
 
 ### `config(args)`
 
@@ -86,14 +123,14 @@ The primary entry point for AI config invocations. Accepts either a single handl
 
 ```ts
 import { config } from '@launchdarkly/ai-server';
-import { createOpenAIHandler } from '@launchdarkly/ai-openai-messages';
-import { createOpenAIAgentHandler } from '@launchdarkly/ai-openai-agents';
+import { createOpenAIMessagesHandler } from '@launchdarkly/ai-openai-messages';
+import { createOpenAIAgentsHandler } from '@launchdarkly/ai-openai-agents';
 import { createClaudeAgentsHandler } from '@launchdarkly/ai-claude-agents';
 
 // Single handler — must match the flag variation's provider+mode, or throws.
 const caller = config({
   key: 'my-ai-config-flag',
-  handler: createOpenAIHandler(),
+  handler: createOpenAIMessagesHandler(),
   toolHandlers: { myTool: myToolFn },      // optional: tool implementations
 });
 
@@ -110,8 +147,8 @@ const router = config({
   key: 'my-ai-config-flag',
   toolHandlers: { search: searchFn },
   handler: [
-    createOpenAIHandler(),        // providesFor: ['OpenAI', 'messages']
-    createOpenAIAgentHandler(),   // providesFor: ['OpenAI', 'agent']
+    createOpenAIMessagesHandler(),        // providesFor: ['OpenAI', 'messages']
+    createOpenAIAgentsHandler(),   // providesFor: ['OpenAI', 'agent']
     createClaudeAgentsHandler(),  // providesFor: ['Anthropic', 'agent']
   ],
 });
@@ -129,6 +166,8 @@ const result3 = await caller.invoke('Can you give me an example?', { kind: 'user
 
 await shutdown();
 ```
+
+**Judges see the tool calls.** A judge attached to the config is shown, in `{{message_history}}`, the user input, then the tools the config offered and every call the handler made to them, then the response, then the format instructions. That lets a rubric grade how the answer was reached, not only the text. Only the config's own tools are listed, not the rest of a registry, and a `NativeTool` is left out because the provider runs it where the SDK cannot see it. A config with no tools gets the history it had before. With `skipJudges: true`, each `JudgeTask` carries `userInput` and the rendered `trajectory`, so `runJudge` shows a deferred judge the same history. In a graph, each node's judge sees that node's calls; a `graphJudge` sees none, because it grades the answer of the whole run.
 
 ### `graph(key, options)`
 
@@ -166,6 +205,8 @@ await shutdown();
 Routing is by each node config's `provider.name` + `meta.mode`, so a single graph can mix providers when you pass multiple handlers. Provider packages also export a single-provider convenience (e.g. `claudeGraph`, `openaiGraph`, `langchainGraph`) that pre-binds their handler.
 
 `graph(...).stream()` yields `GraphStreamEvent` values (`node_start`, `chunk` with `nodeKey`, `node_done`, `handoff`, final `done`) while keeping the same handoff / path / graph-level telemetry as `invoke()`. Handlers without `.stream` fall back to a single chunk per node, matching `config().stream()`.
+
+A node's own judges are reported on its `node_done` event as `judgeResults`, which is omitted when none of them produced a result. `done.judgeResults` holds only the graph-level judge (`graphJudge`), so to collect every score, read each `node_done`.
 
 `resolveGraph(key, options)` returns a `GraphDefinition` without executing it. It still requires `context` at resolution time (it has no deferred `.invoke()`). The definition carries `.enabled` so you can branch on a disabled graph before traversing. `graph(...).invoke()` / `.stream()` throw if the graph is disabled.
 
@@ -226,13 +267,15 @@ if (!result.enabled) {
 
 ---
 
-### Agent Skills (experimental)
+### Agent Skills
 
-> **Experimental.** Agent Skills is published from the `@launchdarkly/ai-server/experimental` entry point and is not exported from the package root. Its names may change in a minor release, so pin the version you test against and read the changelog before upgrading. Import every name in this section from `@launchdarkly/ai-server/experimental` (or `@launchdarkly/ai-node/experimental` if you install `@launchdarkly/ai-node`).
+> **Requires `@launchdarkly/ai-server` 1.0.0 or later** (or `@launchdarkly/ai-node` 1.0.0 or later). Earlier versions do not include Agent Skills in core.
+
+Import every name in this section from `@launchdarkly/ai-server` (or `@launchdarkly/ai-node` if you install `@launchdarkly/ai-node`).
 
 Agent Skills are versioned `SKILL.md` documents managed in LaunchDarkly and attached to AI Config variations by reference. This package tells you which skills a config references, retrieves their content, and writes them to `<root>/<key>/SKILL.md`, where agent runtimes such as the Claude Agent SDK discover them.
 
-**Everything below goes through a `SkillStore`.** None is configured by default, so the accessors throw an actionable error until you set one. Use `InMemorySkillStore` for local development, tests, and bring-your-own-content, and `FDv2SkillStore` to receive content from LaunchDarkly — see [Receiving skills from LaunchDarkly](#receiving-skills-from-launchdarkly).
+**Everything below goes through a `SkillStore`.** None is configured by default, so the accessors throw an actionable error until you set one. Use `InMemorySkillStore` for local development, tests, and bring-your-own-content, and `LaunchDarklySkillStore` to receive content from LaunchDarkly — see [Receiving skills from LaunchDarkly](#receiving-skills-from-launchdarkly).
 
 ```ts
 import { createHash } from 'node:crypto';
@@ -245,7 +288,7 @@ import {
   setSkillStore,
   skillRefs,
   writeSkills,
-} from '@launchdarkly/ai-server/experimental';
+} from '@launchdarkly/ai-server';
 
 // A store serves wire-shaped raw objects. `contentHash` is sha256, lowercase
 // hex, over the verbatim UTF-8 bytes of `content`. Content that does not hash
@@ -317,7 +360,7 @@ const report = await writeSkills('*', '.claude/skills', {
 });
 ```
 
-**Know what `'*'` asks for.** It writes the **whole project library**, which puts every skill's `description` into the agent's context, including skills no AI Config references and skills belonging to other teams. `writeSkills(skillRefs(config), root)`, as in the first example, writes only what the resolved variation asked for.
+**Know what `'*'` asks for.** It writes the **whole project library**, which puts every skill's `description` into the agent's context, including skills no AI Config references and skills belonging to other teams. `writeSkills(skillRefs(config), root)`, as in the first example, writes only what the resolved variation asked for. At boot that is safe, because `skillRefs` throws for a config that could not be resolved. Under `watchSkills`, use `configSkills` instead: a list from `skillRefs` is fixed, so the watcher never sees the config change (see [Following an AI Config](#following-an-ai-config-configskills)).
 
 | Export | Description |
 |---|---|
@@ -327,11 +370,13 @@ const report = await writeSkills('*', '.claude/skills', {
 | `getSkillResult(key, { version? })` | The same retrieval, reporting **why**: resolves to `{ skill, reason, detail }`, where `reason` is `ok` / `absent` / `integrity_failure` / `store_unavailable` / `wrong_version`. Throws only when no store is configured. See [fail closed on tampering](#fail-closed-on-tampering-getskillresult). |
 | `getSkills(refs)` | Batch form. Accepts `SkillReference` values and bare key strings (string = latest). Results follow input order; missing or unverifiable entries are omitted, and a warning logs how many failed verification. |
 | `allSkills()` | Every verified skill the store holds, newest version per key. |
-| `writeSkills(skills, root, options?)` | Materialize to `<root>/<key>/SKILL.md`. Accepts `Skill` / `SkillReference` / key strings, or the literal `'*'`. Returns a `ReconcileReport`. Throws for a caller error (an unusable `root`, a bare string other than `'*'`), distinct from the per-skill `error` actions in the report. |
+| `writeSkills(skills, root, options?)` | Materialize to `<root>/<key>/SKILL.md`. Accepts `Skill` / `SkillReference` / key strings, the literal `'*'`, or a `SkillSource`, which it reads once. Returns a `ReconcileReport`. Throws for a caller error (an unusable `root`, a bare string other than `'*'`), distinct from the per-skill `error` actions in the report. A source that throws, rejects, or answers anything but an array of references and key strings is reported like an unavailable store: one run-level `error`, and nothing on disk changes. |
 | `InMemorySkillStore` | An in-memory `SkillStore` for local development and testing: `put(raw)`, `getObject(kind, key, version?)`, `allObjects(kind)`, `addListener(kind, fn)`, `removeListener(kind, fn)`. Holds several versions of a key: `getObject` answers a pin with exactly that version and an omitted version with the newest. `addListener` throws for any kind but `'skill'`. |
-| `FDv2SkillStore(sdkKey, options?)` | The delivery transport: a `SkillStore` fed by LaunchDarkly over the SDK-facing FDv2 channel. `start()`, `waitForSkills({ timeoutSeconds })`, `isInitialized()`, `close()`, `diagnostics`, `failed`, `addListener` / `removeListener`. `close()` is **final** — `start()` throws afterwards. Options (`FDv2SkillStoreOptions`): `mode` (`'stream'` default, or `'poll'`), `baseUri`, `streamUri`, `pollIntervalSeconds`, `readTimeoutSeconds`, `initialBackoffSeconds`, `maxBackoffSeconds` (all in seconds, each positive and finite, with `initialBackoffSeconds` no greater than `maxBackoffSeconds`; the constructor throws otherwise). **Server-side only.** See [Receiving skills from LaunchDarkly](#receiving-skills-from-launchdarkly). |
-| `watchSkills(skills, root, options?)` | `writeSkills` plus a re-reconcile on every delivery change, so with `'*'` revocation takes effect within `debounceMs` rather than at the next restart (see [Receiving skills from LaunchDarkly](#receiving-skills-from-launchdarkly) for an explicit list). Resolves to `{ report, watcher }`; `await watcher.close()` when done. Options (`WatchSkillsOptions`): everything `writeSkills` takes, plus `debounceMs` (milliseconds, default `SKILLS_DEFAULT_DEBOUNCE_MS`) and `onReconcile`. One watcher per root. |
-| `SkillWatcher` | Returned by `watchSkills`: `reconciles` (re-reconciles completed, excluding the initial one), `notify` (the registered change listener), `close()` (idempotent; detaches and awaits any reconcile in flight). |
+| `LaunchDarklySkillStore(sdkKey, options?)` | The delivery transport: a `SkillStore` fed by LaunchDarkly over the SDK-facing FDv2 channel. `start()`, `waitForSkills({ timeoutSeconds })`, `isInitialized()`, `close()`, `diagnostics`, `failed`, `addListener` / `removeListener`. `close()` is **final** — `start()` throws afterwards. Options (`LaunchDarklySkillStoreOptions`): `mode` (`'stream'` default, or `'poll'`), `baseUri`, `streamUri`, `pollIntervalSeconds`, `readTimeoutSeconds`, `initialBackoffSeconds`, `maxBackoffSeconds` (all in seconds, each positive and finite, with `initialBackoffSeconds` no greater than `maxBackoffSeconds`; the constructor throws otherwise). **Server-side only.** See [Receiving skills from LaunchDarkly](#receiving-skills-from-launchdarkly). |
+| `watchSkills(skills, root, options?)` | `writeSkills` plus a re-reconcile on every delivery change, and, for a `SkillSource`, on every change to one of its `configKeys`. Which changes in LaunchDarkly reach disk depends on the form of `skills`; see [Which changes reach disk](#which-changes-reach-disk). Resolves to `{ report, watcher }`; `await watcher.close()` when done. Options (`WatchSkillsOptions`): everything `writeSkills` takes, plus `debounceMs` (milliseconds, default `SKILLS_DEFAULT_DEBOUNCE_MS`) and `onReconcile`. One watcher per root. |
+| `SkillWatcher` | Returned by `watchSkills`: `reconciles` (re-reconciles completed, excluding the initial one), `notify()` (schedules a reconcile through the same debounce as a change; call it from your own listener), `close()` (idempotent; detaches from the store and the base client, and awaits any reconcile in flight). |
+| `configSkills(key, context)` | A `SkillSource` for the skills AI Config `key` pins for `context`, following that config. Each read evaluates the config afresh. See [Following an AI Config](#following-an-ai-config-configskills). |
+| `createSkillSource({ refs, configKeys })` / `SkillSource` | Build a frozen source by hand: `refs` is a function returning the current references (or a promise of them), and `configKeys` (default `[]`) names the AI Configs whose changes make a watcher read it again. Throws `TypeError` for a `refs` that is not a function, or a `configKeys` that is a bare string or holds anything but non-empty strings. |
 | `StoreDiagnostics` | What the transport has seen: `payloadsTransferred`, `skillObjectsReceived`, `objectsIgnored`, `objectsRevoked` (keys removed by a `delete-object` or dropped by a full transfer; a version bump or a tombstone for an unknown key does not count), `payloadsIgnored`, `hashlessObjects`, `connectionFailures`, `lastError`. |
 | `SKILLS_DEFAULT_BASE_URI` / `SKILLS_DEFAULT_STREAM_URI` | `'https://sdk.launchdarkly.com'` and `'https://stream.launchdarkly.com'`, the default hosts for `GET /sdk/poll` and `GET /sdk/stream`. |
 | `SKILLS_DEFAULT_DEBOUNCE_MS` | `500` — the `watchSkills` coalescing window in milliseconds. |
@@ -366,16 +411,16 @@ On macOS and Windows, write permission on the managed root **and its ancestors**
 
 **Skill content is opaque to the SDK.** `Skill.content` is a `Uint8Array` of the exact bytes that were hashed, and the SDK never parses or decodes it. There is no frontmatter accessor or YAML dependency; decode and parse the bytes yourself with a parser you trust.
 
-**No LaunchDarkly telemetry is emitted for skills.** Signals go through an internal no-op emitter; `client.track()` is never called and no LD context is involved.
+**No LaunchDarkly telemetry is emitted for skills.** Signals go through an internal no-op emitter, and no LD context is involved. The exception is `configSkills`: calling it sends one `$ld:ai:sdk:usage` event, and each read of its source is a real `variation` evaluation, which records an evaluation event in the base SDK just as `inspectConfig` does.
 
 #### Receiving skills from LaunchDarkly
 
-`InMemorySkillStore` is for tests and bring-your-own-content. In production, skill content arrives through `FDv2SkillStore`, which uses LaunchDarkly's SDK-facing FDv2 delivery channel (the `GET /sdk/poll` and `GET /sdk/stream` endpoints the base SDK's FDv2 data source uses), authenticated with the environment's server-side SDK key.
+`InMemorySkillStore` is for tests and bring-your-own-content. In production, skill content arrives through `LaunchDarklySkillStore`, which uses LaunchDarkly's SDK-facing FDv2 delivery channel (the `GET /sdk/poll` and `GET /sdk/stream` endpoints the base SDK's FDv2 data source uses), authenticated with the environment's server-side SDK key.
 
 ```ts
-import { FDv2SkillStore, setSkillStore, watchSkills } from '@launchdarkly/ai-server/experimental';
+import { LaunchDarklySkillStore, setSkillStore, watchSkills } from '@launchdarkly/ai-server';
 
-const store = new FDv2SkillStore(process.env.LD_SDK_KEY!).start();
+const store = new LaunchDarklySkillStore(process.env.LD_SDK_KEY!).start();
 if (!(await store.waitForSkills({ timeoutSeconds: 10 }))) {
   // No payload arrived. Reconciling now would find an empty store; see below.
   console.warn(`skill delivery has not answered yet: ${store.failed ?? 'still waiting'}`);
@@ -398,15 +443,15 @@ try {
 }
 ```
 
-**A reconcile that runs before delivery answers does not prune.** A store still waiting for its first payload looks the same as an environment with no skills, and `writeSkills('*')` would otherwise treat that as every skill revoked and delete the files from a previous run. `FDv2SkillStore` reports readiness through the optional `isInitialized()`; until it is true, a reconcile reports the retrieval unavailable (`report.ok` is `false`, and the error names the remedy) and leaves the disk alone. A store without `isInitialized()`, such as `InMemorySkillStore`, is treated as initialized.
+**A reconcile that runs before delivery answers does not prune.** A store still waiting for its first payload looks the same as an environment with no skills, and `writeSkills('*')` would otherwise treat that as every skill revoked and delete the files from a previous run. `LaunchDarklySkillStore` reports readiness through the optional `isInitialized()`; until it is true, a reconcile reports the retrieval unavailable (`report.ok` is `false`, and the error names the remedy) and leaves the disk alone. A store without `isInitialized()`, such as `InMemorySkillStore`, is treated as initialized.
 
 **`watchSkills` is one watcher per root.** It registers the store's change listener, runs `writeSkills` once, and returns that report with a `SkillWatcher`.
 
 - The store must implement the optional `addListener`; otherwise `watchSkills` throws rather than degrading to a one-shot reconcile.
 - Delivery changes are coalesced over `debounceMs` (default `SKILLS_DEFAULT_DEBOUNCE_MS`, 500 ms), so a payload of forty objects runs one reconcile, not forty. `onReconcile` receives each of those reports, never the initial one.
-- The watcher exposes `reconciles` (re-reconciles completed), `notify` (the registered listener, for tests), and `close()`, which detaches and awaits any reconcile in flight.
+- The watcher exposes `reconciles` (re-reconciles completed), `notify()` (schedules a reconcile through the same debounce), and `close()`, which detaches and awaits any reconcile in flight.
 - Do not point two watchers at one root, or call `writeSkills` on a watched root yourself: two interleaved reconciles of one root lose manifest entries.
-- `debounceMs` is in **milliseconds**, while `timeout` in the same options is in **seconds**, as are every `FDv2SkillStore` time option and `waitForSkills`' `timeoutSeconds`. The debounce is the one millisecond value in the skills API.
+- `debounceMs` is in **milliseconds**, while `timeout` in the same options is in **seconds**, as are every `LaunchDarklySkillStore` time option and `waitForSkills`' `timeoutSeconds`. The debounce is the one millisecond value in the skills API.
 
 **`waitForSkills` orders boot against the first payload.** It takes `{ timeoutSeconds }` (default 10 seconds), like the base SDK's `waitForInitialization`, and rejects a bare number. It resolves `true` once a payload is committed, or a `304` confirms the held payload is current. It resolves `false` on timeout, or immediately once the store is closed or delivery stops for good on a fatal status (for example, an unauthorized key), including for waits already pending, so a boot gated on it does not proceed on a dead store. Read `failed` to tell a store that gave up from one that timed out; closing a store yourself leaves `failed` as `null`.
 
@@ -429,9 +474,9 @@ try {
 
 **The SDK key goes only where you pointed it.** `baseUri` and `streamUri` must be `https://` (plain `http://` is allowed only to a loopback host, for a local test double). Redirects are never followed, so a 3xx stops delivery instead of forwarding the key to the `Location` host.
 
-**Polling and streaming have separate hosts.** By default `/sdk/poll` goes to `https://sdk.launchdarkly.com` and `/sdk/stream` to `https://stream.launchdarkly.com`. Pass `baseUri` alone to use one host for both, or `streamUri` as well to set them independently.
+**Polling and streaming have separate hosts.** By default `/sdk/poll` goes to `https://sdk.launchdarkly.com` and `/sdk/stream` to `https://stream.launchdarkly.com`. Pass `baseUri` alone to use one host for both, or `streamUri` as well to set them independently. With neither option, the store reads `LD_BASE_URI` and `LD_STREAM_URI` in their place, once, when it is constructed, the same variables `initClient()` reads. So a process pointed at a staging or private instance by its environment gets its skills from there too. `LD_BASE_URI` alone moves both endpoints, as `baseUri` alone does. That differs from `initClient()`, where flag streaming stays on its default host unless `LD_STREAM_URI` is set.
 
-**Streaming is the default, and it is what makes revocation fast.** A `delete-object` reaches a live stream in seconds; with `mode: 'poll'` it arrives within one `pollIntervalSeconds` (default 30). With `watchSkills('*', …)`, a revoked skill's `SKILL.md` leaves the disk without a restart. With an explicit list such as `skillRefs(config)` it does not: a requested skill the store no longer holds stays in the requested set as an `error` action and is not pruned, and the watcher listens only to the skill store, not to flag changes, so unpinning a skill from a config is not seen either. Re-run `writeSkills` with a fresh list for those. During an outage the store keeps serving its last content, and `writeSkills`' default `onUnavailable: 'keep'` leaves managed files alone, so an outage does not read as "everything was revoked".
+**Streaming is the default, and it is what makes revocation fast.** A `delete-object` reaches a live stream in seconds; with `mode: 'poll'` it arrives within one `pollIntervalSeconds` (default 30). With `watchSkills('*', …)`, a revoked skill's `SKILL.md` leaves the disk without a restart. With a fixed list such as `skillRefs(config)` it does not: a requested skill the store no longer holds stays in the requested set as an `error` action and is not pruned, and a fixed list never re-reads the config, so a config moving to a new version or dropping a skill is not seen either. Use `configSkills` for a config-scoped watcher; see [Which changes reach disk](#which-changes-reach-disk). During an outage the store keeps serving its last content, and `writeSkills`' default `onUnavailable: 'keep'` leaves managed files alone, so an outage does not read as "everything was revoked".
 
 **Without the watcher, the revocation bound is process lifetime.** If you call `writeSkills` once at boot and never run `watchSkills`, a skill revoked after boot stays on disk, and in the agent's context, until the process reconciles again. To pull a skill immediately, restart or re-run `writeSkills`. Neither recalls content an agent has already read into a conversation.
 
@@ -442,6 +487,59 @@ try {
 > **Beta caveats, worth knowing before you deploy.** Payload signing does not exist on this channel yet, so delivery is TLS-only and the content hash establishes self-consistency, not origin authenticity. The SDK-facing FDv2 endpoints are available to every account. An account without Agent Skills access receives no skill content rather than an error status. An HTTP 403 is reported as a fatal error explaining what to check. `ld-relay` does not speak the FDv2 endpoints, so relay-only deployments cannot receive skills.
 
 **If every skill comes back empty, check `diagnostics.hashlessObjects`.** Objects without a `contentHash` are withheld, so a nonzero count means skills are being withheld, not that the environment has none. The count is cumulative, not the current size of the withheld set. The store logs an error per hashless object, plus a summary when its contents become wholly hashless or the withheld set changes (not repeated for an unchanged re-delivery). There is no fallback that skips verification.
+
+#### Following an AI Config: `configSkills`
+
+`watchSkills(configSkills(key, context), root)` keeps `root` in step with the skills one AI Config pins for one context. It is the form to use for config-scoped materialization under the watcher.
+
+```ts
+import { configSkills, LaunchDarklySkillStore, initClient, setSkillStore, watchSkills } from '@launchdarkly/ai-server';
+
+await initClient(); // a base LaunchDarkly client: the watcher hears config changes from it
+const store = new LaunchDarklySkillStore(process.env.LD_SDK_KEY!).start();
+await store.waitForSkills({ timeoutSeconds: 10 });
+setSkillStore(store);
+
+const { report, watcher } = await watchSkills(
+  configSkills('support-agent', { kind: 'user', key: 'user-123' }),
+  '.claude/skills',
+);
+```
+
+The watcher subscribes to the base client's `update:support-agent` event before the initial reconcile. On that event, and on every skill-store change, it evaluates the config again and reconciles against the answer. The config and the skill content arrive on separate connections, in no fixed order, and both orders converge: a new version that is not in the store yet reports `error` and leaves the old file in place until it arrives, then replaces it. The old version is overwritten, never pruned first.
+
+**A read that fails changes nothing on disk.** No initialized AI client (`configSkills` never initializes one), a `variation` that throws or returns its default, a value that is not an AI Config, and an enabled config with a malformed `skills` field are all failed reads. Under `onUnavailable: 'keep'` the report carries one run-level `error` (empty key) and `ok` is `false`; under `'raise'` it throws. Only an answer from LaunchDarkly empties the set: a disabled variation, or an enabled config with no `skills`, reads as `[]`, and its skills leave disk.
+
+**Each read is a real evaluation.** It calls `variation(key, context, null)` on the base client, which records an evaluation event, as `inspectConfig` does. Under a watcher that is once per reconcile, and the debounce bounds it.
+
+**`watchSkills` throws if nothing would report a config change.** With a non-empty `configKeys`, it throws when no AI client is initialized, when the client has no `on` method (a client passed to `initClient` that implements only `variation`), and when `isOffline()` is true. A watcher that never hears about config changes looks exactly like one whose config never changed. To follow a config some other way, pass a source with an empty `configKeys` and call `watcher.notify()` from your own listener.
+
+**Daemon mode is not detected.** A base client with `useLdd: true` evaluates from a persistent store with no data source, so it has `on` and is not offline, but it never reports a change. A watcher on such a client follows skill-store changes only.
+
+**Several configs, or your own resolution, take a hand-built source.**
+
+```ts
+import { createSkillSource } from '@launchdarkly/ai-server';
+
+const source = createSkillSource({
+  refs: async () => resolveMySkills(), // an array of SkillReference values and key strings
+  configKeys: ['planner-agent', 'writer-agent'],
+});
+```
+
+`refs` must throw or reject when it cannot answer, rather than return `[]`: an empty answer prunes every managed skill. Any answer that is not an array of references and valid key strings, including one valid entry beside a malformed one, is a failed read. `writeSkills`' `timeout` bounds the read: `timeout: 0` never calls `refs`, and a promise still pending at the deadline is abandoned (it cannot be cancelled) and its result discarded, so a source with side effects must tolerate a result nobody reads. A synchronous `refs` cannot be interrupted.
+
+#### Which changes reach disk
+
+The form of `skills` decides which changes in LaunchDarkly a watcher ever writes:
+
+| Change in LaunchDarkly | `'*'` | fixed list | `SkillSource` |
+| --- | --- | --- | --- |
+| A skill is deleted (possible only once nothing pins it) | pruned | stays on disk, reported `error` on every run | already pruned, when the config stopped referencing it |
+| A config moves `pdf-extraction` v2 → v3 | unaffected: `'*'` already follows the newest version | v2 stays on disk, reported `error`; v3 is never written | v3 replaces v2 |
+| A config stops referencing a skill | unaffected: `'*'` asks for the whole library | stays on disk | pruned |
+
+A fixed list, `skillRefs(config)` included, is for a set that does not change for the life of the process.
 
 #### Observability: integrity failures are logged for your SIEM
 
@@ -455,7 +553,7 @@ The line is a `[LaunchDarkly] ` prefix, the event name, a space, and one JSON ob
 
 **The record is written regardless of telemetry configuration.** It is not sampled, batched, or dependent on a LaunchDarkly connection. If you send LaunchDarkly nothing, this record is your complete detection surface for tampered or malformed skill content.
 
-**Changes to `ld.skills.integrity_failure` are always announced.** Agent Skills is experimental, so like every name in this section the event name and its fields may change in a minor release. Any rename or removal gets a changelog entry under **Experimental**, so check the changelog before upgrading if you alert on this record. Once Agent Skills is promoted out of experimental, they change only in a major release.
+**Changes to `ld.skills.integrity_failure` are always announced.** The event name and its fields are public API like every name in this section: a rename or removal is a breaking change with a changelog entry, so check the changelog before upgrading if you alert on this record.
 
 | Field | Always present | Value |
 |---|---|---|
@@ -490,7 +588,7 @@ These ten tokens are the whole vocabulary. The Python SDK emits the same ten for
 
 **Page on `hash_mismatch`.** It means content and its declared digest disagree, a possible sign of **active tampering** in transit, in a cache, or in whatever backs your `SkillStore`. Most other codes indicate a malformed store, a bad deployment, or a truncated response. If all your content comes from LaunchDarkly, `over_size_cap` and `not_utf8` should never occur and are worth alerting on too.
 
-**`key_mismatch` and `version_mismatch` skip the product signal.** Both are detected after verification passes, and the usual cause is a bug in a custom `SkillStore` adapter (a stale cache entry, a colliding key, a wrong index lookup) rather than tampering, so neither inflates LaunchDarkly's integrity counter. Both still write this record, so a rule on `ld.skills.integrity_failure` catches them. Neither is reachable through `FDv2SkillStore`, so if it is your only store, treat them like `hash_mismatch`; behind a custom adapter, suspect the adapter first.
+**`key_mismatch` and `version_mismatch` skip the product signal.** Both are detected after verification passes, and the usual cause is a bug in a custom `SkillStore` adapter (a stale cache entry, a colliding key, a wrong index lookup) rather than tampering, so neither inflates LaunchDarkly's integrity counter. Both still write this record, so a rule on `ld.skills.integrity_failure` catches them. Neither is reachable through `LaunchDarklySkillStore`, so if it is your only store, treat them like `hash_mismatch`; behind a custom adapter, suspect the adapter first.
 
 `getSkill` returns `null` for a `version_mismatch` like any other failure, so this record is the only place it is visible unless you use `getSkillResult`, which reports it as the `wrong_version` outcome (below).
 
@@ -499,7 +597,7 @@ These ten tokens are the whole vocabulary. The Python SDK emits the same ten for
 The log record is for operators; `getSkillResult` is for your application. It runs the same retrieval and verification as `getSkill`, but reports which of five outcomes happened instead of collapsing them all to `null`.
 
 ```ts
-import { getSkillResult } from '@launchdarkly/ai-server/experimental';
+import { getSkillResult } from '@launchdarkly/ai-server';
 
 const outcome = await getSkillResult('pdf-extraction', { version: 2 });
 
@@ -580,6 +678,233 @@ Ancestors matter for the same reason. An identity that can rename a directory ab
 
 ---
 
+### Evaluations from Code
+
+> **Requires `@launchdarkly/ai-server` 1.0.0 or later** (or `@launchdarkly/ai-node` 1.0.0 or later). Earlier versions do not include Evaluations from Code in core.
+
+Import every name in this section from `@launchdarkly/ai-server` (or `@launchdarkly/ai-node` if you install `@launchdarkly/ai-node`).
+
+An evaluation from code runs a dataset through your own code and reports the results to LaunchDarkly. One `run()` call:
+
+1. reconciles a **stable evaluation** by `key` (`@launchdarkly/ai-server` 1.2.0 or later) on `…/offline-evaluations`, then creates a new run;
+2. **generates**: calls your handler once per dataset row;
+3. **evaluates**: scores each generated output against your criteria, LaunchDarkly AI Judges and local scorer functions, if you pass any;
+4. waits for LaunchDarkly to account for every row, and returns the outcome.
+
+Reuse the same `key` across CI runs so trends and history stay attached to one evaluation. Keys must match `^[a-z0-9][a-z0-9._-]*$` and be at most 128 characters (checked before any network I/O). On first use the SDK GETs by key and POSTs create with `key` + `name` on a miss; every reuse PATCHes the full desired config snapshot in place — without rewriting `name`, so a renamed evaluation keeps its display name — and the server no-ops when nothing changed (never PUT). A 429, a 5xx, a timeout or a network error on the PATCH is retried, up to 3 times. Each `run()` still starts a new run.
+
+Results reach LaunchDarkly only as SDK events. LaunchDarkly rules on each row and on the run. The SDK reports the scores and returns LaunchDarkly's verdict; it never computes one itself.
+
+Each row is also exported as one trace on the tracer provider `initClient()` registered: a `launchdarkly.dataset_row` root with the generation, its tool calls and each criterion's `evaluate` span beneath it, all sharing the row's `gen_ai.conversation.id`. A provider handler traces its own call; for a plain function the runner writes the `chat` and `execute_tool` spans. By default the transcript is sent: prompts, the row input, model output, tool arguments and results, judge prompts and completions, and judge explanations are written on the spans, the evaluation spans included. Setting `captureContent: false` on a handler removes them for that handler's calls, on the evaluation spans too, and `configure({ options: { captureContent: false } })` removes them for every handler that does not say otherwise. A plain function has no handler flag, so its runner-written spans follow the `configure()` default. The result events never carry the transcript. The row root's `gen_ai.operation.name` is `invoke_workflow`, so a failed row reads as a failed run even when every span under it succeeded. Each criterion's score is a `gen_ai.evaluation.result` event on its `evaluate` span, with `launchdarkly.evaluation.score.min` `0` and `launchdarkly.evaluation.score.max` `1`.
+
+```ts
+import { createOpenAIMessagesHandler } from '@launchdarkly/ai-openai-messages';
+import { initEvaluations } from '@launchdarkly/ai-server';
+
+// Reads LD_PROJECT_KEY, LD_API_TOKEN and LD_SDK_KEY unless you pass them.
+const evals = initEvaluations({ projectKey: 'my-project' });
+
+const result = await evals.run({
+  key: 'support-qa', // stable identity across CI; SDK reconciles via offline-evaluations
+  dataset: 'support-golden', // the key of a dataset in LaunchDarkly
+  handler: createOpenAIMessagesHandler(),
+  generation: {
+    provider: 'OpenAI',
+    model: 'gpt-4o',
+    mode: 'completion',
+    messages: [
+      { role: 'system', content: 'You are a support agent.' },
+      { role: 'user', content: '{{input}}' },
+    ],
+  },
+});
+
+console.log(result.url, result.summary);
+process.exit(result.passed ? 0 : 1);
+```
+
+`initEvaluations()` performs no network I/O. It throws straight away when the project key, the API access token or the SDK key is missing. The SDK key can be left out only when a client is already initialized with `initClient(client)`, because without one no result could ever reach LaunchDarkly.
+
+| Option | Environment variable | Description |
+|---|---|---|
+| `projectKey` | `LD_PROJECT_KEY` | Project that holds the evaluations, datasets and tools |
+| `apiKey` | `LD_API_TOKEN` | Management API access token |
+| `sdkKey` | `LD_SDK_KEY` | SDK key for the client that sends result events. Ignored, with a warning, when a client is already initialized |
+| `apiBaseUri` | `LD_API_BASE_URI` | Management API host (default `https://app.launchdarkly.com`). Separate from `LD_BASE_URI`, which points at event delivery |
+| `uiBaseUri` | `LD_UI_BASE_URI` | Host for the run link in the result (default `https://app.launchdarkly.com`). Set it for a non-production instance, or its links point at production |
+| `logEvents` | — | Log each result event with its `emittedAt` and `eventId` through `console.info` (default `false`) |
+| `transport` | — | Replaces the `fetch`-based management API transport, for tests |
+
+#### Choosing a mode and handlers
+
+`generation.mode` is required and has no default:
+
+- `'completion'` when the prompt is a list of `messages` and the handler sends one request to a chat or messages API;
+- `'agent'` when the prompt is one `instructions` block and an agent framework runs the model, such as OpenAI Agents, Claude Agents or LangChain agents.
+
+When you are not sure, use the mode the AI Config has in LaunchDarkly. The prompt must be the field the mode reads; the harness never turns `instructions` into `messages` or the reverse.
+
+Pass `handler` for one handler, or `handlers` for several. Each config in the run, generation and every judge, picks its handler from this pool by provider and mode, using the same rule as `config()`: a handler that names the provider wins over a `'*'` handler, and the mode must match exactly. So one pool can hold an OpenAI handler for generation and an Anthropic handler for a judge. Every handler must declare `providesFor`, so build it with a provider package's factory or with `createHandler`. To evaluate application code that does not read the config, wrap it:
+
+```ts
+import { createHandler } from '@launchdarkly/ai-server';
+
+const handler = createHandler(['OpenAI', 'messages'], async (_config, input) => ({
+  output: await myApp.answer(input ?? ''),
+}));
+```
+
+A handler is called once per row as `handler(config, input, toolHandlers, variables)` and is never retried, because a retry could repeat tool side effects. A handler that throws, or returns something other than an object, marks its row `ERROR`; the other rows still run. Rows run `concurrency` at a time (default 10).
+
+#### Starting from an AI Config
+
+Pass `aiConfig` instead of a full `generation` to evaluate a variation you already have. Its model, provider, parameters, prompt and output format become the defaults, read from the latest version of the variation. `generation` can then override single fields; `parameters` merge key by key. The AI Config supplies the mode, so `generation.mode` is not allowed here.
+
+```ts
+await evals.run({
+  key: 'support-qa',
+  dataset: 'support-golden',
+  handler: createOpenAIMessagesHandler(),
+  aiConfig: { key: 'support-agent', variation: 'candidate' },
+  generation: { parameters: { temperature: 0.2 } },
+});
+```
+
+The variation's tools and judges are the defaults too. If it lists tools, pass `tools` with an implementation for each, or `tools: []` to run without them. Its judges become criteria with default thresholds unless you pass `criteria`; `criteria: []` runs without them.
+
+#### Datasets in code
+
+Pass an array of rows as `dataset` instead of a dataset key. Each row has a non-empty `input`, and optionally `expectedOutput`, `variables` and `metadata`. A row's index is its position in the array.
+
+```ts
+await evals.run({
+  key: 'support-qa',
+  dataset: [
+    { input: 'How do I reset my password?', expectedOutput: 'Use the reset link.' },
+    { input: 'Where is order {{order_id}}?', variables: { order_id: 'A-17' } },
+  ],
+  handler: createOpenAIMessagesHandler(),
+  generation: { provider: 'OpenAI', model: 'gpt-4o', mode: 'completion', messages: [{ role: 'user', content: '{{input}}' }] },
+});
+```
+
+Rows are uploaded to the run before any row generates, in batches of up to 500. They are uploaded as written, and `{{…}}` placeholders render the same way as in a stored dataset. A malformed row, or a `variables` or `metadata` value that is not plain JSON (`NaN`, `Infinity`, a `Date`, a `Map`), fails the run before anything is created. If an upload fails, the run is cancelled and `run()` throws.
+
+Your handler receives each row's rendered input, plus its variables with `input` and `expected_output` added.
+
+#### Tools
+
+Pass `tools` as an array of `EvalTool`. Construct one to define a tool in code, or `await evals.tools.get()` to read one from your project's AI library, which pins its version then. One array can hold both kinds.
+
+```ts
+import { EvalTool } from '@launchdarkly/ai-server';
+
+const searchDocs = await evals.tools.get('search_docs', { implementation: searchDocsImpl });
+
+const lookupOrder = new EvalTool(
+  'lookup_order',
+  async ({ order_id }: { order_id: string }) => `order ${order_id} shipped`,
+  { type: 'object', properties: { order_id: { type: 'string' } }, required: ['order_id'] },
+  'Look up an order by id',
+);
+
+await evals.run({ /* … */ tools: [searchDocs, lookupOrder] });
+```
+
+The handler receives the same `{ key: implementation }` map either way. The array is checked before any request: a blank or uppercase key, a key listed twice (compared without case), a schema that is not a plain JSON object, or an implementation that is not a function each throw. A tool implementation that throws or rejects does not fail the row: the model gets `Error: <Type>: <message>` as the tool result. A `NativeTool` works only as a library tool, because the provider supplies its schema.
+
+#### Scoring with judges and scorers
+
+Pass `criteria` to score every generated row. A `Judge` refers to an AI Judge config that already exists in your project; the SDK creates and ships no judges. A `Scorer` wraps a local function.
+
+```ts
+import { createClaudeMessagesHandler } from '@launchdarkly/ai-claude-messages';
+import { Judge, Scorer } from '@launchdarkly/ai-server';
+
+await evals.run({
+  key: 'support-qa',
+  dataset: 'support-golden',
+  // The judge is served by Anthropic, so the pool has a handler for it too.
+  handlers: [createOpenAIMessagesHandler(), createClaudeMessagesHandler()],
+  generation: { provider: 'OpenAI', model: 'gpt-4o', mode: 'completion', messages: [{ role: 'user', content: '{{input}}' }] },
+  criteria: [
+    new Judge('accuracy-judge', { threshold: 0.8 }),
+    new Scorer('mentions-policy', (_row, output) => (String(output).includes('refund policy') ? 1 : 0)),
+  ],
+});
+```
+
+| | `Judge` | `Scorer` |
+|---|---|---|
+| `threshold`: score a row must reach | default `0.5` | default `1.0` |
+| `passRateThreshold`: share of rows that must pass | default `0.95` | default `0.95` |
+| Direction | Set on the judge's AI Config in LaunchDarkly | `successDirection`, default `'higher_is_better'`. Use `'lower_is_better'` for a scorer that counts something unwanted |
+| Other | `groundTruthContext`: what to grade against, when it is not the row's expected output | `fn(row, output)` may be async and must return a number from 0 to 1. Booleans are not accepted: return `1` or `0` |
+
+Thresholds must be finite numbers from 0 to 1. A run where only 95% of rows pass can still pass under the default `passRateThreshold`. To require every row to pass, as releases before the default did, set `passRateThreshold: 1.0` on every criterion. Errored rows count against the pass rate, so the run then fails unless every row passes every criterion. Judge keys and scorer names must be unique within a run, compared without case.
+
+Judges are resolved through flag delivery once per run, before anything is created. A judge that does not exist or is turned off, a judge no handler in the pool can run, or a judge whose prompt does not match its handler's mode fails the run straight away, with every such judge named in one error. After that, a failure is recorded against its row instead of thrown: an unparseable judge reply, a score that is not a number from 0 to 1, or a judge or scorer that throws each becomes an `ERROR` result. A row whose generation failed is not scored.
+
+A judge never gets tools. Its config is passed to the handler unrendered, so the handler's own template pass is the only one, and a `{{…}}` in generated output stays literal. A judge rubric can use these variables, in addition to the row's own:
+
+| Variable | Value |
+|---|---|
+| `{{input}}` | The rendered row input |
+| `{{response_to_evaluate}}` | The generated output |
+| `{{expected_output}}` | The row's expected output, or `""` |
+| `{{ground_truth_context}}` | The judge's `groundTruthContext` rendered against the row, else the expected output, else `""` |
+| `{{message_history}}` | The row input, the tool calls the row made, the output, then the `{ "score", "reasoning" }` format instructions |
+| `{{formatting_instructions}}` | The format instructions on their own |
+
+`{{message_history}}` is built the same way as for online judges, so a rubric reads the same conversation in a production sample and in a dataset replay. When the row had tools, it lists them and each call in order:
+
+```
+Tools available: lookup_order, issue_refund
+Tool calls made while producing the response, in order:
+1. lookup_order
+   arguments: {"order_id":"A-17"}
+   result: order A-17 shipped
+2. issue_refund
+   arguments: {"amount":19.99,"order_id":"A-17"}
+   error: refund window closed
+```
+
+At most 50 calls per row are listed, and each argument list or result is cut at 2000 characters. Calls past the limit still run and are counted. A `NativeTool` runs inside the provider, so it is not listed.
+
+#### Results and events
+
+Each generated row sends one `$ld:ai:offline-evals:generation` event, and each `(row, criterion)` pair one `$ld:ai:offline-evals:criterion` event. Events carry the run and row identity, the output or error, usage, timings and a stable `eventId`. They do not repeat the row's input, expected output, variables or metadata, which the dataset already holds. Events are flushed in batches of at most 500 and before the run is polled. No feature flag gates them.
+
+`run()` then polls the run summary every `pollIntervalSeconds` (default 2) until every row is accounted for, for up to `pollTimeoutSeconds` (default 180). Raise both for large datasets. The result has `passed`, `url`, `runId`, `summary` (`totalRows`, `passedRows`, `failedRows`, `errorRows`, `pendingRows`, and `criteria`: each criterion's counts and pass-rate outcome where LaunchDarkly reports them) and `verdict`. When the summary reports a criterion with a pass rate threshold, `run()` then waits up to 30 seconds for LaunchDarkly's verdict on the run and returns it as `verdict` (`'pass'` or `'fail'`), and `passed` follows it. The run fails when any criterion's pass rate, with errored rows counted against it, is below its threshold. If no verdict arrives, or LaunchDarkly returns a verdict this release does not recognise, `verdict` is `null`, a warning is logged, and `passed` is true only when no row errored or failed. An unrecognised verdict ends the wait at once, because LaunchDarkly records a run's verdict only once.
+
+A timeout almost always means LaunchDarkly did not receive some events, not that it is slow. The error says whether no rows arrived at all, which points at the event transport or a key and token from different projects, or only some did. Pass `logEvents: true` to `initEvaluations()` to log each event's `emittedAt` and `eventId`, so you can compare when the SDK sent an event with when LaunchDarkly received it.
+
+---
+
+### Shadow requests (experimental)
+
+A shadow request runs another variation of an AI Config on the same input as the variation you serve, so you can compare it with the served variation without showing its answer to anyone. You set up shadows on a targeting rule or the fallthrough in LaunchDarkly. The SDK runs them only where you call `shadowConfig()` instead of `config()`.
+
+```ts
+import { shadowConfig } from '@launchdarkly/ai-server/experimental';
+
+const support = shadowConfig({ key: 'support-agent', handler: [openaiHandler, anthropicHandler] });
+const { response } = await support.invoke(userInput, context);
+```
+
+`shadowConfig()` takes the same arguments as `config()`, and its `invoke()` and `stream()` return exactly what `config()` would. After the served variation returns, or its stream reaches `done`, the SDK starts each sampled shadow in the background. Shadows never delay the served answer, and none run when the served variation fails. `shutdown()` stops tracking running shadows, but a promise can't be cancelled, so if you call `initClient()` again before a shadow's timeout, that shadow's events go to the new client. A shadow gets the same input, history and variables, but no tools, and it always runs as a plain invoke. Its answer is discarded, and nothing is added to history.
+
+Sampling is sticky per context. A shadow is skipped when it has ended, when no handler you passed matches its provider, or when the context has no key. Each shadow sends the events a normal call would for its own variation, under `$ld:ai-shadow:*` keys instead of `$ld:ai:*`, so nothing that reads AI events counts shadow traffic unless it reads those keys on purpose. `$ld:ai:generation:success` is sent as `$ld:ai-shadow:generation:success`, any other key, such as a custom judge metric key `my-relevance`, is sent as `$ld:ai-shadow:my-relevance`, and a key already under `$ld:ai-shadow:` is sent unchanged. The events carry the served call's `runId`, `isShadow: true`, `primaryVariationKey`, `shadowRequestId`, `ownerKind` and `ownerId`. The served call's events do not change, and the `experimental.shadowConfig` and `experimental.runShadow` usage events stay on `$ld:ai:sdk:usage`.
+
+When the shadow variation has judges, they score the shadow's answer once it succeeds, the same way `config()` scores the served one, with each judge's own sampling rate. Each score is sent on the judge's metric key under `$ld:ai-shadow:` and carries the shadow's tracking data, so it lands under the shadow variation with `isShadow: true`. Each judge's own model call sends its generation, duration and token events under `$ld:ai-shadow:` too, with the judge config's tracking data and run id plus the five shadow fields. The judges run inside the shadow, after it, so they never delay the served answer. `skipJudges` applies only to the served variation. No judge runs when the shadow fails or times out. Each judge runs on its own, so a judge that fails is logged without failing the shadow or dropping the other judges' scores. The judges run outside `shadowTimeoutMs`, and they are skipped if `shutdown()` has closed the client by the time they start.
+
+- `shadowTimeoutMs` (default 30000) is how long a shadow may run before it is tracked as an error with `error: 'timeout'`.
+- `onTask` runs shadows yourself, for example on a queue. The SDK then runs nothing, and calls it once per sampled shadow with a `ShadowTask`, which is plain data that survives `structuredClone`. Run the task with `runShadow(task, handlers)`, which never rejects and returns `{ usage, trackData, error?, judgeResults? }`. The worker needs an initialized client, which also evaluates the shadow's judges. Pass `handlers` for the judges' providers as well as the shadow's, or the judges are skipped.
+
+`shutdown()` drops shadows that are still running.
+
+---
+
 ### Utility Helpers
 
 ```ts
@@ -605,7 +930,7 @@ All types are re-exported from this package. Handler packages import them from h
 | `ConfigArgs` | Arguments accepted by `config()` (key, handler, toolHandlers, registry) |
 | `LDVariationMeta` | LaunchDarkly metadata on a flag variation (enabled, variationKey, version, mode) |
 | `LDContext` | Owned by this package (structurally compatible with all LD SDK versions). Import from `@launchdarkly/ai-server` instead of directly from the LD SDK. |
-| `LDClientInterface` | Minimal interface `(variation, track, flush, close)` that any LD SDK client satisfies structurally. Returned by `initClient()` and `getClient()`. |
+| `LDClientInterface` | Minimal interface `(variation, track, flush, close)` that any LD SDK client satisfies structurally, plus optional `on`, `off` and `isOffline`, which `watchSkills` uses to follow an AI Config. Returned by `initClient()` and `getClient()`. |
 | `GraphOptions` | Options accepted by `graph()` (handlers, toolHandlers, graphJudge — no context) |
 | `GraphArgs` | Options accepted by `resolveGraph()` — extends `GraphOptions` with a required `context` |
 | `GraphDefinition` | A resolved agent graph: topology accessors, `runNode`, and the traverse primitives |
@@ -615,6 +940,7 @@ All types are re-exported from this package. Handler packages import them from h
 | `GraphTopology` | The parsed graph flag shape (`root` + `edges`) |
 | `Skill` | A verified skill document: `key`, `version`, `content` (`Uint8Array` — the verified verbatim bytes), `contentHash`, `name`, `description` |
 | `SkillReference` | A version-pinned pointer to a skill: `{ key, version }` |
+| `SkillSource` | A requested set read when it is needed: `{ refs, configKeys }`, built with `createSkillSource` or `configSkills` |
 | `SkillOutcome` | What `getSkillResult()` resolves to: `{ skill, reason, detail }`. `skill` is non-null exactly when `reason` is `'ok'` |
 | `SkillOutcomeReason` | The closed set of retrieval outcomes: `'absent' \| 'integrity_failure' \| 'ok' \| 'store_unavailable' \| 'wrong_version'` |
 | `SkillStore` | The structural seam skill content is retrieved through: `getObject(kind, key, version?)`, `allObjects`, optional `isInitialized()`, `addListener` / `removeListener`. A store without `isInitialized()` is treated as initialized. |
@@ -625,6 +951,7 @@ All types are re-exported from this package. Handler packages import them from h
 | `OnUnavailable` | `'keep' \| 'raise'` — how `writeSkills` reacts to content it could not retrieve |
 | `WriteSkillsOptions` | Options accepted by `writeSkills()` (`prune`, `timeout` in seconds, `onUnavailable`) |
 | `WatchSkillsOptions` | `WriteSkillsOptions` plus `debounceMs` (milliseconds) and `onReconcile` — what `watchSkills()` accepts |
-| `FDv2Mode` | `'stream' \| 'poll'` — the `mode` option of `FDv2SkillStore` |
-| `FDv2SkillStoreOptions` | Options accepted by the `FDv2SkillStore` constructor (`mode`, `baseUri`, `streamUri`, `pollIntervalSeconds`, `readTimeoutSeconds`, `initialBackoffSeconds`, `maxBackoffSeconds`, all in seconds) |
-| `StoreDiagnostics` | The read-only counters `FDv2SkillStore.diagnostics` returns |
+| `LaunchDarklySkillStoreMode` | `'stream' \| 'poll'` — the `mode` option of `LaunchDarklySkillStore` |
+| `LaunchDarklySkillStoreOptions` | Options accepted by the `LaunchDarklySkillStore` constructor (`mode`, `baseUri`, `streamUri`, `pollIntervalSeconds`, `readTimeoutSeconds`, `initialBackoffSeconds`, `maxBackoffSeconds`, all in seconds) |
+| `StoreDiagnostics` | The read-only counters `LaunchDarklySkillStore.diagnostics` returns |
+| `FDv2SkillStore`, `FDv2SkillStoreOptions`, `FDv2Mode` | **Deprecated** aliases of `LaunchDarklySkillStore`, `LaunchDarklySkillStoreOptions` and `LaunchDarklySkillStoreMode`, kept so 0.5.0 code still compiles. They are removed in the next major release |

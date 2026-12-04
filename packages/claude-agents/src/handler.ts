@@ -5,6 +5,7 @@ import {
   type SDKResultMessage,
   type SDKResultSuccess,
   type SDKUserMessage,
+  type SettingSource,
   tool,
 } from '@anthropic-ai/claude-agent-sdk';
 import {
@@ -45,7 +46,7 @@ import {
 } from '@launchdarkly/ai-server';
 import { type Context, context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
 import { z } from 'zod';
-import { buildModelParameterQueryOptions } from './model-parameters.js';
+import { buildModelParameterQueryOptions, requestModel } from './model-parameters.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
 const TOOL_MCP_NAME = 'tool-mcp';
@@ -700,7 +701,10 @@ function buildToolHooks(nativeToolMap: Map<string, ToolHandlerFn>, parentContext
   };
 }
 
-export const buildToolMCP = async (configTools: Record<string, Tool>, handlers: Record<string, ToolHandlerFn>) => {
+export const buildToolMCP = async (
+  configTools: Record<string, Tool>,
+  handlers: Record<string, ToolHandlerFn | NativeTool>,
+) => {
   const toolRepository = Object.keys(configTools).map((toolName) => {
     return tool(
       toolName,
@@ -709,7 +713,8 @@ export const buildToolMCP = async (configTools: Record<string, Tool>, handlers: 
       // biome-ignore lint/suspicious/noExplicitAny: Claude SDK tool() callback receives typed args from zod schema at runtime
       async (...args: any[]) => {
         const handler = handlers[toolName];
-        if (!handler) {
+        // A NativeTool reaches here unwrapped on the offline evaluations path.
+        if (typeof handler !== 'function') {
           throw new Error(`No handler registered for tool "${toolName}"`);
         }
         const result = await (handler as (...args: unknown[]) => unknown)(...args);
@@ -735,7 +740,7 @@ export const buildToolMCP = async (configTools: Record<string, Tool>, handlers: 
  */
 export const partitionTools = (
   configTools: Record<string, Tool> | undefined,
-  toolHandlers: Record<string, ToolHandlerFn>,
+  toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
 ): {
   nativeToolMap: Map<string, ToolHandlerFn>;
   userConfigTools: Record<string, Tool>;
@@ -754,11 +759,14 @@ export const partitionTools = (
   const userConfigTools: Record<string, Tool> = {};
 
   for (const [ldName, stub] of Object.entries(toolHandlers)) {
+    // Only tools attached to the active variation are enabled (SEC-9507).
+    if (!configTools || !Object.hasOwn(configTools, ldName)) continue;
     const nativeTool = (stub as unknown as Record<symbol, unknown>)[NATIVE_TOOL_KEY] as NativeTool | undefined;
     if (nativeTool) {
-      nativeToolMap.set(nativeTool.toolName, stub);
+      // Carrying NATIVE_TOOL_KEY makes it the wrapper's callable stub, not the NativeTool.
+      nativeToolMap.set(nativeTool.toolName, stub as ToolHandlerFn);
       nativeToolAliases.set(ldName, nativeTool.toolName);
-    } else if (configTools?.[ldName]) {
+    } else {
       userConfigTools[ldName] = configTools[ldName];
     }
   }
@@ -943,14 +951,20 @@ function buildQueryOptions(
   /** Options this handler sets for itself, e.g. `includePartialMessages` on the streaming
    * path. Trusted, so these are spread LAST and win over everything. */
   internalOptions?: Record<string, unknown>,
+  /**
+   * Built-ins the handler itself turns on, after the config's native tools, because a per-invoke
+   * preparation asked for them (`Skill`, for example). `tools` only, never `allowedTools`: a
+   * built-in the Agent SDK enables through its own option needs no permission entry here.
+   */
+  extraBuiltins: string[] = [],
 ) {
   const allAllowedTools = [...mcpAllowedTools, ...nativeToolNames];
   return {
     prompt,
     options: {
       ...modelParameters,
-      model: config.model.name,
-      tools: nativeToolNames.length > 0 ? nativeToolNames : [],
+      model: requestModel(config),
+      tools: [...nativeToolNames, ...extraBuiltins],
       allowedTools: allAllowedTools.length > 0 ? allAllowedTools : undefined,
       mcpServers: toolMCP ? { [TOOL_MCP_NAME]: toolMCP } : undefined,
       hooks,
@@ -960,24 +974,88 @@ function buildQueryOptions(
   };
 }
 
-export function createClaudeAgentsHandler({ captureContent = false }: ContentCaptureOptions = {}): ProviderHandler {
+/**
+ * Options for the Claude Agents handler factory.
+ *
+ * `cwd` and `settingSources` configure the host process the Agent SDK starts, not the model, so
+ * they come from the application and never from a config: `model.parameters` cannot set or
+ * override either. Each one given is passed to every `query()` call unchanged.
+ *
+ * Host settings load only when the application opts in. `settingSources` not given sends `[]`,
+ * because the Agent SDK's own default loads every source (`user`, `project`, `local`),
+ * including that host's plugins, skills, hooks, permission rules and `CLAUDE.md`, and its
+ * settings-file `env` (`ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK` / `_VERTEX`, proxy
+ * variables), `apiKeyHelper` and `model`. Pass the sources to load them, e.g. `['user']`, or
+ * `['user', 'project', 'local']` for all. `cwd` not given is not sent, which leaves the process's
+ * working directory.
+ *
+ * `createClaudeAgentsHandler`, `claudeAgents`, `claudeGraph` and `toClaudeAgents` all take these.
+ */
+export type ClaudeAgentsHostOptions = {
+  /** Working directory for the Claude Code process. Defaults to `process.cwd()`. */
+  cwd?: string;
+  /**
+   * Which filesystem settings sources the CLI loads. Defaults to `[]`: none. The Agent SDK still
+   * reads the managed-settings policy tier, which no option turns off.
+   */
+  settingSources?: SettingSource[];
+};
+
+/**
+ * What a per-invoke preparation adds to one run. Package-internal and generic: it names no
+ * feature, so code at a later stage can register through it without this module importing or
+ * naming that code.
+ */
+export type QueryPreparation = {
+  /** Extra `query()` options, spread with the handler's own, after `model.parameters`. */
+  options: Record<string, unknown>;
+  /** Built-in tool names appended to the config's native tools. */
+  extraBuiltins: string[];
+  /** Runs once when the run ends, however it ends. Must not throw. */
+  cleanup(): Promise<void>;
+};
+
+/**
+ * Called at the start of every invoke and stream, inside the run's span, so a throw fails the
+ * run like any other error. `undefined` means nothing to add, and the run is exactly the core
+ * handler's.
+ */
+export type PrepareQuery = (config: AiConfigRep) => Promise<QueryPreparation | undefined>;
+
+/** The host options for `query()`: `settingSources` always, `[]` unless given; `cwd` only if given. */
+export function hostQueryOptions({ cwd, settingSources }: ClaudeAgentsHostOptions): Record<string, unknown> {
+  return {
+    ...(cwd !== undefined && { cwd }),
+    settingSources: settingSources ?? [],
+  };
+}
+
+export function createClaudeAgentsHandler(
+  options: ContentCaptureOptions & ClaudeAgentsHostOptions = {},
+): ProviderHandler {
   reportUsage('claude-agents.createClaudeAgentsHandler', LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
-  return createClaudeAgentsHandlerInternal({ captureContent });
+  return createClaudeAgentsHandlerInternal(options);
 }
 
 /** `createClaudeAgentsHandler` without the `$ld:ai:sdk:usage` report. Package-internal; not exported from the package index. */
-export function createClaudeAgentsHandlerInternal({
-  captureContent = false,
-}: ContentCaptureOptions = {}): ProviderHandler {
-  return createHandlerInternal(
+export function createClaudeAgentsHandlerInternal(
+  { captureContent, ...host }: ContentCaptureOptions & ClaudeAgentsHostOptions = {},
+  /** Package-internal hooks; never part of the public factory's options. */
+  { prepare }: { prepare?: PrepareQuery } = {},
+): ProviderHandler {
+  // Trusted, so spread with the handler's own options, after `model.parameters`.
+  const hostOptions = hostQueryOptions(host);
+  const handler = createHandlerInternal(
     ['Anthropic', 'agent'],
     async (
       config: AiConfigRep,
       userInput = '',
-      toolHandlers: Record<string, ToolHandlerFn> = {},
+      toolHandlers: Record<string, ToolHandlerFn | NativeTool> = {},
       variables: Record<string, unknown> = {},
       history?: Message[],
     ) => {
+      // Resolved per run, not per factory call, so a `configure()` after construction applies.
+      const captureContent = handler.captureContent === true;
       return trace.getTracer('@launchdarkly/ai-claude-agents').startActiveSpan('invoke_agent', async (span) => {
         span.setAttribute('gen_ai.operation.name', 'invoke_agent');
         setModelIdentityAttributes(span, 'anthropic', config.model.name);
@@ -1020,12 +1098,15 @@ export function createClaudeAgentsHandlerInternal({
         // Set wherever the root's usage is written, so the failure path can tell whether the CLI
         // already reported an authoritative run-level total and must not be overwritten.
         let rootUsageWritten = false;
+        let prepared: QueryPreparation | undefined;
         try {
+          prepared = await prepare?.(config);
+          const extraBuiltins = prepared?.extraBuiltins ?? [];
           const toolMCP =
             Object.keys(userConfigTools).length > 0 ? await buildToolMCP(userConfigTools, toolHandlers) : undefined;
           const mcpAllowedTools = Object.keys(userConfigTools).map((n) => MCP_TOOL_PREFIX + n);
           toolTelemetry =
-            nativeToolNames.length > 0 || mcpAllowedTools.length > 0
+            nativeToolNames.length > 0 || mcpAllowedTools.length > 0 || extraBuiltins.length > 0
               ? buildToolHooks(nativeToolMap, parentContext, captureContent)
               : undefined;
 
@@ -1041,6 +1122,8 @@ export function createClaudeAgentsHandlerInternal({
               toolMCP,
               toolTelemetry?.hooks,
               buildModelParameterQueryOptions(config.model.parameters),
+              { ...hostOptions, ...prepared?.options },
+              extraBuiltins,
             ),
           )) {
             recordConversationId(span, message);
@@ -1097,16 +1180,19 @@ export function createClaudeAgentsHandlerInternal({
           }
           failSpan(span, err);
           throw err;
+        } finally {
+          await prepared?.cleanup();
         }
       });
     },
     async function* streamHandler(
       config: AiConfigRep,
       userInput = '',
-      toolHandlers: Record<string, ToolHandlerFn> = {},
+      toolHandlers: Record<string, ToolHandlerFn | NativeTool> = {},
       variables: Record<string, unknown> = {},
       history?: Message[],
     ) {
+      const captureContent = handler.captureContent === true;
       const span = trace.getTracer('@launchdarkly/ai-claude-agents').startSpan('invoke_agent');
       span.setAttribute('gen_ai.operation.name', 'invoke_agent');
       setModelIdentityAttributes(span, 'anthropic', config.model.name);
@@ -1145,12 +1231,15 @@ export function createClaudeAgentsHandlerInternal({
       // Set wherever the root's usage is written, so the failure and abandonment paths can tell
       // whether the CLI already reported an authoritative run-level total.
       let rootUsageWritten = false;
+      let prepared: QueryPreparation | undefined;
       try {
+        prepared = await prepare?.(config);
+        const extraBuiltins = prepared?.extraBuiltins ?? [];
         const toolMCP =
           Object.keys(userConfigTools).length > 0 ? await buildToolMCP(userConfigTools, toolHandlers) : undefined;
         const mcpAllowedTools = Object.keys(userConfigTools).map((n) => MCP_TOOL_PREFIX + n);
         toolTelemetry =
-          nativeToolNames.length > 0 || mcpAllowedTools.length > 0
+          nativeToolNames.length > 0 || mcpAllowedTools.length > 0 || extraBuiltins.length > 0
             ? buildToolHooks(nativeToolMap, parentContext, captureContent)
             : undefined;
 
@@ -1166,7 +1255,8 @@ export function createClaudeAgentsHandlerInternal({
             toolMCP,
             toolTelemetry?.hooks,
             buildModelParameterQueryOptions(config.model.parameters),
-            { includePartialMessages: true },
+            { ...hostOptions, ...prepared?.options, includePartialMessages: true },
+            extraBuiltins,
           ),
         )) {
           recordConversationId(span, message);
@@ -1229,40 +1319,50 @@ export function createClaudeAgentsHandlerInternal({
         failSpan(span, err, endedSpans);
         throw err;
       } finally {
-        // Idempotent, and a no-op on the success path where the result message already closed the
-        // last response. On the error and abandonment paths it is the only thing that ends a chat
-        // span still open — and the exporter only receives ended spans.
-        inference.finish();
-        // A no-op on the success and failure paths; on abandonment it is the only chance to close
-        // the tree, including any tool span whose PostToolUse hook never fired — and the only
-        // chance to report what the responses that did arrive cost.
-        if (!endedSpans.has(span)) {
-          toolTelemetry?.closeOpenSpans(new Error('stream abandoned before completion'));
-          if (!rootUsageWritten && inference.runUsage.reported) {
-            finishRootSpan(span, config, inference.runUsage.total);
+        try {
+          // Idempotent, and a no-op on the success path where the result message already closed the
+          // last response. On the error and abandonment paths it is the only thing that ends a chat
+          // span still open — and the exporter only receives ended spans.
+          inference.finish();
+          // A no-op on the success and failure paths; on abandonment it is the only chance to close
+          // the tree, including any tool span whose PostToolUse hook never fired — and the only
+          // chance to report what the responses that did arrive cost.
+          if (!endedSpans.has(span)) {
+            toolTelemetry?.closeOpenSpans(new Error('stream abandoned before completion'));
+            if (!rootUsageWritten && inference.runUsage.reported) {
+              finishRootSpan(span, config, inference.runUsage.total);
+            }
           }
+          endSpanOnce(span, endedSpans, true);
+        } finally {
+          // Its own finally, after the span tree is closed: a throw while closing it (a span
+          // processor's `onEnd`, say) still removes the run's skills directory.
+          await prepared?.cleanup();
         }
-        endSpanOnce(span, endedSpans, true);
       }
     },
     captureContent,
   );
+  return handler;
 }
 
 export const claudeAgents = (
   configKey: string,
   userInput: string,
   context: LDContext,
-  // Both `captureContent` and `variables` are lifted out of `options`: the first configures the
-  // handler, the second belongs to the invocation. Passing either through to `config()` drops it —
+  // `captureContent`, the host options and `variables` are lifted out of `options`: the first two
+  // configure the handler, the last belongs to the invocation. Passing either through to `config()` drops it —
   // which is how a `{{user_input}}` placeholder used to reach the model unsubstituted whenever a
   // caller used one of these wrappers instead of `config().invoke()`.
   {
     captureContent,
+    cwd,
+    settingSources,
     variables,
     ...options
   }: Omit<Parameters<typeof config>[0], 'handler' | 'key'> &
-    ContentCaptureOptions & {
+    ContentCaptureOptions &
+    ClaudeAgentsHostOptions & {
       /** Template variables for the config's prompt. Forwarded to `invoke`, not to `config`. */
       variables?: Record<string, unknown>;
     } = {},
@@ -1271,6 +1371,6 @@ export const claudeAgents = (
   return configInternal({
     ...options,
     key: configKey,
-    handler: createClaudeAgentsHandlerInternal({ captureContent }),
+    handler: createClaudeAgentsHandlerInternal({ captureContent, cwd, settingSources }),
   }).invoke(userInput, context, variables);
 };

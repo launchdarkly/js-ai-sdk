@@ -11,8 +11,10 @@ import {
   endSpanOnce,
   imageBlockToUrl,
   isContentBlocks,
+  isFunctionTool,
   type LDContext,
   type Message,
+  type NativeTool,
   normalizeModelParameters,
   type ProviderHandler,
   parseTemplate,
@@ -29,7 +31,9 @@ import {
   setUsageSpanAttributes,
   type Tool,
   type ToolDefinitionInput,
+  type ToolHandlerFn,
   toolResultString,
+  validateMaxRetries,
 } from '@launchdarkly/ai-server';
 import { type Context, context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
 import OpenAI from 'openai';
@@ -128,14 +132,14 @@ type FunctionTool = {
 
 const buildTools = (
   configTools: Record<string, Tool>,
-  toolHandlers: Record<string, (...args: unknown[]) => unknown>,
+  toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
 ): { tools: FunctionTool[]; executableTools: Map<string, (...args: unknown[]) => unknown> } => {
   const executableTools = new Map<string, (...args: unknown[]) => unknown>();
   const tools = Object.entries(configTools).flatMap<FunctionTool>(([name, toolConfig]) => {
     if (!Object.hasOwn(toolHandlers, name)) return [];
     const handler = toolHandlers[name];
-    if (typeof handler !== 'function') return [];
-    executableTools.set(name, handler);
+    if (!isFunctionTool(name, handler)) return [];
+    executableTools.set(name, handler as (...args: unknown[]) => unknown);
     return [
       {
         type: 'function',
@@ -369,56 +373,64 @@ const toToolDefinitions = (tools: FunctionTool[]): ToolDefinitionInput[] =>
   tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
 
 /**
- * `ResponseCreateParamsBase` keys this handler forwards verbatim from `config.model.parameters`,
- * after the `max_tokens` / `max_completion_tokens` → `max_output_tokens` rename below — the
- * LaunchDarkly UI offers the Chat Completions parameter set, and the Responses API this handler
- * calls does not accept either of those two names.
+ * `ResponseCreateParamsBase` keys this handler forwards from `config.model.parameters`, after the
+ * `max_tokens` / `max_completion_tokens` → `max_output_tokens` rename below. The LaunchDarkly UI
+ * offers the Chat Completions parameter set, and the Responses API this handler calls accepts
+ * neither of those two names. `invoke` and `stream` forward the same keys.
  *
- * The rule for this list: exclude a key only if setting it would BREAK the handler (wrong or
- * missing result, or a request the handler cannot build); forward everything else the API
- * accepts, even settings with no obvious generation effect (`store`, `user`,
- * `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `include`,
- * `context_management`, ...) — those are forwarded, not excluded, because a config that sets one
- * still gets a working call.
+ * This is the cross-SDK OpenAI Messages list, the
+ * same list the Python SDK forwards: settings that shape what the model generates, and nothing
+ * else. Adding a key after 1.0 breaks nobody, and removing one does, so a key that does not
+ * clearly shape generation stays off. The cross-SDK list also has `max_tool_calls`, which
+ * `ResponseCreateParamsBase` in the installed `openai` package does not have, so it is not
+ * forwarded.
  *
  * Handler-owned (this handler sets these itself, from the config and the call shape, so a
  * `model.parameters` value must not be able to override what it already decided): `model`,
  * `input`, `tools`, `previous_response_id`, `text`.
  *
- * Excluded (would break the handler):
- * - `stream`, `stream_options` — the handler chooses streaming itself, by calling
- *   `responses.create()` vs `responses.stream()`; a config value here fights that choice rather
- *   than configuring anything.
- * - `background` — the call returns before the output exists, so the handler would get no result
- *   to return.
- * - `conversation`, `prompt` — supply server-side conversation state / a stored prompt template
- *   that conflicts with the `input` this handler already builds from `config.messages` /
- *   `config.instructions` and threads itself via `previous_response_id`.
+ * Not forwarded:
+ * - `stream`, `stream_options`: the handler chooses streaming itself, by calling
+ *   `responses.create()` vs `responses.stream()`.
+ * - `instructions`: prompt content. The handler puts the config's instructions into `input` as a
+ *   system message.
+ * - `background`: the call returns before the output exists, so the handler would get no result.
+ * - `conversation`, `prompt`: server-side conversation state and stored prompt templates, which
+ *   conflict with the `input` this handler builds and threads via `previous_response_id`.
+ * - `store`, `prompt_cache_retention`, `truncation`, `context_management`: data retention and
+ *   server-side state.
+ * - `include`, `moderation`: change what comes back, not what the model generates.
+ * - `metadata`, `user`, `safety_identifier`: identity and attribution.
  */
 const FORWARDED_MODEL_PARAMETER_KEYS = [
-  'context_management',
-  'include',
-  'instructions',
   'max_output_tokens',
-  'metadata',
-  'moderation',
   'parallel_tool_calls',
   'prompt_cache_key',
-  'prompt_cache_retention',
   'reasoning',
-  'safety_identifier',
   'service_tier',
-  'store',
   'temperature',
   'tool_choice',
   'top_logprobs',
   'top_p',
-  'truncation',
-  'user',
 ] as const;
 
 type OpenAIHandlerOwnedKeys = 'input' | 'model' | 'previous_response_id' | 'text' | 'tools';
-type OpenAIExcludedKeys = 'background' | 'conversation' | 'prompt' | 'stream' | 'stream_options';
+type OpenAIExcludedKeys =
+  | 'background'
+  | 'context_management'
+  | 'conversation'
+  | 'include'
+  | 'instructions'
+  | 'metadata'
+  | 'moderation'
+  | 'prompt'
+  | 'prompt_cache_retention'
+  | 'safety_identifier'
+  | 'store'
+  | 'stream'
+  | 'stream_options'
+  | 'truncation'
+  | 'user';
 // If a key of ResponseCreateParamsBase is added to the SDK and not classified above as forwarded,
 // handler-owned, or excluded, this type resolves to something other than `never` and the
 // assignment below fails to compile, naming the unclassified key.
@@ -431,13 +443,32 @@ const _openaiModelParameterKeysExhaustive: Record<OpenAIUndecidedModelParameterK
   never
 >;
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** `reasoning` rebuilt with only `effort` and `summary`, or `undefined` if it is not an object or sets neither. */
+function toReasoning(value: unknown): Record<string, unknown> | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const reasoning: Record<string, unknown> = {};
+  if (value.effort !== undefined) reasoning.effort = value.effort;
+  if (value.summary !== undefined) reasoning.summary = value.summary;
+  return Object.keys(reasoning).length > 0 ? reasoning : undefined;
+}
+
+/** `tool_choice` is a mode string (`auto`, `none`, `required`) or an object with a string `type`. */
+function isToolChoice(value: unknown): boolean {
+  return typeof value === 'string' || (isPlainObject(value) && typeof value.type === 'string');
+}
+
 /**
  * Picks the subset of `config.model.parameters` that maps onto `ResponseCreateParamsBase`, after
- * renaming the two Chat Completions token-limit spellings the LaunchDarkly UI offers —
- * `max_tokens` and `max_completion_tokens` — to the Responses API's own `max_output_tokens`.
+ * renaming the two Chat Completions token-limit spellings the LaunchDarkly UI offers
+ * (`max_tokens` and `max_completion_tokens`) to the Responses API's own `max_output_tokens`.
  * Precedence when a config sets more than one spelling: an explicit `max_output_tokens` wins, then
- * `max_completion_tokens`, then `max_tokens`. A config that sets nothing here produces `{}`, so the
- * provider call sees exactly what it always has.
+ * `max_completion_tokens`, then `max_tokens`. `reasoning` keeps only `effort` and `summary`, and a
+ * malformed `reasoning` or `tool_choice` is dropped rather than sent. A config that sets nothing
+ * here produces `{}`, so the provider call sees exactly what it always has.
  */
 function buildModelParameterOptions(parameters: AiConfigRep['model']['parameters']): Record<string, unknown> {
   const normalized = normalizeModelParameters(parameters);
@@ -445,28 +476,55 @@ function buildModelParameterOptions(parameters: AiConfigRep['model']['parameters
   const resolvedMaxOutputTokens = max_output_tokens ?? max_completion_tokens ?? max_tokens;
   const withRenamedMaxTokens =
     resolvedMaxOutputTokens !== undefined ? { ...rest, max_output_tokens: resolvedMaxOutputTokens } : rest;
-  return pickForwardedModelParameters(withRenamedMaxTokens, FORWARDED_MODEL_PARAMETER_KEYS);
+  const picked = pickForwardedModelParameters(withRenamedMaxTokens, FORWARDED_MODEL_PARAMETER_KEYS);
+  if (picked.reasoning !== undefined) {
+    const reasoning = toReasoning(picked.reasoning);
+    if (reasoning) picked.reasoning = reasoning;
+    else delete picked.reasoning;
+  }
+  if (picked.tool_choice !== undefined && !isToolChoice(picked.tool_choice)) delete picked.tool_choice;
+  return picked;
 }
 
-export function createOpenAIHandler({ captureContent = false }: ContentCaptureOptions = {}): ProviderHandler {
-  reportUsage('openai-messages.createOpenAIHandler', LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
-  return createOpenAIHandlerInternal({ captureContent });
+export function createOpenAIMessagesHandler({
+  captureContent,
+  maxRetries,
+}: ContentCaptureOptions & {
+  /**
+   * How many times the `OpenAI` client retries a failed request (a rate limit, a timeout, a 5xx)
+   * before the error reaches the handler. Omit it to keep the client's own default of 2. Raise it
+   * when many calls share one rate-limit window, as an evaluation run with many concurrent workers
+   * does: two retries is thin when a whole batch hits the same window at once. The retries happen
+   * inside the client, so a retried turn is still one `chat` span.
+   */
+  maxRetries?: number;
+} = {}): ProviderHandler {
+  reportUsage('openai-messages.createOpenAIMessagesHandler', LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
+  return createOpenAIMessagesHandlerInternal({ captureContent, maxRetries });
 }
 
-function createOpenAIHandlerInternal({ captureContent = false }: ContentCaptureOptions = {}): ProviderHandler {
-  const openai = new OpenAI();
+function createOpenAIMessagesHandlerInternal({
+  captureContent,
+  maxRetries,
+}: ContentCaptureOptions & { maxRetries?: number } = {}): ProviderHandler {
+  // Checked here rather than left to the client, which accepts `-1` or `1.5` without complaint.
+  validateMaxRetries(maxRetries);
+  // Passed only when set, so an omitted value keeps the vendor default rather than a copy of it.
+  const openai = new OpenAI(maxRetries !== undefined ? { maxRetries } : {});
 
   const MAX_STEPS = 10;
 
-  return createHandlerInternal(
+  const handler = createHandlerInternal(
     ['OpenAI', 'messages'],
     async (
       config: AiConfigRep,
       userInput = '',
-      toolHandlers: Record<string, (...args: unknown[]) => unknown> = {},
+      toolHandlers: Record<string, ToolHandlerFn | NativeTool> = {},
       variables: Record<string, unknown> = {},
       history?: Message[],
     ) => {
+      // Resolved per run, not per factory call, so a `configure()` after construction applies.
+      const captureContent = handler.captureContent === true;
       return trace.getTracer(TRACER_NAME).startActiveSpan('invoke_agent', async (span) => {
         span.setAttribute('gen_ai.operation.name', 'invoke_agent');
         setModelIdentityAttributes(span, 'openai', config.model.name);
@@ -609,10 +667,11 @@ function createOpenAIHandlerInternal({ captureContent = false }: ContentCaptureO
     async function* streamHandler(
       config: AiConfigRep,
       userInput = '',
-      toolHandlers: Record<string, (...args: unknown[]) => unknown> = {},
+      toolHandlers: Record<string, ToolHandlerFn | NativeTool> = {},
       variables: Record<string, unknown> = {},
       history?: Message[],
     ) {
+      const captureContent = handler.captureContent === true;
       const span = trace.getTracer(TRACER_NAME).startSpan('invoke_agent');
       span.setAttribute('gen_ai.operation.name', 'invoke_agent');
       setModelIdentityAttributes(span, 'openai', config.model.name);
@@ -765,22 +824,26 @@ function createOpenAIHandlerInternal({ captureContent = false }: ContentCaptureO
     },
     captureContent,
   );
+  return handler;
 }
 
 export const openaiMessages = (
   configKey: string,
   userInput: string,
   context: LDContext,
-  // Both `captureContent` and `variables` are lifted out of `options`: the first configures the
-  // handler, the second belongs to the invocation. Passing either through to `config()` drops it —
-  // which is how a `{{user_input}}` placeholder used to reach the model unsubstituted whenever a
-  // caller used one of these wrappers instead of `config().invoke()`.
+  // `captureContent`, `maxRetries` and `variables` are lifted out of `options`: the first two
+  // configure the handler, the third belongs to the invocation. Passing any through to `config()`
+  // drops it — which is how a `{{user_input}}` placeholder used to reach the model unsubstituted
+  // whenever a caller used one of these wrappers instead of `config().invoke()`.
   {
     captureContent,
+    maxRetries,
     variables,
     ...options
   }: Omit<Parameters<typeof config>[0], 'handler' | 'key'> &
     ContentCaptureOptions & {
+      /** Retry count for the `OpenAI` client. See `createOpenAIMessagesHandler`. */
+      maxRetries?: number;
       /** Template variables for the config's prompt. Forwarded to `invoke`, not to `config`. */
       variables?: Record<string, unknown>;
     } = {},
@@ -789,6 +852,6 @@ export const openaiMessages = (
   return configInternal({
     ...options,
     key: configKey,
-    handler: createOpenAIHandlerInternal({ captureContent }),
+    handler: createOpenAIMessagesHandlerInternal({ captureContent, maxRetries }),
   }).invoke(userInput, context, variables);
 };

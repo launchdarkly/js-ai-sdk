@@ -1,5 +1,5 @@
 import type { GraphDefinition, GraphEdge, GraphNode } from '@launchdarkly/ai-server';
-import { SpanStatusCode } from '@opentelemetry/api';
+import { propagation, SpanStatusCode, type TextMapPropagator } from '@opentelemetry/api';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
@@ -124,6 +124,18 @@ describe('toClaudeAgents', () => {
     }
   });
 
+  it("never forwards a node's output_format to its query()", async () => {
+    const def = makeGraphDef();
+    (def.root!.config.model as any).parameters = {
+      output_format: { type: 'json_schema', schema: { type: 'object' } },
+      max_turns: 3,
+    };
+    await toClaudeAgents(Promise.resolve(def)).invoke('hi');
+    const rootOptions = mockQuery.mock.calls[0][0].options;
+    expect(rootOptions.maxTurns).toBe(3);
+    expect(rootOptions.outputFormat).toBeUndefined();
+  });
+
   it("forwards each node's allowlisted model.parameters, including maxTurns, to that node's query()", async () => {
     const def = makeGraphDef();
     (def.root!.config.model as any).parameters = {
@@ -150,6 +162,122 @@ describe('toClaudeAgents', () => {
     expect(leafOptions).not.toHaveProperty('max_turns');
   });
 
+  it("leaves an Anthropic node's model id unprefixed whatever its region", async () => {
+    const def = makeGraphDef();
+    (def.root!.config.model as any).region = 'us';
+    await toClaudeAgents(Promise.resolve(def)).invoke('hi');
+    expect(mockQuery.mock.calls[0][0].options.model).toBe('claude-opus-4-5');
+  });
+
+  it('hands a Bedrock node to runNode with its config unchanged', async () => {
+    const def = makeGraphDef();
+    def.root!.config = {
+      ...def.root!.config,
+      model: { name: 'anthropic.claude-opus-5-5', region: 'us' },
+      provider: { name: 'Bedrock' },
+    };
+    vi.mocked(def.runNode).mockResolvedValue({ response: 'ok', usage: { input: 1, output: 1, total: 2 } } as any);
+    await toClaudeAgents(Promise.resolve(def)).invoke('hi');
+    expect(mockQuery).not.toHaveBeenCalled();
+    expect(vi.mocked(def.runNode).mock.calls[0][0].config.model).toEqual({
+      name: 'anthropic.claude-opus-5-5',
+      region: 'us',
+    });
+  });
+
+  // Each node's max_tokens reaches its CLI as
+  // CLAUDE_CODE_MAX_OUTPUT_TOKENS, and thinking is off unless that node's config asks for it.
+  it("sets each node's output limit and disables thinking unless the node enables it", async () => {
+    const def = makeGraphDef();
+    (def.root!.config.model as any).parameters = { max_tokens: 200 };
+    (def.getNode('leaf')!.config.model as any).parameters = { thinking: { type: 'enabled', budget_tokens: 2048 } };
+    await toClaudeAgents(Promise.resolve(def)).invoke('hi');
+    const leafTool = mockTool.mock.calls.find((call) => call[0] === 'leaf');
+    await (leafTool![3] as (args: { input: string }) => Promise<unknown>)({ input: 'sub task' });
+
+    const rootOptions = mockQuery.mock.calls[0][0].options;
+    expect(rootOptions.env).toEqual({ ...process.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: '200' });
+    expect(rootOptions.thinking).toEqual({ type: 'disabled' });
+
+    const leafOptions = mockQuery.mock.calls[1][0].options;
+    expect(leafOptions).not.toHaveProperty('env');
+    expect(leafOptions.thinking).toEqual({ type: 'enabled', budgetTokens: 2048 });
+  });
+
+  it("drops a node's invalid max_tokens and leaves thinking to a node's max_thinking_tokens", async () => {
+    const def = makeGraphDef();
+    (def.root!.config.model as any).parameters = { max_tokens: 1.5 };
+    (def.getNode('leaf')!.config.model as any).parameters = { max_thinking_tokens: 2048 };
+    await toClaudeAgents(Promise.resolve(def)).invoke('hi');
+    const leafTool = mockTool.mock.calls.find((call) => call[0] === 'leaf');
+    await (leafTool![3] as (args: { input: string }) => Promise<unknown>)({ input: 'sub task' });
+
+    const rootOptions = mockQuery.mock.calls[0][0].options;
+    expect(rootOptions).not.toHaveProperty('env');
+    expect(rootOptions.thinking).toEqual({ type: 'disabled' });
+
+    const leafOptions = mockQuery.mock.calls[1][0].options;
+    expect(leafOptions.maxThinkingTokens).toBe(2048);
+    expect(leafOptions.thinking).toBeUndefined();
+  });
+
+  it('passes no env without a max_tokens, and disables thinking for a malformed thinking or effort alone', async () => {
+    const def = makeGraphDef();
+    (def.root!.config.model as any).parameters = { thinking: { type: 'enabled' } };
+    (def.getNode('leaf')!.config.model as any).parameters = { effort: 'low' };
+    await toClaudeAgents(Promise.resolve(def)).invoke('hi');
+    const leafTool = mockTool.mock.calls.find((call) => call[0] === 'leaf');
+    await (leafTool![3] as (args: { input: string }) => Promise<unknown>)({ input: 'sub task' });
+
+    for (const call of mockQuery.mock.calls) {
+      expect(call[0].options).not.toHaveProperty('env');
+      expect(call[0].options.thinking).toEqual({ type: 'disabled' });
+    }
+  });
+
+  // A node's options are built in native-graph.ts, not under the handler's span, so pin the
+  // inherited-TRACEPARENT rule there too.
+  describe('inherited trace context', () => {
+    const injecting: TextMapPropagator = {
+      inject: (_context, carrier, setter) => setter.set(carrier, 'traceparent', '00-active-span-01'),
+      extract: (context) => context,
+      fields: () => ['traceparent'],
+    };
+
+    const rootOptions = async () => {
+      const def = makeGraphDef();
+      (def.root!.config.model as any).parameters = { max_tokens: 200 };
+      await toClaudeAgents(Promise.resolve(def)).invoke('hi');
+      return mockQuery.mock.calls[0][0].options;
+    };
+
+    it('leaves out TRACEPARENT and TRACESTATE when the active context injects a traceparent', async () => {
+      process.env.TRACEPARENT = '00-inherited-01';
+      process.env.TRACESTATE = 'inherited=1';
+      propagation.setGlobalPropagator(injecting);
+      try {
+        const options = await rootOptions();
+        expect(options.env).not.toHaveProperty('TRACEPARENT');
+        expect(options.env).not.toHaveProperty('TRACESTATE');
+        expect(options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe('200');
+      } finally {
+        propagation.disable();
+        delete process.env.TRACEPARENT;
+        delete process.env.TRACESTATE;
+      }
+    });
+
+    it('keeps them when there is nothing to inject', async () => {
+      process.env.TRACEPARENT = '00-inherited-01';
+      try {
+        const options = await rootOptions();
+        expect(options.env.TRACEPARENT).toBe('00-inherited-01');
+      } finally {
+        delete process.env.TRACEPARENT;
+      }
+    });
+  });
+
   it('never forwards credentials, endpoints, remote tools or host-process settings from any node', async () => {
     const def = makeGraphDef();
     (def.root!.config.model as any).parameters = NEVER_FORWARDED_PARAMETERS;
@@ -159,7 +287,32 @@ describe('toClaudeAgents', () => {
     await (leafTool![3] as (args: { input: string }) => Promise<unknown>)({ input: 'sub task' });
     expect(mockQuery).toHaveBeenCalledTimes(2);
     for (const call of mockQuery.mock.calls) {
-      expectNoNeverForwardedValue(call[0].options, ['mcpServers', 'hooks']);
+      // `settingSources` is handler-owned: always sent, `[]` unless the application gives sources.
+      expectNoNeverForwardedValue(call[0].options, ['mcpServers', 'hooks', 'settingSources']);
+      expect(call[0].options.settingSources).toEqual([]);
+    }
+  });
+
+  /** Invokes the graph and calls the leaf's sub-agent tool, so both nodes' `query()` options exist. */
+  async function rootAndLeafOptions(opts?: Parameters<typeof toClaudeAgents>[1]) {
+    await toClaudeAgents(Promise.resolve(makeGraphDef()), opts).invoke('hi');
+    const leafTool = mockTool.mock.calls.find((call) => call[0] === 'leaf');
+    await (leafTool![3] as (args: { input: string }) => Promise<unknown>)({ input: 'sub task' });
+    expect(mockQuery).toHaveBeenCalledTimes(2);
+    return mockQuery.mock.calls.map((call) => call[0].options as Record<string, unknown>);
+  }
+
+  it('sends settingSources: [] and no cwd to every node when neither option is given', async () => {
+    for (const options of await rootAndLeafOptions()) {
+      expect(options.settingSources).toEqual([]);
+      expect(Object.hasOwn(options, 'cwd')).toBe(false);
+    }
+  });
+
+  it('forwards cwd and settingSources to every node', async () => {
+    for (const options of await rootAndLeafOptions({ cwd: '/srv/app', settingSources: ['user', 'project'] })) {
+      expect(options.cwd).toBe('/srv/app');
+      expect(options.settingSources).toEqual(['user', 'project']);
     }
   });
 
@@ -464,7 +617,9 @@ describe('toClaudeAgents', () => {
   });
 
   it('emits tool-call tracking when PreToolUse invokes a NativeTool stub', async () => {
-    const def = makeGraphDef();
+    const root = makeNode('root', [makeEdge('root', 'leaf')]);
+    root.config.tools = { 'web-search': { name: 'web-search', type: 'function', parameters: {} } };
+    const def = makeGraphDef({ root });
     const webSearch = new NativeTool(Symbol('ws'), 'WebSearch');
 
     let capturedHooks: { PreToolUse?: Array<{ hooks: Array<(input: unknown) => Promise<unknown>> }> } | undefined;
@@ -488,6 +643,24 @@ describe('toClaudeAgents', () => {
       expect.objectContaining({ toolKey: 'web-search' }),
       1,
     );
+  });
+
+  it('does not send a registered native tool that the node does not attach', async () => {
+    const root = makeNode('root', [makeEdge('root', 'leaf')]);
+    root.config.tools = { read: { name: 'read', type: 'function', parameters: {} } };
+    const def = makeGraphDef({ root });
+    const sent: unknown[] = [];
+    mockQuery.mockImplementation(async function* (queryArgs: { options?: { tools?: unknown } }) {
+      sent.push(queryArgs.options?.tools);
+      yield { type: 'result', subtype: 'success', result: 'ok', usage: { input_tokens: 1, output_tokens: 1 } };
+    });
+
+    await toClaudeAgents(Promise.resolve(def), {
+      context: { kind: 'user', key: 'user-1' },
+      toolHandlers: { read: new NativeTool(Symbol('read'), 'Read'), bash: new NativeTool(Symbol('bash'), 'Bash') },
+    }).invoke('hello');
+
+    expect(sent).toEqual([['Read']]);
   });
 
   // ── root === null guard ──────────────────────────────────────────────────────

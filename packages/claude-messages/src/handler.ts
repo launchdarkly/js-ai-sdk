@@ -1,5 +1,10 @@
 import Anthropic from '@anthropic-ai/sdk';
-import type { MessageCreateParamsBase } from '@anthropic-ai/sdk/resources/messages/messages';
+import type {
+  CacheControlEphemeral,
+  MessageCreateParamsBase,
+  ThinkingConfigParam,
+  ToolChoice,
+} from '@anthropic-ai/sdk/resources/messages/messages';
 import {
   type AiConfigRep,
   addCachedTokensToInput,
@@ -11,6 +16,7 @@ import {
   createHandlerInternal,
   endSpanOnce,
   isContentBlocks,
+  isFunctionTool,
   type LDContext,
   type Message,
   type MessageContent,
@@ -30,8 +36,10 @@ import {
   setUsageSpanAttributes,
   type Tool,
   type ToolDefinitionInput,
+  type ToolHandlerFn,
   toolResultString,
   toSemconvFinishReason,
+  validateMaxRetries,
 } from '@launchdarkly/ai-server';
 import { type Context, context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
@@ -222,14 +230,14 @@ function createRawRunUsage(): RawRunUsage {
 
 const buildTools = (
   configTools: Record<string, Tool>,
-  toolHandlers: Record<string, ((...args: unknown[]) => unknown) | NativeTool>,
+  toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
 ): { tools: AnthropicTool[]; executableTools: Map<string, (...args: unknown[]) => unknown> } => {
   const executableTools = new Map<string, (...args: unknown[]) => unknown>();
   const tools = Object.entries(configTools).flatMap(([name, toolConfig]) => {
     if (!Object.hasOwn(toolHandlers, name)) return [];
     const handler = toolHandlers[name];
-    if (typeof handler !== 'function') return [];
-    executableTools.set(name, handler);
+    if (!isFunctionTool(name, handler)) return [];
+    executableTools.set(name, handler as (...args: unknown[]) => unknown);
     return [
       {
         name,
@@ -346,28 +354,28 @@ const buildMessages = (
 };
 
 /**
- * `MessageCreateParamsBase` keys this handler forwards verbatim from `config.model.parameters`
- * (after the `effort` rename below is folded into `output_config`), beyond `max_tokens`, which is
- * handled separately because it carries a default.
+ * `MessageCreateParamsBase` keys this handler forwards from `config.model.parameters` (after the
+ * `effort` rename below is folded into `output_config`), beyond `max_tokens`, which is handled
+ * separately because it carries a default of 1024.
  *
- * The rule for this list: exclude a key only if setting it would BREAK the handler; forward
- * everything else the API accepts, even settings with no obvious generation effect — those are
- * forwarded because a config that sets one still gets a working call.
+ * This is the cross-SDK Claude Messages list, the
+ * same list the Python SDK forwards: settings that shape what the model generates, and nothing
+ * else. Adding a key after 1.0 breaks nobody, and removing one does, so a key that does not
+ * clearly shape generation stays off.
  *
  * Handler-owned (this handler sets these itself, from the config and the call shape, so a
  * `model.parameters` value must not be able to override what it already decided): `model`,
  * `messages`, `system`, `tools`, `max_tokens`.
  *
- * Excluded (would break the handler): `stream` — this handler selects streaming by choosing
- * between `messages.create()` and `messages.stream()`, not by setting a field on the request
- * body, so a config value here would fight the method actually invoked rather than configure
- * anything.
+ * Not forwarded:
+ * - `stream`: this handler selects streaming by choosing between `messages.create()` and
+ *   `messages.stream()`, so a config value here would fight the method actually invoked.
+ * - `inference_geo`: decides where data is processed.
+ * - `container`: server-side state.
+ * - `metadata`: identity and attribution, not a generation setting.
  */
 const FORWARDED_MODEL_PARAMETER_KEYS = [
   'cache_control',
-  'container',
-  'inference_geo',
-  'metadata',
   'output_config',
   'service_tier',
   'stop_sequences',
@@ -379,7 +387,7 @@ const FORWARDED_MODEL_PARAMETER_KEYS = [
 ] as const;
 
 type AnthropicHandlerOwnedKeys = 'max_tokens' | 'messages' | 'model' | 'system' | 'tools';
-type AnthropicExcludedKeys = 'stream';
+type AnthropicExcludedKeys = 'container' | 'inference_geo' | 'metadata' | 'stream';
 // If a key of MessageCreateParamsBase is added to the SDK and not classified above as forwarded,
 // handler-owned, or excluded, this type resolves to something other than `never` and the
 // assignment below fails to compile, naming the unclassified key.
@@ -392,40 +400,128 @@ const _anthropicModelParameterKeysExhaustive: Record<AnthropicUndecidedModelPara
   never
 >;
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** The required and optional sub-keys of one variant of a typed object, besides `type`. */
+interface TypedObjectShape {
+  required: ReadonlyArray<string>;
+  optional: ReadonlyArray<string>;
+}
+
+/**
+ * The typed objects among the forwarded keys, as the Anthropic SDK declares them
+ * (`ThinkingConfigParam`, `ToolChoice`, `CacheControlEphemeral`): each `type` the API knows,
+ * mapped to that variant's sub-keys. The `satisfies` clauses fail to compile if the SDK adds or
+ * removes a variant. The Python SDK uses the same shapes.
+ */
+const TYPED_OBJECT_SHAPES: Record<string, Record<string, TypedObjectShape>> = {
+  thinking: {
+    enabled: { required: ['budget_tokens'], optional: ['display'] },
+    adaptive: { required: [], optional: ['display'] },
+    disabled: { required: [], optional: [] },
+  } satisfies Record<ThinkingConfigParam['type'], TypedObjectShape>,
+  tool_choice: {
+    auto: { required: [], optional: ['disable_parallel_tool_use'] },
+    any: { required: [], optional: ['disable_parallel_tool_use'] },
+    tool: { required: ['name'], optional: ['disable_parallel_tool_use'] },
+    none: { required: [], optional: [] },
+  } satisfies Record<ToolChoice['type'], TypedObjectShape>,
+  cache_control: {
+    ephemeral: { required: [], optional: ['ttl'] },
+  } satisfies Record<CacheControlEphemeral['type'], TypedObjectShape>,
+};
+
+/**
+ * `value` with only the sub-keys its `type` takes, or `undefined` when it is not an object, its
+ * `type` is missing or unknown, or a required sub-key is missing. The API rejects all of those.
+ */
+function rebuildTypedObject(
+  value: unknown,
+  shapes: Record<string, TypedObjectShape>,
+): Record<string, unknown> | undefined {
+  if (!isPlainObject(value) || typeof value.type !== 'string' || !Object.hasOwn(shapes, value.type)) return undefined;
+  const { required, optional } = shapes[value.type];
+  if (required.some((key) => value[key] === undefined || value[key] === null)) return undefined;
+  const rebuilt: Record<string, unknown> = { type: value.type };
+  for (const key of [...required, ...optional]) {
+    if (value[key] !== undefined && value[key] !== null) rebuilt[key] = value[key];
+  }
+  return rebuilt;
+}
+
+/**
+ * `output_config` rebuilt as `{ effort }`, or `undefined` when there is no string effort. An
+ * `output_config.effort` wins over a top-level `effort` (the shape the LaunchDarkly UI writes),
+ * since it is what the customer set explicitly for that field. Every other `output_config` sub-key
+ * is dropped: `format` is structured output, which the handler owns through `outputFormat`, and
+ * forwarding it would make the API enforce a schema the handler did not ask for.
+ */
+function toOutputConfig(effort: unknown, outputConfig: unknown): { effort: string } | undefined {
+  const explicit = isPlainObject(outputConfig) ? outputConfig.effort : undefined;
+  const chosen = typeof explicit === 'string' ? explicit : effort;
+  return typeof chosen === 'string' ? { effort: chosen } : undefined;
+}
+
 /**
  * Picks the subset of `config.model.parameters` that maps onto `MessageCreateParamsBase`, after
- * moving a top-level `effort` — the shape the LaunchDarkly UI writes — into `output_config.effort`,
- * the shape the Messages API actually accepts. An `output_config.effort` already present in the
- * config wins over the renamed value, since it is what the customer set explicitly for that field.
- * A config that sets nothing here produces `{}`, so the provider call sees exactly what it always
- * has.
+ * moving a top-level `effort` into `output_config.effort`, the shape the Messages API actually
+ * accepts (see `toOutputConfig`). Malformed nested values are dropped and typed objects rebuilt
+ * (see `TYPED_OBJECT_SHAPES`). A config that sets nothing here produces `{}`, so the provider call
+ * sees exactly what it always has.
  */
 function buildModelParameterOptions(parameters: AiConfigRep['model']['parameters']): Record<string, unknown> {
   const normalized = normalizeModelParameters(parameters);
   const { effort, output_config, ...rest } = normalized;
-  const mergedOutputConfig =
-    effort !== undefined ? { effort, ...(output_config as Record<string, unknown> | undefined) } : output_config;
-  const withEffortMoved = mergedOutputConfig !== undefined ? { ...rest, output_config: mergedOutputConfig } : rest;
-  return pickForwardedModelParameters(withEffortMoved, FORWARDED_MODEL_PARAMETER_KEYS);
+  const outputConfig = toOutputConfig(effort, output_config);
+  const picked = pickForwardedModelParameters(rest, FORWARDED_MODEL_PARAMETER_KEYS);
+  if (outputConfig) picked.output_config = outputConfig;
+  for (const [key, shapes] of Object.entries(TYPED_OBJECT_SHAPES)) {
+    if (picked[key] === undefined) continue;
+    const rebuilt = rebuildTypedObject(picked[key], shapes);
+    if (rebuilt) picked[key] = rebuilt;
+    else delete picked[key];
+  }
+  return picked;
 }
 
 const MAX_STEPS = 10;
 
-export function createClaudeMessagesHandler({ captureContent = false }: ContentCaptureOptions = {}): ProviderHandler {
+export function createClaudeMessagesHandler({
+  captureContent,
+  maxRetries,
+}: ContentCaptureOptions & {
+  /**
+   * How many times the `Anthropic` client retries a failed request (a rate limit, an overload, a
+   * timeout, a 5xx) before the error reaches the handler. Omit it to keep the client's own default
+   * of 2. Raise it when many calls share one rate-limit window, as an evaluation run with many
+   * concurrent workers does: two retries is thin when a whole batch hits the same window at once.
+   * The retries happen inside the client, so a retried turn is still one `chat` span.
+   */
+  maxRetries?: number;
+} = {}): ProviderHandler {
   reportUsage('claude-messages.createClaudeMessagesHandler', LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
-  return createClaudeMessagesHandlerInternal({ captureContent });
+  return createClaudeMessagesHandlerInternal({ captureContent, maxRetries });
 }
 
-function createClaudeMessagesHandlerInternal({ captureContent = false }: ContentCaptureOptions = {}): ProviderHandler {
-  const anthropic = new Anthropic();
+function createClaudeMessagesHandlerInternal({
+  captureContent,
+  maxRetries,
+}: ContentCaptureOptions & { maxRetries?: number } = {}): ProviderHandler {
+  // Checked here rather than left to the client, which accepts `-1` or `1.5` without complaint.
+  validateMaxRetries(maxRetries);
+  // Passed only when set, so an omitted value keeps the vendor default rather than a copy of it.
+  const anthropic = new Anthropic(maxRetries !== undefined ? { maxRetries } : {});
 
   async function runToolLoop(
     config: AiConfigRep,
     messages: MessageParam[],
     system: string | undefined,
-    toolHandlers: Record<string, ((...args: unknown[]) => unknown) | NativeTool>,
+    toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
     parentContext: Context,
     runUsage: RawRunUsage,
+    captureContent: boolean,
   ) {
     const { tools, executableTools } = config.tools
       ? buildTools(config.tools, toolHandlers)
@@ -517,15 +613,17 @@ function createClaudeMessagesHandlerInternal({ captureContent = false }: Content
     return { output, usage };
   }
 
-  return createHandlerInternal(
+  const handler = createHandlerInternal(
     ['Anthropic', 'messages'],
     async (
       config: AiConfigRep,
       userInput = '',
-      toolHandlers: Record<string, ((...args: unknown[]) => unknown) | NativeTool> = {},
+      toolHandlers: Record<string, ToolHandlerFn | NativeTool> = {},
       variables: Record<string, unknown> = {},
       history?: Message[],
     ) => {
+      // Resolved per run, not per factory call, so a `configure()` after construction applies.
+      const captureContent = handler.captureContent === true;
       return trace.getTracer(TRACER_NAME).startActiveSpan('invoke_agent', async (span) => {
         span.setAttribute('gen_ai.operation.name', 'invoke_agent');
         setModelIdentityAttributes(span, 'anthropic', config.model.name);
@@ -543,7 +641,15 @@ function createClaudeMessagesHandlerInternal({ captureContent = false }: Content
 
         const runUsage = createRawRunUsage();
         try {
-          const { output, usage } = await runToolLoop(config, messages, system, toolHandlers, parentContext, runUsage);
+          const { output, usage } = await runToolLoop(
+            config,
+            messages,
+            system,
+            toolHandlers,
+            parentContext,
+            runUsage,
+            captureContent,
+          );
           setOutputContentAttributes(span, captureContent, [
             { role: 'assistant', parts: [{ type: 'text', content: output }] },
           ]);
@@ -564,10 +670,11 @@ function createClaudeMessagesHandlerInternal({ captureContent = false }: Content
     async function* streamHandler(
       config: AiConfigRep,
       userInput = '',
-      toolHandlers: Record<string, ((...args: unknown[]) => unknown) | NativeTool> = {},
+      toolHandlers: Record<string, ToolHandlerFn | NativeTool> = {},
       variables: Record<string, unknown> = {},
       history?: Message[],
     ) {
+      const captureContent = handler.captureContent === true;
       const span = trace.getTracer(TRACER_NAME).startSpan('invoke_agent');
       span.setAttribute('gen_ai.operation.name', 'invoke_agent');
       setModelIdentityAttributes(span, 'anthropic', config.model.name);
@@ -710,22 +817,26 @@ function createClaudeMessagesHandlerInternal({ captureContent = false }: Content
     },
     captureContent,
   );
+  return handler;
 }
 
 export const claudeMessages = (
   configKey: string,
   userInput: string,
   context: LDContext,
-  // Both `captureContent` and `variables` are lifted out of `options`: the first configures the
-  // handler, the second belongs to the invocation. Passing either through to `config()` drops it —
-  // which is how a `{{user_input}}` placeholder used to reach the model unsubstituted whenever a
-  // caller used one of these wrappers instead of `config().invoke()`.
+  // `captureContent`, `maxRetries` and `variables` are lifted out of `options`: the first two
+  // configure the handler, the third belongs to the invocation. Passing any through to `config()`
+  // drops it — which is how a `{{user_input}}` placeholder used to reach the model unsubstituted
+  // whenever a caller used one of these wrappers instead of `config().invoke()`.
   {
     captureContent,
+    maxRetries,
     variables,
     ...options
   }: Omit<Parameters<typeof config>[0], 'handler' | 'key'> &
     ContentCaptureOptions & {
+      /** Retry count for the `Anthropic` client. See `createClaudeMessagesHandler`. */
+      maxRetries?: number;
       /** Template variables for the config's prompt. Forwarded to `invoke`, not to `config`. */
       variables?: Record<string, unknown>;
     } = {},
@@ -734,6 +845,6 @@ export const claudeMessages = (
   return configInternal({
     ...options,
     key: configKey,
-    handler: createClaudeMessagesHandlerInternal({ captureContent }),
+    handler: createClaudeMessagesHandlerInternal({ captureContent, maxRetries }),
   }).invoke(userInput, context, variables);
 };

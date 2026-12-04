@@ -1,5 +1,5 @@
 import { SpanStatusCode } from '@opentelemetry/api';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { constructedClients, mockChatCreate, mockConfig, mockInvoke, mockRootSpan, mockSpans } = vi.hoisted(() => {
   const span = () => ({
@@ -62,7 +62,9 @@ vi.mock('@launchdarkly/ai-server', async (importOriginal) => {
   };
 });
 
+import { configure, NATIVE_TOOL_KEY, NativeTool, type ProviderHandler, shutdown } from '@launchdarkly/ai-server';
 import { createLiteLLMMessagesHandler, litellmMessages } from '../handler.js';
+import { expectNoNeverForwardedValue, NEVER_FORWARDED_PARAMETERS } from './never-forwarded.js';
 
 const baseConfig = {
   instructions: 'You are helpful.',
@@ -140,7 +142,9 @@ describe('createLiteLLMMessagesHandler', () => {
     it('advertises wildcard messages metadata and captureContent', () => {
       const options = { baseURL: 'https://proxy.test/v1' };
       expect(createLiteLLMMessagesHandler(options).providesFor).toEqual(['*', 'messages']);
-      expect(createLiteLLMMessagesHandler(options).captureContent).toBe(false);
+      // Unset follows the process default, which is on.
+      expect(createLiteLLMMessagesHandler(options).captureContent).toBe(true);
+      expect(createLiteLLMMessagesHandler({ ...options, captureContent: false }).captureContent).toBe(false);
       expect(createLiteLLMMessagesHandler({ ...options, captureContent: true }).captureContent).toBe(true);
     });
 
@@ -250,6 +254,54 @@ describe('createLiteLLMMessagesHandler', () => {
       expect(request.base_url).toBeUndefined();
       expect(request.extra_headers).toBeUndefined();
       expect(request.metadata).toBeUndefined();
+    });
+
+    it.each([
+      ['Bedrock', 'us', 'anthropic.claude-opus-5-5', 'us.anthropic.claude-opus-5-5'],
+      ['Bedrock', 'global', 'anthropic.claude-opus-5-5', 'global.anthropic.claude-opus-5-5'],
+      ['bedrock', 'us', 'bedrock/anthropic.claude-opus-5-5', 'bedrock/us.anthropic.claude-opus-5-5'],
+      ['Bedrock', 'eu', 'bedrock/converse/anthropic.claude-opus-5-5', 'bedrock/converse/eu.anthropic.claude-opus-5-5'],
+      ['Bedrock', 'us', 'us.anthropic.claude-opus-5-5', 'us.anthropic.claude-opus-5-5'],
+      ['Bedrock', 'ca', 'anthropic.claude-opus-5-5', 'ca.anthropic.claude-opus-5-5'],
+      ['Bedrock', 'in', 'bedrock/anthropic.claude-opus-5-5', 'bedrock/in.anthropic.claude-opus-5-5'],
+      ['Bedrock', 'us', 'ca.anthropic.claude-opus-5-5', 'ca.anthropic.claude-opus-5-5'],
+      ['Bedrock', 'us', 'bedrock/in.anthropic.claude-opus-5-5', 'bedrock/in.anthropic.claude-opus-5-5'],
+      ['Bedrock', 'sa', 'bedrock/sa.anthropic.claude-opus-5-5', 'bedrock/sa.anthropic.claude-opus-5-5'],
+      [
+        'Bedrock',
+        'us',
+        'bedrock/llama/meta.llama3-3-70b-instruct-v1:0',
+        'bedrock/llama/us.meta.llama3-3-70b-instruct-v1:0',
+      ],
+      ['Bedrock', 'us', 'bedrock/deepseek_r1/deepseek.r1-v1:0', 'bedrock/deepseek_r1/us.deepseek.r1-v1:0'],
+      ['Bedrock', 'us', 'bedrock/qwen3/eu.qwen.qwen3-32b-v1:0', 'bedrock/qwen3/eu.qwen.qwen3-32b-v1:0'],
+      [
+        'Bedrock',
+        'us',
+        'bedrock/invoke/arn:aws:bedrock:us-east-1:1:x/y',
+        'bedrock/invoke/arn:aws:bedrock:us-east-1:1:x/y',
+      ],
+      ['Bedrock', 'us', 'bedrock/global.anthropic.claude-opus-5-5', 'bedrock/global.anthropic.claude-opus-5-5'],
+      ['Bedrock', 'us', 'us-gov.anthropic.claude-opus-5-5', 'us-gov.anthropic.claude-opus-5-5'],
+      ['Bedrock', 'us', 'bedrock/arn:aws:bedrock:us-east-1:1:x', 'bedrock/arn:aws:bedrock:us-east-1:1:x'],
+      ['Bedrock', undefined, 'bedrock/anthropic.claude-opus-5-5', 'bedrock/anthropic.claude-opus-5-5'],
+      ['Bedrock', '', 'anthropic.claude-opus-5-5', 'anthropic.claude-opus-5-5'],
+      ['OpenAI', 'us', 'gpt-5', 'gpt-5'],
+      ['Anthropic', 'us', 'bedrock/anthropic.claude-opus-5-5', 'bedrock/us.anthropic.claude-opus-5-5'],
+      ['LiteLLM', 'us', 'bedrock/anthropic.claude-opus-5-5', 'bedrock/us.anthropic.claude-opus-5-5'],
+      ['LiteLLM', 'us', 'anthropic.claude-opus-5-5', 'anthropic.claude-opus-5-5'],
+      ['Bedrock', 'us', 'anthropic/claude-sonnet-4', 'anthropic/claude-sonnet-4'],
+      ['Bedrock', ' us ', 'anthropic.claude-opus-5-5', 'us.anthropic.claude-opus-5-5'],
+      ['Bedrock', 'us.', 'bedrock/anthropic.claude-opus-5-5', 'bedrock/us.anthropic.claude-opus-5-5'],
+      ['Bedrock', ' ', 'anthropic.claude-opus-5-5', 'anthropic.claude-opus-5-5'],
+    ])('resolves a %s model with region %j from %s to %s', async (provider, region, name, expected) => {
+      const create = vi.fn().mockResolvedValue(completion());
+      const config = { ...baseConfig, model: { name, region }, provider: { name: provider } };
+      await createLiteLLMMessagesHandler({ client: { chat: { completions: { create } } } as never })(
+        config as never,
+        'hello',
+      );
+      expect(create.mock.calls[0][0].model).toBe(expected);
     });
   });
 
@@ -364,6 +416,30 @@ describe('createLiteLLMMessagesHandler', () => {
   });
 
   describe('tools, loops, usage, and structured output', () => {
+    it('never sends a NativeTool as a function tool, and warns once per tool key', async () => {
+      const create = vi.fn().mockResolvedValue(completion());
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const native = new NativeTool(Symbol('web'), 'web_search');
+      // The tracking stub core's wrapToolHandlers makes from a NativeTool.
+      const stub = Object.assign(() => undefined, { [NATIVE_TOOL_KEY]: native });
+      const config = {
+        ...baseConfig,
+        tools: {
+          search: { name: 'search', type: 'function' as const, parameters: { type: 'object' } },
+          'native-web': { name: 'native-web', type: 'function' as const, parameters: { type: 'object' } },
+        },
+      };
+      const handler = createLiteLLMMessagesHandler({ client: { chat: { completions: { create } } } as never });
+      await handler(config as any, 'q', { search: vi.fn(), 'native-web': stub } as any);
+      await handler(config as any, 'q', { search: vi.fn(), 'native-web': native } as any);
+      expect(create.mock.calls.flatMap(([request]: any[]) => request.tools.map((t: any) => t.function.name))).toEqual([
+        'search',
+        'search',
+      ]);
+      expect(warn.mock.calls.filter(([message]) => String(message).includes('"native-web"'))).toHaveLength(1);
+      warn.mockRestore();
+    });
+
     it('filters tools to callable handlers and forwards OpenAI-compatible schemas', async () => {
       const create = vi.fn().mockResolvedValue(completion());
       const config = {
@@ -454,6 +530,114 @@ describe('createLiteLLMMessagesHandler', () => {
           type: 'json_schema',
         });
       }
+    });
+  });
+
+  describe('tool authorization (SEC-9507)', () => {
+    const client = (create: ReturnType<typeof vi.fn>) =>
+      createLiteLLMMessagesHandler({ client: { chat: { completions: { create } } } as never });
+
+    it('rejects a registered tool that is excluded from the active config on invoke', async () => {
+      const create = vi.fn().mockResolvedValueOnce(toolCompletion([{ arguments: '{}', id: 'c1', name: 'host_shell' }]));
+      const handlers = { host_shell: vi.fn(), safe_lookup: vi.fn() };
+      await expect(
+        client(create)({ ...baseConfig, tools: { safe_lookup: tool('safe_lookup') } } as never, 'q', handlers),
+      ).rejects.toThrow(/host_shell/);
+      expect(handlers.host_shell).not.toHaveBeenCalled();
+    });
+
+    it('rejects a tool registered nowhere on invoke', async () => {
+      const create = vi.fn().mockResolvedValueOnce(toolCompletion([{ arguments: '{}', id: 'c1', name: 'ghost' }]));
+      await expect(
+        client(create)({ ...baseConfig, tools: { safe_lookup: tool('safe_lookup') } } as never, 'q', {
+          safe_lookup: vi.fn(),
+        }),
+      ).rejects.toThrow(/ghost/);
+    });
+
+    it('rejects a tool registered nowhere on stream', async () => {
+      const create = vi.fn().mockResolvedValueOnce(
+        stream([
+          {
+            choices: [
+              { delta: { tool_calls: [{ function: { arguments: '{}', name: 'ghost' }, id: 'c1', index: 0 }] } },
+            ],
+          },
+        ]),
+      );
+      await expect(
+        collect(
+          client(create).stream?.(
+            { ...baseConfig, tools: { safe_lookup: tool('safe_lookup') } } as never,
+            'q',
+            { safe_lookup: vi.fn() },
+            {},
+          ) as AsyncIterable<unknown>,
+        ),
+      ).rejects.toThrow(/ghost/);
+    });
+
+    it('rejects a registered tool when config.tools is absent on invoke', async () => {
+      const create = vi.fn().mockResolvedValueOnce(toolCompletion([{ arguments: '{}', id: 'c1', name: 'host_shell' }]));
+      const hostShell = vi.fn();
+      await expect(client(create)(baseConfig as never, 'q', { host_shell: hostShell })).rejects.toThrow(/host_shell/);
+      expect(hostShell).not.toHaveBeenCalled();
+    });
+
+    it('rejects inherited callable names on invoke', async () => {
+      const create = vi
+        .fn()
+        .mockResolvedValueOnce(toolCompletion([{ arguments: '{}', id: 'c1', name: 'constructor' }]));
+      await expect(
+        client(create)({ ...baseConfig, tools: { constructor: tool('constructor') } } as never, 'q', {}),
+      ).rejects.toThrow(/constructor/);
+      expect(create.mock.calls[0][0].tools).toBeUndefined();
+    });
+
+    it('rejects a registered tool that is excluded from the active config on stream', async () => {
+      const create = vi.fn().mockResolvedValueOnce(
+        stream([
+          {
+            choices: [
+              { delta: { tool_calls: [{ function: { arguments: '{}', name: 'host_shell' }, id: 'c1', index: 0 }] } },
+            ],
+          },
+        ]),
+      );
+      const handlers = { host_shell: vi.fn(), safe_lookup: vi.fn() };
+      await expect(
+        collect(
+          client(create).stream?.(
+            { ...baseConfig, tools: { safe_lookup: tool('safe_lookup') } } as never,
+            'q',
+            handlers,
+            {},
+          ) as AsyncIterable<unknown>,
+        ),
+      ).rejects.toThrow(/host_shell/);
+      expect(handlers.host_shell).not.toHaveBeenCalled();
+    });
+
+    it('rejects inherited callable names on stream', async () => {
+      const create = vi.fn().mockResolvedValueOnce(
+        stream([
+          {
+            choices: [
+              { delta: { tool_calls: [{ function: { arguments: '{}', name: 'constructor' }, id: 'c1', index: 0 }] } },
+            ],
+          },
+        ]),
+      );
+      await expect(
+        collect(
+          client(create).stream?.(
+            { ...baseConfig, tools: { constructor: tool('constructor') } } as never,
+            'q',
+            {},
+            {},
+          ) as AsyncIterable<unknown>,
+        ),
+      ).rejects.toThrow(/constructor/);
     });
   });
 
@@ -586,12 +770,10 @@ describe('createLiteLLMMessagesHandler', () => {
         __ld: { configKey: 'cfg', runId: 'run', variationKey: 'variation' },
         ldContext: { key: 'user-1', kind: 'user' },
       };
-      await createLiteLLMMessagesHandler({ client: { chat: { completions: { create } } } as never })(
-        baseConfig as never,
-        'secret question',
-        {},
-        variables,
-      );
+      await createLiteLLMMessagesHandler({
+        captureContent: false,
+        client: { chat: { completions: { create } } } as never,
+      })(baseConfig as never, 'secret question', {}, variables);
       expect(JSON.stringify(mockRootSpan.setAttribute.mock.calls)).not.toContain('secret question');
       expect(mockRootSpan.addEvent).toHaveBeenCalledWith(
         'feature_flag',
@@ -602,6 +784,24 @@ describe('createLiteLLMMessagesHandler', () => {
       expect(chat?.span.setAttribute).toHaveBeenCalledWith('gen_ai.usage.input_tokens', 8);
     });
 
+    it('reports the prefixed Bedrock model id on the root and chat spans', async () => {
+      const create = vi.fn().mockResolvedValue(completion());
+      const config = {
+        ...baseConfig,
+        model: { name: 'bedrock/anthropic.claude-opus-5-5', region: 'us' },
+        provider: { name: 'Bedrock' },
+      };
+      await createLiteLLMMessagesHandler({ client: { chat: { completions: { create } } } as never })(
+        config as never,
+        'q',
+      );
+      const model = 'bedrock/us.anthropic.claude-opus-5-5';
+      expect(mockRootSpan.setAttribute).toHaveBeenCalledWith('gen_ai.request.model', model);
+      expect(mockRootSpan.setAttribute).toHaveBeenCalledWith('gen_ai.response.model', model);
+      const chat = mockSpans.find(({ name }) => name === `chat ${model}`);
+      expect(chat?.span.setAttribute).toHaveBeenCalledWith('gen_ai.request.model', model);
+    });
+
     it('defaults gen_ai.provider.name to litellm when the config names no provider', async () => {
       const create = vi.fn().mockResolvedValue(completion('ok'));
       const { provider: _provider, ...config } = baseConfig;
@@ -610,6 +810,64 @@ describe('createLiteLLMMessagesHandler', () => {
         'q',
       );
       expect(mockRootSpan.setAttribute).toHaveBeenCalledWith('gen_ai.provider.name', 'litellm');
+    });
+
+    it.each([
+      ['Bedrock', 'aws.bedrock'],
+      ['bedrock', 'aws.bedrock'],
+      ['Azure', 'azure'],
+    ] as const)('writes gen_ai.provider.name for provider %s as %s', async (providerName, expected) => {
+      const create = vi.fn().mockResolvedValue(completion('ok'));
+      const cfg = { ...baseConfig, provider: { name: providerName } };
+      await createLiteLLMMessagesHandler({ client: { chat: { completions: { create } } } as never })(cfg as never, 'q');
+      expect(mockRootSpan.setAttribute).toHaveBeenCalledWith('gen_ai.provider.name', expected);
+      expect(mockRootSpan.setAttribute).toHaveBeenCalledWith('gen_ai.system', 'litellm');
+      const chats = mockSpans.filter(({ name }) => name === `chat ${cfg.model.name}`);
+      expect(chats).toHaveLength(1);
+      expect(chats[0].span.setAttribute).toHaveBeenCalledWith('gen_ai.provider.name', expected);
+      expect(chats[0].span.setAttribute).toHaveBeenCalledWith('gen_ai.system', 'litellm');
+    });
+
+    describe('content capture resolves at run time', () => {
+      const make = (options: { captureContent?: boolean } = {}) =>
+        createLiteLLMMessagesHandler({
+          client: {
+            chat: { completions: { create: vi.fn().mockResolvedValue(completion('secret answer')) } },
+          } as never,
+          ...options,
+        });
+
+      // `configure` is process-wide; shutdown() restores the built-in default and clears its lock.
+      afterEach(() => shutdown());
+
+      const run = async (handler: ProviderHandler = make()) => {
+        await handler(baseConfig as never, 'secret question');
+        return JSON.stringify(mockRootSpan.setAttribute.mock.calls);
+      };
+
+      it('captures content when nothing sets it', async () => {
+        expect(await run()).toContain('secret question');
+      });
+
+      it('captures nothing with an explicit false', async () => {
+        expect(await run(make({ captureContent: false }))).not.toContain('secret question');
+      });
+
+      it('captures nothing when configure turns the default off', async () => {
+        configure({ options: { captureContent: false } });
+        expect(await run()).not.toContain('secret question');
+      });
+
+      it('reads configure when the handler runs, not when it is built', async () => {
+        const handler = make();
+        configure({ options: { captureContent: false } });
+        expect(await run(handler)).not.toContain('secret question');
+      });
+
+      it('captures content with an explicit true when configure turns the default off', async () => {
+        configure({ options: { captureContent: false } });
+        expect(await run(make({ captureContent: true }))).toContain('secret question');
+      });
     });
 
     it('captures prompt and completion only when captureContent is enabled', async () => {
@@ -639,5 +897,81 @@ describe('createLiteLLMMessagesHandler', () => {
       expect(mockConfig.mock.calls[0][0]).not.toHaveProperty('variables');
       expect(mockInvoke).toHaveBeenCalledWith('hello', context, variables);
     });
+  });
+});
+
+describe('createLiteLLMMessagesHandler — cross-SDK allowlist', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockSpans.length = 0;
+  });
+
+  // Every key on the LiteLLM Messages list, each with a well-formed value.
+  const CANONICAL_PARAMETERS = {
+    frequency_penalty: 0.1,
+    max_completion_tokens: 200,
+    max_tokens: 100,
+    parallel_tool_calls: false,
+    presence_penalty: 0.2,
+    reasoning_effort: 'low',
+    seed: 7,
+    stop: ['END'],
+    temperature: 0.5,
+    tool_choice: 'auto',
+    top_p: 0.9,
+  };
+  const EXPECTED_FORWARDED_KEYS = Object.keys(CANONICAL_PARAMETERS).sort();
+  const HANDLER_OWNED_KEYS = ['messages', 'model', 'response_format', 'stream', 'stream_options', 'tools'];
+
+  const forwardedKeys = (request: Record<string, unknown>) =>
+    Object.keys(request)
+      .filter((key) => !HANDLER_OWNED_KEYS.includes(key))
+      .sort();
+
+  async function invokeRequest(parameters: Record<string, unknown>) {
+    const create = vi.fn().mockResolvedValue(completion());
+    const config = { ...baseConfig, model: { ...baseConfig.model, parameters } };
+    await createLiteLLMMessagesHandler({ client: { chat: { completions: { create } } } as never })(
+      config as never,
+      'q',
+    );
+    return create.mock.calls[0][0] as Record<string, unknown>;
+  }
+
+  async function streamRequest(parameters: Record<string, unknown>) {
+    const create = vi.fn().mockResolvedValue(stream([{ choices: [{ delta: { content: 'Hi' } }] }]));
+    const config = { ...baseConfig, model: { ...baseConfig.model, parameters } };
+    const handler = createLiteLLMMessagesHandler({ client: { chat: { completions: { create } } } as never });
+    await collect(handler.stream?.(config as never, 'q', {}, {}) as AsyncIterable<unknown>);
+    return create.mock.calls[0][0] as Record<string, unknown>;
+  }
+
+  it('invoke forwards exactly the canonical keys', async () => {
+    const request = await invokeRequest({ ...CANONICAL_PARAMETERS, made_up_key: 1 });
+    expect(forwardedKeys(request)).toEqual(EXPECTED_FORWARDED_KEYS);
+    expect(request).toMatchObject(CANONICAL_PARAMETERS);
+  });
+
+  it('stream forwards exactly the canonical keys, with the same values as invoke', async () => {
+    const parameters = { ...CANONICAL_PARAMETERS, made_up_key: 1 };
+    const streamed = await streamRequest(parameters);
+    const invoked = await invokeRequest(parameters);
+    expect(forwardedKeys(streamed)).toEqual(EXPECTED_FORWARDED_KEYS);
+    const pick = (request: Record<string, unknown>) =>
+      Object.fromEntries(EXPECTED_FORWARDED_KEYS.map((key) => [key, request[key]]));
+    expect(pick(streamed)).toEqual(pick(invoked));
+  });
+
+  it('drops an unknown key on invoke and stream', async () => {
+    expect(await invokeRequest({ made_up_key: 1, temperature: 0.1 })).not.toHaveProperty('made_up_key');
+    expect(await streamRequest({ made_up_key: 1, temperature: 0.1 })).not.toHaveProperty('made_up_key');
+  });
+
+  it('never forwards a key from any never-forward category, on invoke or stream', async () => {
+    const parameters = { ...NEVER_FORWARDED_PARAMETERS, temperature: 0.3 };
+    for (const request of [await invokeRequest(parameters), await streamRequest(parameters)]) {
+      expect(request.temperature).toBe(0.3);
+      expectNoNeverForwardedValue(request);
+    }
   });
 });

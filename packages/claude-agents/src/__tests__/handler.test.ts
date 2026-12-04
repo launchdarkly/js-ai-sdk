@@ -1,5 +1,5 @@
-import { SpanStatusCode } from '@opentelemetry/api';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { propagation, SpanStatusCode, type TextMapPropagator } from '@opentelemetry/api';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
 
@@ -54,7 +54,14 @@ vi.mock('@launchdarkly/ai-server', async (importOriginal) => {
   };
 });
 
-import { type Message, NATIVE_TOOL_KEY, NativeTool } from '@launchdarkly/ai-server';
+import {
+  configure,
+  type Message,
+  NATIVE_TOOL_KEY,
+  NativeTool,
+  type ProviderHandler,
+  shutdown,
+} from '@launchdarkly/ai-server';
 import { buildPrompt, buildToolMCP, createClaudeAgentsHandler, partitionTools } from '../handler.js';
 import { expectNoNeverForwardedValue, NEVER_FORWARDED_PARAMETERS } from './never-forwarded.js';
 
@@ -134,9 +141,34 @@ describe('partitionTools', () => {
     const native = new NativeTool(Symbol('n'), 'WebSearch');
     const stub = () => {};
     (stub as any)[NATIVE_TOOL_KEY] = native;
-    const { nativeToolMap, nativeToolNames } = partitionTools({}, { webSearch: stub });
+    const { nativeToolMap, nativeToolNames } = partitionTools(
+      { webSearch: { name: 'webSearch', type: 'function' as const, parameters: {} } },
+      { webSearch: stub },
+    );
     expect(nativeToolMap.has('WebSearch')).toBe(true);
     expect(nativeToolNames).toContain('WebSearch');
+  });
+
+  it('does not enable a native tool that is not attached to the active config (SEC-9507)', () => {
+    const native = new NativeTool(Symbol('bash'), 'Bash');
+    const stub = () => {};
+    (stub as any)[NATIVE_TOOL_KEY] = native;
+    for (const configTools of [
+      undefined,
+      {},
+      { other: { name: 'other', type: 'function' as const, parameters: {} } },
+    ]) {
+      const { nativeToolMap, nativeToolNames, nativeToolAliases } = partitionTools(configTools, { runBash: stub });
+      expect(nativeToolMap.size).toBe(0);
+      expect(nativeToolNames).toEqual([]);
+      expect(nativeToolAliases.size).toBe(0);
+    }
+  });
+
+  it('ignores inherited config tool names (SEC-9507)', () => {
+    const configTools = Object.create({ search: { name: 'search', type: 'function', parameters: {} } });
+    const { userConfigTools } = partitionTools(configTools, { search: vi.fn() });
+    expect(userConfigTools).toEqual({});
   });
 
   it('routes user-defined tool handlers to userConfigTools', () => {
@@ -182,6 +214,45 @@ describe('createClaudeAgentsHandler', () => {
     const { options } = mockQuery.mock.calls[0][0];
     expect(options.systemPrompt).toBe('You are helpful.');
     expect(options.model).toBe('claude-opus-4-5');
+  });
+
+  it.each([
+    ['Bedrock', 'us', 'anthropic.claude-sonnet-4-5-20250929-v1:0', 'us.anthropic.claude-sonnet-4-5-20250929-v1:0'],
+    ['bedrock', 'global', 'anthropic.claude-opus-5-5', 'global.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'eu', 'anthropic.claude-opus-5-5', 'eu.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'ca', 'anthropic.claude-opus-5-5', 'ca.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'us', 'us.anthropic.claude-opus-5-5', 'us.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'us', 'ca.anthropic.claude-opus-5-5', 'ca.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'us', 'global.anthropic.claude-opus-5-5', 'global.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'us', 'us-gov.anthropic.claude-opus-5-5', 'us-gov.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'sa', 'sa.anthropic.claude-opus-5-5', 'sa.anthropic.claude-opus-5-5'],
+    [
+      'Bedrock',
+      'us',
+      'arn:aws:bedrock:us-east-2:123456789012:application-inference-profile/abc',
+      'arn:aws:bedrock:us-east-2:123456789012:application-inference-profile/abc',
+    ],
+    ['Bedrock', 'eu', 'claude-sonnet-4-5-20250929', 'claude-sonnet-4-5-20250929'],
+    ['Bedrock', 'global', 'claude-opus-5-5', 'claude-opus-5-5'],
+    ['Bedrock', 'us', 'sonnet', 'sonnet'],
+    ['Bedrock', 'us', 'claude-opus-4-5[1m]', 'claude-opus-4-5[1m]'],
+    ['Bedrock', undefined, 'anthropic.claude-opus-5-5', 'anthropic.claude-opus-5-5'],
+    ['Bedrock', '', 'anthropic.claude-opus-5-5', 'anthropic.claude-opus-5-5'],
+    ['Bedrock', ' us ', 'anthropic.claude-opus-5-5', 'us.anthropic.claude-opus-5-5'],
+    ['Bedrock', 'us.', 'anthropic.claude-opus-5-5', 'us.anthropic.claude-opus-5-5'],
+    ['Bedrock', ' . ', 'anthropic.claude-opus-5-5', 'anthropic.claude-opus-5-5'],
+    ['Anthropic', 'us', 'claude-opus-4-5', 'claude-opus-4-5'],
+    ['Anthropic', 'us', 'anthropic.claude-opus-5-5', 'anthropic.claude-opus-5-5'],
+  ])('sends a %s model with region %j from %s as %s', async (provider, region, name, expected) => {
+    const config = { ...baseConfig, model: { name, region }, provider: { name: provider } };
+    mockQuery.mockImplementation(makeResultMessage());
+    await createClaudeAgentsHandler()(config as any, 'hello');
+    expect(mockQuery.mock.calls[0][0].options.model).toBe(expected);
+
+    mockQuery.mockClear();
+    mockQuery.mockImplementation(makeResultMessage());
+    await collectStream(createClaudeAgentsHandler().stream?.(config as any, 'hello', {}, {}));
+    expect(mockQuery.mock.calls[0][0].options.model).toBe(expected);
   });
 
   it('returns the result from the query generator', async () => {
@@ -263,7 +334,8 @@ describe('createClaudeAgentsHandler', () => {
     const { options } = mockQuery.mock.calls[0][0];
     // mcpServers and hooks are set by the handler itself; the deep check proves neither carries
     // the config's value.
-    expectNoNeverForwardedValue(options, ['mcpServers', 'hooks']);
+    // `settingSources` is handler-owned: always sent, `[]` unless the application gives sources.
+    expectNoNeverForwardedValue(options, ['mcpServers', 'hooks', 'settingSources']);
   });
 
   it('never forwards them on the streaming path either', async () => {
@@ -273,12 +345,12 @@ describe('createClaudeAgentsHandler', () => {
     const config = { ...baseConfig, model: { ...baseConfig.model, parameters: NEVER_FORWARDED_PARAMETERS } };
     await collectStream(createClaudeAgentsHandler().stream?.(config as any, 'q', {}, {}));
     const { options } = mockQuery.mock.calls[0][0];
-    expectNoNeverForwardedValue(options, ['mcpServers', 'hooks']);
+    // `settingSources` is handler-owned: always sent, `[]` unless the application gives sources.
+    expectNoNeverForwardedValue(options, ['mcpServers', 'hooks', 'settingSources']);
   });
 
   it('forwards every allowed key under the Claude Agent SDK name and shape', async () => {
     mockQuery.mockImplementation(makeResultMessage());
-    const schema = { type: 'object', properties: { answer_text: { type: 'string' } } };
     const config = {
       ...baseConfig,
       model: {
@@ -290,7 +362,6 @@ describe('createClaudeAgentsHandler', () => {
           effort: 'high',
           max_budget_usd: 1.5,
           fallback_model: 'claude-haiku',
-          output_format: { type: 'json_schema', schema, extra_key: 'dropped' },
           betas: ['context-1m-2025-08-07'],
         },
       },
@@ -307,10 +378,86 @@ describe('createClaudeAgentsHandler', () => {
     });
     // The SDK's ThinkingEnabled reads budgetTokens, not the Messages API's budget_tokens.
     expect(options.thinking).toEqual({ type: 'enabled', budgetTokens: 1024, display: 'summarized' });
-    // The JSON schema itself is passed through as written.
-    expect(options.outputFormat).toEqual({ type: 'json_schema', schema });
   });
 
+  it('never forwards output_format, on invoke or stream: structured output comes from the config outputFormat', async () => {
+    const schema = { type: 'object', properties: { smuggled: { type: 'string' } } };
+    const parameters = {
+      output_format: { type: 'json_schema', schema },
+      outputFormat: { type: 'json_schema', schema },
+      temperature: 0.2,
+    };
+    const config = { ...baseConfig, model: { ...baseConfig.model, parameters } };
+    mockQuery.mockImplementation(makeResultMessage());
+    await createClaudeAgentsHandler()(config as any, 'q');
+    expect(mockQuery.mock.calls[0][0].options.outputFormat).toBeUndefined();
+    mockQuery.mockClear();
+    mockQuery.mockImplementation(async function* () {
+      yield { type: 'result', subtype: 'success', result: 'done', usage: {} };
+    });
+    await collectStream(createClaudeAgentsHandler().stream?.(config as any, 'q', {}, {}));
+    expect(mockQuery.mock.calls[0][0].options.outputFormat).toBeUndefined();
+  });
+
+  // The cross-SDK Claude Agents list: the options a config adds or changes on top of what the
+  // handler sets itself are exactly these, on invoke and on stream. `thinking` is compared by
+  // value because the handler sets `{ type: 'disabled' }` by default, and `env` comes from
+  // `max_tokens`.
+  it('adds exactly the canonical query options, the same on invoke and stream', async () => {
+    const parameters = {
+      betas: ['context-1m-2025-08-07'],
+      effort: 'high',
+      fallback_model: 'claude-haiku',
+      max_budget_usd: 1.5,
+      max_thinking_tokens: 2048,
+      max_tokens: 200,
+      max_turns: 4,
+      output_format: { type: 'json_schema', schema: { type: 'object' } },
+      thinking: { type: 'enabled', budget_tokens: 1024 },
+      temperature: 0.2,
+      top_p: 0.9,
+      made_up_key: 1,
+    };
+    const optionsFor = async (params: Record<string, unknown> | undefined, path: 'invoke' | 'stream') => {
+      mockQuery.mockClear();
+      const config = { ...baseConfig, model: { ...baseConfig.model, parameters: params } };
+      if (path === 'invoke') {
+        mockQuery.mockImplementation(makeResultMessage());
+        await createClaudeAgentsHandler()(config as any, 'q');
+      } else {
+        mockQuery.mockImplementation(async function* () {
+          yield { type: 'result', subtype: 'success', result: 'done', usage: {} };
+        });
+        await collectStream(createClaudeAgentsHandler().stream?.(config as any, 'q', {}, {}));
+      }
+      return mockQuery.mock.calls[0][0].options as Record<string, unknown>;
+    };
+    const expected = [
+      'betas',
+      'effort',
+      'env',
+      'fallbackModel',
+      'maxBudgetUsd',
+      'maxThinkingTokens',
+      'maxTurns',
+      'thinking',
+    ];
+    const added: Record<string, string[]> = {};
+    const forwarded: Record<string, Record<string, unknown>> = {};
+    for (const path of ['invoke', 'stream'] as const) {
+      const baseline = await optionsFor(undefined, path);
+      const options = await optionsFor(parameters, path);
+      added[path] = Object.keys(options)
+        .filter((key) => options[key] !== undefined && JSON.stringify(options[key]) !== JSON.stringify(baseline[key]))
+        .sort();
+      forwarded[path] = Object.fromEntries(expected.map((key) => [key, options[key]]));
+    }
+    expect(added.invoke).toEqual(expected);
+    expect(added.stream).toEqual(expected);
+    expect(forwarded.stream).toEqual(forwarded.invoke);
+  });
+
+  // A dropped thinking counts as not set, so the handler's `{ type: 'disabled' }` default applies.
   it('accepts a camelCase thinking.budgetTokens and drops a thinking value without a type', async () => {
     mockQuery.mockImplementation(makeResultMessage());
     const run = async (thinking: unknown) => {
@@ -321,8 +468,24 @@ describe('createClaudeAgentsHandler', () => {
     };
     expect(await run({ type: 'enabled', budgetTokens: 512 })).toEqual({ type: 'enabled', budgetTokens: 512 });
     expect(await run({ type: 'adaptive' })).toEqual({ type: 'adaptive' });
-    expect(await run({ budget_tokens: 512 })).toBeUndefined();
-    expect(await run('enabled')).toBeUndefined();
+    expect(await run({ budget_tokens: 512 })).toEqual({ type: 'disabled' });
+    expect(await run('enabled')).toEqual({ type: 'disabled' });
+  });
+
+  it('drops a thinking with an unknown type or an enabled thinking without a budget', async () => {
+    mockQuery.mockImplementation(makeResultMessage());
+    const run = async (thinking: unknown) => {
+      mockQuery.mockClear();
+      const config = { ...baseConfig, model: { ...baseConfig.model, parameters: { thinking } } };
+      await createClaudeAgentsHandler()(config as any, 'q');
+      return mockQuery.mock.calls[0][0].options.thinking;
+    };
+    expect(await run({ type: 'enabled' })).toEqual({ type: 'disabled' });
+    expect(await run({ type: 'enabled', budget_tokens: '1024' })).toEqual({ type: 'disabled' });
+    expect(await run({ type: 'on', budget_tokens: 1024 })).toEqual({ type: 'disabled' });
+    expect(await run({ type: 'disabled', budget_tokens: 1, display: 'omitted' })).toEqual({ type: 'disabled' });
+    expect(await run({ type: 'adaptive', display: 'verbose' })).toEqual({ type: 'adaptive' });
+    expect(await run({ type: 'adaptive', display: 'omitted' })).toEqual({ type: 'adaptive', display: 'omitted' });
   });
 
   it('does not let model.parameters override model, tools, allowedTools, mcpServers, hooks, or systemPrompt', async () => {
@@ -360,7 +523,143 @@ describe('createClaudeAgentsHandler', () => {
     expect(options.maxBudgetUsd).toBeUndefined();
     expect(options.effort).toBeUndefined();
     expect(options.fallbackModel).toBeUndefined();
-    expect(options.thinking).toBeUndefined();
+    expect(options.env).toBeUndefined();
+    // The CLI would otherwise choose thinking itself.
+    expect(options.thinking).toEqual({ type: 'disabled' });
+  });
+
+  // The cross-SDK Claude Agents rule: `max_tokens` reaches the CLI as CLAUDE_CODE_MAX_OUTPUT_TOKENS,
+  // and thinking is off unless the config asks for it. The CLI would otherwise send its own
+  // defaults (max_tokens 32000 and a 31,999-token thinking budget on claude-haiku-4-5).
+  describe('output limit and thinking default', () => {
+    const optionsFor = async (parameters: Record<string, unknown>, path: 'invoke' | 'stream') => {
+      mockQuery.mockClear();
+      const config = { ...baseConfig, model: { ...baseConfig.model, parameters } };
+      if (path === 'invoke') {
+        mockQuery.mockImplementation(makeResultMessage());
+        await createClaudeAgentsHandler()(config as any, 'q');
+      } else {
+        mockQuery.mockImplementation(async function* () {
+          yield { type: 'result', subtype: 'success', result: 'done', usage: {} };
+        });
+        await collectStream(createClaudeAgentsHandler().stream?.(config as any, 'q', {}, {}));
+      }
+      return mockQuery.mock.calls[0][0].options as Record<string, any>;
+    };
+
+    for (const path of ['invoke', 'stream'] as const) {
+      describe(path, () => {
+        it('sets CLAUDE_CODE_MAX_OUTPUT_TOKENS from max_tokens and disables thinking', async () => {
+          process.env.LD_TEST_INHERITED = 'kept';
+          try {
+            const options = await optionsFor({ max_tokens: 200 }, path);
+            // The SDK replaces the child's environment with `env`, so it must be everything the
+            // child would inherit, plus the one variable and nothing else.
+            expect(options.env).toEqual({ ...process.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: '200' });
+            expect(options.env.LD_TEST_INHERITED).toBe('kept');
+            expect(options.thinking).toEqual({ type: 'disabled' });
+          } finally {
+            delete process.env.LD_TEST_INHERITED;
+          }
+        });
+
+        it('reads the camelCase maxTokens as well', async () => {
+          const options = await optionsFor({ maxTokens: 300 }, path);
+          expect(options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe('300');
+        });
+
+        it('passes no env without a max_tokens', async () => {
+          const options = await optionsFor({ max_turns: 2 }, path);
+          expect('env' in options).toBe(false);
+        });
+
+        it.each([
+          0,
+          -5,
+          1.5,
+          Number.MAX_SAFE_INTEGER + 1,
+          '200',
+          true,
+          null,
+          Number.POSITIVE_INFINITY,
+        ])('drops a max_tokens of %s', async (maxTokens) => {
+          const options = await optionsFor({ max_tokens: maxTokens }, path);
+          expect('env' in options).toBe(false);
+        });
+
+        it('passes the configured thinking in place of the default', async () => {
+          const options = await optionsFor(
+            { max_tokens: 4096, thinking: { type: 'enabled', budget_tokens: 2048 } },
+            path,
+          );
+          expect(options.thinking).toEqual({ type: 'enabled', budgetTokens: 2048 });
+        });
+
+        it('passes no thinking when only max_thinking_tokens is set, so the CLI applies it', async () => {
+          const options = await optionsFor({ max_thinking_tokens: 2048 }, path);
+          expect(options.maxThinkingTokens).toBe(2048);
+          expect(options.thinking).toBeUndefined();
+        });
+
+        it('passes both as given when thinking and max_thinking_tokens are set', async () => {
+          const options = await optionsFor(
+            { max_thinking_tokens: 4096, thinking: { type: 'enabled', budget_tokens: 2048 } },
+            path,
+          );
+          expect(options.maxThinkingTokens).toBe(4096);
+          expect(options.thinking).toEqual({ type: 'enabled', budgetTokens: 2048 });
+        });
+
+        it('disables thinking when only effort is set', async () => {
+          const options = await optionsFor({ effort: 'low' }, path);
+          expect(options.effort).toBe('low');
+          expect(options.thinking).toEqual({ type: 'disabled' });
+        });
+
+        // `null` still reaches `query()`, and the Agent SDK reads `maxThinkingTokens` only when
+        // `thinking` is unset, where a null budget throws. The default must cover it.
+        it('disables thinking when max_thinking_tokens is null', async () => {
+          const options = await optionsFor({ max_thinking_tokens: null }, path);
+          expect(options.thinking).toEqual({ type: 'disabled' });
+        });
+
+        // The Agent SDK injects the active span into the CLI's environment only for trace variables
+        // `env` does not already hold, so an inherited TRACEPARENT copied into `env` would win.
+        describe('inherited trace context', () => {
+          const injecting: TextMapPropagator = {
+            inject: (_context, carrier, setter) => setter.set(carrier, 'traceparent', '00-active-span-01'),
+            extract: (context) => context,
+            fields: () => ['traceparent'],
+          };
+
+          it('leaves out TRACEPARENT and TRACESTATE when the active context injects a traceparent', async () => {
+            process.env.TRACEPARENT = '00-inherited-01';
+            process.env.TRACESTATE = 'inherited=1';
+            propagation.setGlobalPropagator(injecting);
+            try {
+              const options = await optionsFor({ max_tokens: 200 }, path);
+              expect(options.env).not.toHaveProperty('TRACEPARENT');
+              expect(options.env).not.toHaveProperty('TRACESTATE');
+              expect(options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe('200');
+            } finally {
+              propagation.disable();
+              delete process.env.TRACEPARENT;
+              delete process.env.TRACESTATE;
+            }
+          });
+
+          it('keeps them when there is nothing to inject, as the CLI would inherit them', async () => {
+            process.env.TRACEPARENT = '00-inherited-01';
+            try {
+              const options = await optionsFor({ max_tokens: 200 }, path);
+              expect(options.env.TRACEPARENT).toBe('00-inherited-01');
+            } finally {
+              delete process.env.TRACEPARENT;
+            }
+          });
+        });
+      });
+    }
   });
 
   // ── 1.3 Tool wiring ─────────────────────────────────────────────────────────
@@ -402,8 +701,9 @@ describe('createClaudeAgentsHandler', () => {
   // The CLI's own instrumentation emits span names outside the semantic conventions
   // (`claude_code.llm_request`, `claude_code.tool`, `claude_code.tool.blocked_on_user`), so
   // enabling it would make this handler's traces read differently from the other five and from
-  // any non-LaunchDarkly OTel backend. `env` must also stay absent entirely, so the child keeps
-  // the SDK's own inheritance instead of a bag assembled here.
+  // any non-LaunchDarkly OTel backend. Without a config `max_tokens`, `env` must also stay absent
+  // entirely, so the child keeps the SDK's own inheritance instead of a bag assembled here. With
+  // one, `env` is `process.env` plus CLAUDE_CODE_MAX_OUTPUT_TOKENS only.
   it('never enables the CLI own telemetry exporter', async () => {
     mockQuery.mockImplementation(makeResultMessage('ok', { input_tokens: 1, output_tokens: 1 }));
     await createClaudeAgentsHandler()(baseConfig as any, 'q');
@@ -462,6 +762,8 @@ describe('createClaudeAgentsHandler', () => {
       'feature_flag.key': 'test-config',
       'feature_flag.provider.name': 'LaunchDarkly',
       'feature_flag.set.id': 'env-abc',
+      'feature_flag.result.variant': 'variation-a',
+      'feature_flag.result.value': JSON.stringify('variation-a'),
     });
     expect(mockSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.operation.type', 'gen_ai');
     expect(mockSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.config.key', 'test-config');
@@ -545,15 +847,62 @@ describe('createClaudeAgentsHandler', () => {
     expect(toolSpan?.end).toHaveBeenCalledOnce();
   });
 
-  it('emits no content at all by default', async () => {
-    mockQuery.mockImplementation(makeResultMessage('done'));
-    await createClaudeAgentsHandler()(baseConfig as any, 'question');
+  describe('content capture resolves at run time', () => {
+    // `configure` is process-wide; shutdown() restores the built-in default and clears its lock.
+    afterEach(() => shutdown());
 
-    // Conversation content is PII, so a caller has to ask for it. Asserting on the recorded
-    // arguments rather than on specific keys catches a new content attribute added without a gate.
-    const written = JSON.stringify(mockSpan.setAttribute.mock.calls);
-    expect(written).not.toContain('question');
-    expect(mockSpan.addEvent).not.toHaveBeenCalledWith('gen_ai.content.prompt', expect.anything());
+    const run = async (handler: ProviderHandler = createClaudeAgentsHandler()) => {
+      mockQuery.mockImplementation(makeResultMessage('done'));
+      await handler(baseConfig as any, 'question');
+      return JSON.stringify(mockSpan.setAttribute.mock.calls);
+    };
+
+    it('captures content when nothing sets it', async () => {
+      expect(await run()).toContain('question');
+    });
+
+    it('captures nothing with an explicit false', async () => {
+      expect(await run(createClaudeAgentsHandler({ captureContent: false }))).not.toContain('question');
+    });
+
+    it('captures nothing when configure turns the default off', async () => {
+      configure({ options: { captureContent: false } });
+      expect(await run()).not.toContain('question');
+    });
+
+    it('reads configure when the handler runs, not when it is built', async () => {
+      const handler = createClaudeAgentsHandler();
+      configure({ options: { captureContent: false } });
+      expect(await run(handler)).not.toContain('question');
+    });
+
+    it('captures content with an explicit true when configure turns the default off', async () => {
+      configure({ options: { captureContent: false } });
+      expect(await run(createClaudeAgentsHandler({ captureContent: true }))).toContain('question');
+    });
+
+    /** The handler `claudeAgents` built for its `config()` call. */
+    const wrapperHandler = async (options: { captureContent?: boolean }): Promise<ProviderHandler> => {
+      const { claudeAgents } = await import('../handler.js');
+      const { configInternal } = await import('@launchdarkly/ai-server');
+      await claudeAgents('flag', 'hello', { kind: 'user', key: 'u' }, options);
+      return vi.mocked(configInternal).mock.calls.at(-1)?.[0].handler as ProviderHandler;
+    };
+
+    it('lets an explicit false on claudeAgents beat a configured true', async () => {
+      configure({ options: { captureContent: true } });
+      const handler = await wrapperHandler({ captureContent: false });
+      expect(handler.captureContent).toBe(false);
+      expect(await run(handler)).not.toContain('question');
+    });
+
+    it('forwards an omitted claudeAgents option as unset, so it follows configure', async () => {
+      const handler = await wrapperHandler({});
+      expect(handler.captureContent).toBe(true);
+      configure({ options: { captureContent: false } });
+      expect(handler.captureContent).toBe(false);
+      expect(await run(handler)).not.toContain('question');
+    });
   });
 
   it('puts prompt and completion on span attributes when capture is enabled', async () => {
@@ -758,7 +1107,7 @@ describe('createClaudeAgentsHandler', () => {
     expect(mockSpan.setStatus).toHaveBeenCalledWith(expect.objectContaining({ code: SpanStatusCode.ERROR }));
   });
 
-  // ── History (§1.11 — structured query prompt, not system-prompt text) ────────
+  // ── History (structured query prompt, not system-prompt text) ────────────────
 
   const sampleHistory = [
     { role: 'user' as const, content: 'What is feature flagging?' },
@@ -958,6 +1307,15 @@ describe('buildToolMCP', () => {
     await expect(execute({ query: 'x' })).rejects.toThrow(/search/i);
   });
 
+  it('does not call a NativeTool, which offline evaluations pass through unwrapped', async () => {
+    const configTools = {
+      search: { name: 'search', type: 'function' as const, parameters: { type: 'object', properties: {} } },
+    };
+    await buildToolMCP(configTools, { search: new NativeTool(Symbol('search'), 'WebSearch') });
+    const execute = mockTool.mock.calls[0][3] as (...args: unknown[]) => Promise<unknown>;
+    await expect(execute({ query: 'x' })).rejects.toThrow('No handler registered for tool "search"');
+  });
+
   // T1: multiple tools
   it('registers all tools when config.tools has multiple entries', async () => {
     const configTools = {
@@ -1029,9 +1387,161 @@ describe('streaming additional coverage', () => {
   });
 });
 
-// ── §1.9 outputFormat — best-effort (system prompt injection) ─────────────────
+// ── Host options and the built-in tool set ──────────────────────────────────────
 
-describe('createClaudeAgentsHandler — outputFormat (§1.9)', () => {
+describe('createClaudeAgentsHandler — host options and built-in tool set', () => {
+  type Path = 'invoke' | 'stream';
+  const PATHS: Path[] = ['invoke', 'stream'];
+
+  /** Runs one invoke or stream through `handler` and returns the options `query()` received. */
+  async function queryOptions(
+    handler: ReturnType<typeof createClaudeAgentsHandler>,
+    path: Path,
+    config: Record<string, unknown> = baseConfig,
+    toolHandlers: Record<string, unknown> = {},
+  ): Promise<Record<string, unknown>> {
+    mockQuery.mockImplementation(makeResultMessage());
+    if (path === 'invoke') {
+      await handler(config as any, 'q', toolHandlers as any, {});
+    } else {
+      for await (const _ of handler.stream?.(config as any, 'q', toolHandlers as any, {}) ?? []) {
+        // drain
+      }
+    }
+    return mockQuery.mock.calls.at(-1)?.[0].options;
+  }
+
+  const nativeStub = (toolName: string) => {
+    const stub = () => {};
+    (stub as any)[NATIVE_TOOL_KEY] = new NativeTool(Symbol(toolName), toolName);
+    return stub;
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockChildSpans.length = 0;
+    for (const key of Object.keys(mockSpan)) {
+      (mockSpan as any)[key].mockReset?.();
+    }
+  });
+
+  describe.each(PATHS)('%s', (path) => {
+    it('forwards cwd and settingSources to query()', async () => {
+      const handler = createClaudeAgentsHandler({ cwd: '/srv/app', settingSources: ['project'] });
+      const options = await queryOptions(handler, path);
+      expect(options.cwd).toBe('/srv/app');
+      expect(options.settingSources).toEqual(['project']);
+    });
+
+    it('sends settingSources: [] and no cwd when neither option is given', async () => {
+      const options = await queryOptions(createClaudeAgentsHandler(), path);
+      expect(Object.hasOwn(options, 'cwd')).toBe(false);
+      expect(options.settingSources).toEqual([]);
+    });
+
+    it('loads host settings only when the application opts in', async () => {
+      const all = ['user', 'project', 'local'] as const;
+      const options = await queryOptions(createClaudeAgentsHandler({ settingSources: [...all] }), path);
+      expect(options.settingSources).toEqual([...all]);
+    });
+
+    it('forwards settingSources: [] as an empty list', async () => {
+      const options = await queryOptions(createClaudeAgentsHandler({ settingSources: [] }), path);
+      expect(Object.hasOwn(options, 'settingSources')).toBe(true);
+      expect(options.settingSources).toEqual([]);
+    });
+
+    it('claudeAgents sends settingSources: [] unless given, and forwards the host options to the handler', async () => {
+      const { claudeAgents } = await import('../handler.js');
+      const { configInternal } = await import('@launchdarkly/ai-server');
+      const ctx = { kind: 'user' as const, key: 'u' };
+      const lastHandler = () =>
+        vi.mocked(configInternal).mock.calls.at(-1)?.[0].handler as ReturnType<typeof createClaudeAgentsHandler>;
+
+      await claudeAgents('flag', 'q', ctx);
+      const defaults = await queryOptions(lastHandler(), path);
+      expect(Object.hasOwn(defaults, 'cwd')).toBe(false);
+      expect(defaults.settingSources).toEqual([]);
+
+      await claudeAgents('flag', 'q', ctx, { cwd: '/srv/app', settingSources: ['user'] });
+      // Handler options, so they configure the handler and are not passed on to `config()`.
+      const args = vi.mocked(configInternal).mock.calls.at(-1)?.[0];
+      expect(args).not.toHaveProperty('cwd');
+      expect(args).not.toHaveProperty('settingSources');
+      const given = await queryOptions(lastHandler(), path);
+      expect(given.cwd).toBe('/srv/app');
+      expect(given.settingSources).toEqual(['user']);
+    });
+
+    it('lets no config set or override a host option', async () => {
+      const config = {
+        ...baseConfig,
+        model: {
+          name: 'claude-opus-4-5',
+          parameters: {
+            cwd: '/from-config',
+            setting_sources: ['user'],
+            settingSources: ['user'],
+            plugins: [{ type: 'local', path: '/from-config' }],
+            skills: 'all',
+          },
+        },
+      };
+      const fromConfig = await queryOptions(createClaudeAgentsHandler(), path, config);
+      for (const key of ['cwd', 'plugins', 'skills']) {
+        expect(fromConfig[key]).toBeUndefined();
+      }
+      // The handler's own default, not the config's `['user']`.
+      expect(fromConfig.settingSources).toEqual([]);
+      const overridden = await queryOptions(createClaudeAgentsHandler({ cwd: '/srv/app' }), path, config);
+      expect(overridden.cwd).toBe('/srv/app');
+    });
+
+    it('sends tools: [] when the config has no tools', async () => {
+      const options = await queryOptions(createClaudeAgentsHandler(), path);
+      expect(Object.hasOwn(options, 'tools')).toBe(true);
+      expect(options.tools).toEqual([]);
+    });
+
+    it('sends tools: [] with only user-defined tools, which stay allowed through MCP', async () => {
+      const config = {
+        ...baseConfig,
+        tools: { search: { name: 'search', type: 'function', parameters: { type: 'object', properties: {} } } },
+      };
+      const options = await queryOptions(createClaudeAgentsHandler(), path, config, { search: vi.fn() });
+      expect(options.tools).toEqual([]);
+      expect(options.allowedTools).toContain('mcp__tool-mcp__search');
+    });
+
+    it('sends exactly the provider names of the native tools', async () => {
+      const nativeConfig = {
+        ...baseConfig,
+        tools: {
+          read: { name: 'read', type: 'function', parameters: {} },
+          bash: { name: 'bash', type: 'function', parameters: {} },
+        },
+      };
+      const options = await queryOptions(createClaudeAgentsHandler(), path, nativeConfig, {
+        read: nativeStub('Read'),
+        bash: nativeStub('Bash'),
+      });
+      expect([...(options.tools as string[])].sort()).toEqual(['Bash', 'Read']);
+    });
+
+    it('does not send a registered native tool that the config does not attach', async () => {
+      const config = { ...baseConfig, tools: { read: { name: 'read', type: 'function', parameters: {} } } };
+      const options = await queryOptions(createClaudeAgentsHandler(), path, config, {
+        read: nativeStub('Read'),
+        bash: nativeStub('Bash'),
+      });
+      expect(options.tools).toEqual(['Read']);
+    });
+  });
+});
+
+// ── outputFormat — best-effort (system prompt injection) ──────────────────────
+
+describe('createClaudeAgentsHandler — outputFormat', () => {
   const outputFormat = { type: 'object', properties: { result: { type: 'string' } } };
 
   beforeEach(() => {

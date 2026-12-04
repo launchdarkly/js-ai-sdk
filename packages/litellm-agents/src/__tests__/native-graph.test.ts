@@ -56,8 +56,9 @@ vi.mock('@launchdarkly/ai-server', async (importOriginal) => ({
   getClient: () => ({ track: mockTrack }),
 }));
 
-import type { GraphDefinition, GraphNode } from '@launchdarkly/ai-server';
+import { type GraphDefinition, type GraphNode, NATIVE_TOOL_KEY, NativeTool } from '@launchdarkly/ai-server';
 import { toLiteLLMAgents } from '../native-graph.js';
+import { expectNoNeverForwardedValue, NEVER_FORWARDED_PARAMETERS } from './never-forwarded.js';
 
 function node(key: string, model: string, children: string[] = [], withTool = false) {
   return {
@@ -135,6 +136,19 @@ describe('toLiteLLMAgents', () => {
     expect(JSON.stringify(modelArgs)).not.toContain('gpt-');
   });
 
+  it("prepends each Bedrock node's cross-region prefix to its model id", async () => {
+    const definition = graphDefinition();
+    const root = definition.root as unknown as ReturnType<typeof node>;
+    Object.assign(root.config, {
+      model: { name: 'bedrock/anthropic.claude-opus-5-5', region: 'global' },
+      provider: { name: 'Bedrock' },
+    });
+    const client = { marker: 'proxy' };
+    await toLiteLLMAgents(Promise.resolve(definition), { client: client as never }).invoke('q');
+    expect(modelArgs).toContainEqual([client, 'bedrock/global.anthropic.claude-opus-5-5']);
+    expect(modelArgs).toContainEqual([client, 'gemini/leaf-alias']);
+  });
+
   it('uses one proxy-configured client and never constructs a default OpenAI path', async () => {
     await toLiteLLMAgents(Promise.resolve(graphDefinition()), {
       apiKey: 'proxy-key',
@@ -169,6 +183,58 @@ describe('toLiteLLMAgents', () => {
     );
   });
 
+  // The cross-SDK LiteLLM Agents list: a native adapter uses the
+  // same list as the handler.
+  it("forwards exactly the LiteLLM Agents keys from each node's model.parameters", async () => {
+    const definition = graphDefinition();
+    const parameters = {
+      frequency_penalty: 0.1,
+      max_tokens: 256,
+      max_turns: 4,
+      parallel_tool_calls: false,
+      presence_penalty: 0.2,
+      reasoning: { effort: 'low', summary: 'auto' },
+      temperature: 0.4,
+      text: { verbosity: 'high' },
+      tool_choice: 'auto',
+      top_p: 0.9,
+      verbosity: 'low',
+      store: true,
+      made_up_key: 1,
+    };
+    (definition.root!.config.model as any).parameters = parameters;
+    (definition.getNode('leaf')!.config.model as any).parameters = { ...parameters, max_turns: 9 };
+    await toLiteLLMAgents(Promise.resolve(definition), { client: {} as never }).invoke('q');
+    const expected = {
+      frequencyPenalty: 0.1,
+      maxTokens: 256,
+      parallelToolCalls: false,
+      presencePenalty: 0.2,
+      reasoning: { effort: 'low' },
+      temperature: 0.4,
+      text: { verbosity: 'high' },
+      toolChoice: 'auto',
+      topP: 0.9,
+    };
+    expect(agentArgs.map((args) => args.modelSettings)).toEqual([expected, expected]);
+    // One run drives the whole graph, so only the root's turn limit applies.
+    expect(mockRun.mock.calls[0][2]).toEqual({ maxTurns: 4 });
+  });
+
+  it('never forwards a key from any never-forward category from any node', async () => {
+    const definition = graphDefinition();
+    (definition.root!.config.model as any).parameters = { ...NEVER_FORWARDED_PARAMETERS, temperature: 0.3 };
+    (definition.getNode('leaf')!.config.model as any).parameters = NEVER_FORWARDED_PARAMETERS;
+    await toLiteLLMAgents(Promise.resolve(definition), { client: {} as never }).invoke('q');
+    expect(agentArgs.map((args) => args.modelSettings)).toEqual([{}, { temperature: 0.3 }]);
+    for (const args of agentArgs) {
+      // The adapter sets `instructions` itself; the deep check proves it does not carry the config's value.
+      expectNoNeverForwardedValue(args, ['instructions']);
+    }
+    for (const args of modelArgs) expectNoNeverForwardedValue(args);
+    expect(mockRun.mock.calls[0]).toHaveLength(2);
+  });
+
   it('converts node tools with the supplied local handlers', async () => {
     const search = vi.fn().mockResolvedValue('found');
     await toLiteLLMAgents(Promise.resolve(graphDefinition()), {
@@ -177,6 +243,55 @@ describe('toLiteLLMAgents', () => {
     }).invoke('q');
     expect(mockTool).toHaveBeenCalledWith(expect.objectContaining({ name: 'search', errorFunction: null }));
     await expect(mockTool.mock.results[0].value.execute({ query: 'x' })).resolves.toBe('found');
+  });
+
+  it('never registers a NativeTool as a node tool, and warns once per tool key', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const native = new NativeTool(Symbol('web'), 'web_search');
+    // The tracking stub core's wrapToolHandlers makes from a NativeTool.
+    const stub = Object.assign(() => undefined, { [NATIVE_TOOL_KEY]: native });
+    const graph = () => {
+      const g = graphDefinition();
+      (g.root as any).config.tools = {
+        ...(g.root as any).config.tools,
+        fetch: { name: 'fetch', type: 'function', parameters: { type: 'object' } },
+      };
+      return g;
+    };
+    await toLiteLLMAgents(Promise.resolve(graph()), {
+      client: {} as never,
+      toolHandlers: { fetch: vi.fn(), search: stub },
+    }).invoke('q');
+    await toLiteLLMAgents(Promise.resolve(graph()), {
+      client: {} as never,
+      toolHandlers: { fetch: vi.fn(), search: native },
+    }).invoke('q');
+    expect(mockTool.mock.calls.map(([options]: any[]) => options.name)).toEqual(['fetch', 'fetch']);
+    expect(warn.mock.calls.filter(([message]) => String(message).includes('"search"'))).toHaveLength(1);
+    warn.mockRestore();
+  });
+
+  it('never gives the SDK a registered tool the node does not attach', async () => {
+    const definition = graphDefinition();
+    (definition.root as any).config.tools = {
+      safe: { name: 'safe', type: 'function', parameters: { type: 'object' } },
+    };
+    const privileged = vi.fn();
+    await toLiteLLMAgents(Promise.resolve(definition), {
+      client: {} as never,
+      toolHandlers: { safe: vi.fn(), privileged },
+    }).invoke('q');
+    expect(agentArgs.flatMap((args) => ((args.tools ?? []) as any[]).map((t) => t.name))).toEqual(['safe']);
+    expect(privileged).not.toHaveBeenCalled();
+  });
+
+  it('never gives the SDK a node tool whose name is only an inherited object property', async () => {
+    const definition = graphDefinition();
+    (definition.root as any).config.tools = {
+      constructor: { name: 'constructor', type: 'function', parameters: { type: 'object' } },
+    };
+    await toLiteLLMAgents(Promise.resolve(definition), { client: {} as never, toolHandlers: {} }).invoke('q');
+    expect(agentArgs.flatMap((args) => ((args.tools ?? []) as any[]).map((t) => t.name))).not.toContain('constructor');
   });
 
   it('forwards structured history to the root run', async () => {

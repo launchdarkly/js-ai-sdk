@@ -17,8 +17,16 @@ import {
 } from '@launchdarkly/ai-server';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import { z } from 'zod';
-import { assertRunSucceeded, buildPrompt, buildQueryPrompt, buildToolMCP, partitionTools } from './handler.js';
-import { buildModelParameterQueryOptions } from './model-parameters.js';
+import {
+  assertRunSucceeded,
+  buildPrompt,
+  buildQueryPrompt,
+  buildToolMCP,
+  type ClaudeAgentsHostOptions,
+  hostQueryOptions,
+  partitionTools,
+} from './handler.js';
+import { buildModelParameterQueryOptions, requestModel } from './model-parameters.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
 const TOOL_MCP_NAME = 'tool-mcp';
@@ -78,6 +86,8 @@ const runQuery = async (
   graphKey: string,
   runId: string,
   childSubAgentTools: ReturnType<typeof tool>[],
+  // From `hostQueryOptions`: the application's `cwd` and `settingSources`, `[]` unless given.
+  hostOptions: Record<string, unknown>,
   // Root-only: prior conversation turns, streamed to `query()` as multimodal-native
   // input. Sub-agents are reached through tool calls and never receive `history`.
   history?: Message[],
@@ -118,12 +128,14 @@ const runQuery = async (
       // The node's allowlisted model.parameters (maxTurns, thinking, effort, ...), spread first so
       // every handler-owned option below wins.
       ...buildModelParameterQueryOptions(node.config.model.parameters),
-      model: node.config.model.name,
+      model: requestModel(node.config),
       tools: nativeToolNames.length > 0 ? nativeToolNames : [],
       allowedTools: allAllowedTools.length > 0 ? allAllowedTools : undefined,
       mcpServers: Object.keys(mcpServers).length > 0 ? mcpServers : undefined,
       hooks,
       ...(systemPrompt ? { systemPrompt } : {}),
+      // Trusted application options, after `model.parameters` so a node config can't override them.
+      ...hostOptions,
     },
   })) {
     // On `type`, not `'result' in message`: an error-subtype result has no `result` field, so that
@@ -173,11 +185,13 @@ export const toClaudeAgents = (
     toolHandlers?: Record<string, ToolHandlerFn | NativeTool>;
     /** LaunchDarkly context used for tracking events. Required for LD telemetry. */
     context?: LDContext;
-  },
+  } & ClaudeAgentsHostOptions,
 ): {
   invoke: (input?: string, variables?: Record<string, unknown>, history?: Message[]) => Promise<ProviderGraphResponse>;
 } => {
   reportUsage('claude-agents.toClaudeAgents', LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
+  // Sent to every Anthropic node's `query()`, root and sub-agents alike.
+  const hostOptions = hostQueryOptions(opts ?? {});
   const invoke = async (
     input = '',
     variables: Record<string, unknown> = {},
@@ -226,6 +240,7 @@ export const toClaudeAgents = (
               def.key,
               runId,
               childSubAgentTools,
+              hostOptions,
               nodeHistory,
             );
           }

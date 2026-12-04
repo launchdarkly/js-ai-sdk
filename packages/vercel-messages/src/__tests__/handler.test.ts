@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const aiMocks = vi.hoisted(() => ({
   generateText: vi.fn(),
@@ -65,6 +65,7 @@ vi.mock('@opentelemetry/api', async (importOriginal) => {
   };
 });
 
+import { configure, NATIVE_TOOL_KEY, NativeTool, type ProviderHandler, shutdown } from '@launchdarkly/ai-server';
 import { createVercelMessagesHandler, vercelMessages } from '../handler.js';
 
 const baseConfig = {
@@ -96,6 +97,40 @@ describe('createVercelMessagesHandler', () => {
     spanMocks.children.length = 0;
     aiMocks.generateText.mockResolvedValue(generation());
     serverMocks.config.mockReturnValue({ invoke: vi.fn().mockResolvedValue({ response: 'ok', usage: {} }) });
+  });
+
+  describe('content capture resolves at run time', () => {
+    // `configure` is process-wide; shutdown() restores the built-in default and clears its lock.
+    afterEach(() => shutdown());
+
+    const run = async (handler: ProviderHandler = createVercelMessagesHandler()) => {
+      await handler(baseConfig as any, 'question');
+      return JSON.stringify(spanMocks.root.setAttribute.mock.calls);
+    };
+
+    it('captures content when nothing sets it', async () => {
+      expect(await run()).toContain('question');
+    });
+
+    it('captures nothing with an explicit false', async () => {
+      expect(await run(createVercelMessagesHandler({ captureContent: false }))).not.toContain('question');
+    });
+
+    it('captures nothing when configure turns the default off', async () => {
+      configure({ options: { captureContent: false } });
+      expect(await run()).not.toContain('question');
+    });
+
+    it('reads configure when the handler runs, not when it is built', async () => {
+      const handler = createVercelMessagesHandler();
+      configure({ options: { captureContent: false } });
+      expect(await run(handler)).not.toContain('question');
+    });
+
+    it('captures content with an explicit true when configure turns the default off', async () => {
+      configure({ options: { captureContent: false } });
+      expect(await run(createVercelMessagesHandler({ captureContent: true }))).toContain('question');
+    });
   });
 
   it('advertises wildcard messages metadata', () => {
@@ -348,6 +383,29 @@ describe('createVercelMessagesHandler', () => {
     expect(content[2]).toEqual({ type: 'file', data: new URL('https://example.com/image.png'), mediaType: 'image' });
   });
 
+  it('never sends a NativeTool as a function tool, and warns once per tool key', async () => {
+    aiMocks.generateText.mockResolvedValue(generation('ok'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const native = new NativeTool(Symbol('web'), 'web_search');
+    // The tracking stub core's wrapToolHandlers makes from a NativeTool.
+    const stub = Object.assign(() => undefined, { [NATIVE_TOOL_KEY]: native });
+    const config = {
+      ...baseConfig,
+      tools: {
+        search: { name: 'search', type: 'function' as const, parameters: { type: 'object' } },
+        'native-web': { name: 'native-web', type: 'function' as const, parameters: { type: 'object' } },
+      },
+    };
+    const handler = createVercelMessagesHandler();
+    await handler(config as any, 'q', { search: vi.fn(), 'native-web': stub } as any);
+    await handler(config as any, 'q', { search: vi.fn(), 'native-web': native } as any);
+    expect(aiMocks.generateText.mock.calls.slice(-2).flatMap(([request]: any[]) => Object.keys(request.tools))).toEqual(
+      ['search', 'search'],
+    );
+    expect(warn.mock.calls.filter(([message]) => String(message).includes('"native-web"'))).toHaveLength(1);
+    warn.mockRestore();
+  });
+
   it('offers only tools with callable handlers and preserves JSON Schema', async () => {
     const execute = vi.fn().mockResolvedValue('sunny');
     const config = {
@@ -379,6 +437,40 @@ describe('createVercelMessagesHandler', () => {
     expect(aiMocks.jsonSchema).toHaveBeenCalledWith(config.tools.weather.parameters);
     expect(execute).toHaveBeenCalledWith({ city: 'Oakland' });
     expect(request.stopWhen).toEqual({ type: 'step-count', steps: 10 });
+  });
+
+  it.each([
+    'invoke',
+    'stream',
+  ])('never gives the SDK a registered handler the config does not attach (%s)', async (path) => {
+    aiMocks.generateText.mockResolvedValue(generation('ok'));
+    aiMocks.streamText.mockReturnValue({
+      textStream: (async function* () {
+        yield 'ok';
+      })(),
+      usage: Promise.resolve({ inputTokens: 1, outputTokens: 1, totalTokens: 2 }),
+    });
+    const config = { ...baseConfig, tools: { safe: { name: 'safe', type: 'function', parameters: {} } } };
+    const handlers = { safe: vi.fn(), privileged: vi.fn() };
+    const handler = createVercelMessagesHandler();
+    if (path === 'invoke') {
+      await handler(config as any, 'q', handlers);
+    } else {
+      await collect(handler.stream?.(config as any, 'q', handlers, {}) as AsyncIterable<any>);
+    }
+    const request = (path === 'invoke' ? aiMocks.generateText : aiMocks.streamText).mock.calls[0][0];
+    expect(Object.keys(request.tools)).toEqual(['safe']);
+    expect(handlers.privileged).not.toHaveBeenCalled();
+  });
+
+  it('never offers a tool whose name is only an inherited object property', async () => {
+    aiMocks.generateText.mockResolvedValue(generation('ok'));
+    const config = {
+      ...baseConfig,
+      tools: { constructor: { name: 'constructor', type: 'function', parameters: { type: 'object' } } },
+    };
+    await createVercelMessagesHandler()(config as any, 'q', {});
+    expect(Object.keys(aiMocks.generateText.mock.calls[0][0].tools ?? {})).not.toContain('constructor');
   });
 
   it('uses Output.object for blocking structured output and serializes the result', async () => {
@@ -528,6 +620,24 @@ describe('createVercelMessagesHandler', () => {
     expect(aiMocks.generateText.mock.calls[0][0]).not.toHaveProperty('experimental_telemetry');
   });
 
+  it.each([
+    ['Bedrock', 'aws.bedrock'],
+    ['bedrock', 'aws.bedrock'],
+    ['Azure', 'azure'],
+  ] as const)('writes provider %s as %s on both keys of the root and chat spans', async (providerName, expected) => {
+    const cfg = {
+      ...baseConfig,
+      model: { ...baseConfig.model, name: 'anthropic/claude-sonnet-4' },
+      provider: { name: providerName },
+    };
+    await createVercelMessagesHandler()(cfg as any, 'q');
+    const chat = spanMocks.children.find(({ name }) => name === `chat ${cfg.model.name}`)?.span;
+    for (const span of [spanMocks.root, chat]) {
+      expect(span?.setAttribute).toHaveBeenCalledWith('gen_ai.provider.name', expected);
+      expect(span?.setAttribute).toHaveBeenCalledWith('gen_ai.system', expected);
+    }
+  });
+
   it('pre-wires the convenience function through config()', async () => {
     const invoke = vi.fn().mockResolvedValue({ response: 'ok', usage: {} });
     serverMocks.config.mockReturnValue({ invoke });
@@ -540,5 +650,113 @@ describe('createVercelMessagesHandler', () => {
       }),
     );
     expect(invoke).toHaveBeenCalledWith('hello', context, undefined);
+  });
+});
+
+// `maxRetries` is a per-call AI SDK setting, so it is asserted on the `generateText` / `streamText`
+// request rather than on a client.
+describe('createVercelMessagesHandler — maxRetries', () => {
+  const streamResult = () => ({
+    textStream: (async function* () {
+      yield 'ok';
+    })(),
+    usage: Promise.resolve({ inputTokens: 1, outputTokens: 1, totalTokens: 2 }),
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    aiMocks.generateText.mockResolvedValue(generation());
+    aiMocks.streamText.mockImplementation(streamResult);
+  });
+
+  it('passes the value to generateText and streamText', async () => {
+    const handler = createVercelMessagesHandler({ maxRetries: 7 });
+    await handler(baseConfig as any, 'q');
+    await collect(handler.stream?.(baseConfig as any, 'q', {}, {}) as AsyncIterable<any>);
+    expect(aiMocks.generateText.mock.calls[0][0].maxRetries).toBe(7);
+    expect(aiMocks.streamText.mock.calls[0][0].maxRetries).toBe(7);
+  });
+
+  it('keeps the AI SDK default when omitted', async () => {
+    const handler = createVercelMessagesHandler();
+    await handler(baseConfig as any, 'q');
+    await collect(handler.stream?.(baseConfig as any, 'q', {}, {}) as AsyncIterable<any>);
+    expect(aiMocks.generateText.mock.calls[0][0]).not.toHaveProperty('maxRetries');
+    expect(aiMocks.streamText.mock.calls[0][0]).not.toHaveProperty('maxRetries');
+  });
+
+  it('honours an explicit 0 from the caller', async () => {
+    await createVercelMessagesHandler({ maxRetries: 0 })(baseConfig as any, 'q');
+    expect(aiMocks.generateText.mock.calls[0][0].maxRetries).toBe(0);
+  });
+
+  it('cannot be set by model.parameters', async () => {
+    const config = {
+      ...baseConfig,
+      model: { ...baseConfig.model, parameters: { max_retries: 50, maxRetries: 50 } },
+    };
+    const handler = createVercelMessagesHandler({ maxRetries: 3 });
+    await handler(config as any, 'q');
+    await collect(handler.stream?.(config as any, 'q', {}, {}) as AsyncIterable<any>);
+    expect(aiMocks.generateText.mock.calls[0][0].maxRetries).toBe(3);
+    expect(aiMocks.streamText.mock.calls[0][0].maxRetries).toBe(3);
+  });
+
+  it('applies to a caller-supplied model, and to the call that runs the tool loop', async () => {
+    const model = { modelId: 'mine' } as any;
+    const config = {
+      ...baseConfig,
+      tools: {
+        weather: { name: 'weather', type: 'function', parameters: { type: 'object' } },
+      },
+    };
+    await createVercelMessagesHandler({ model, maxRetries: 7 })(config as any, 'q', {
+      weather: vi.fn().mockResolvedValue('sunny'),
+    });
+    const request = aiMocks.generateText.mock.calls[0][0];
+    expect(request.model).toBe(model);
+    // The AI SDK runs every tool-loop step inside this one call, and applies maxRetries to each.
+    expect(request.stopWhen).toEqual({ type: 'step-count', steps: 10 });
+    expect(request.maxRetries).toBe(7);
+  });
+
+  it('applies to the streamed call that runs the tool loop', async () => {
+    const config = {
+      ...baseConfig,
+      tools: {
+        weather: { name: 'weather', type: 'function', parameters: { type: 'object' } },
+      },
+    };
+    const handler = createVercelMessagesHandler({ maxRetries: 7 });
+    await collect(
+      handler.stream?.(config as any, 'q', { weather: vi.fn().mockResolvedValue('sunny') }, {}) as AsyncIterable<any>,
+    );
+    const request = aiMocks.streamText.mock.calls[0][0];
+    // As with generateText, every tool-loop step runs inside this one call.
+    expect(request.stopWhen).toEqual({ type: 'step-count', steps: 10 });
+    expect(request.maxRetries).toBe(7);
+  });
+
+  it.each([
+    null,
+    true,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    '3',
+    -1,
+  ])('refuses %s at construction, naming the option', async (value) => {
+    expect(() => createVercelMessagesHandler({ maxRetries: value as never })).toThrow(/maxRetries/);
+    expect(aiMocks.generateText).not.toHaveBeenCalled();
+  });
+
+  it('is forwarded by the convenience export and not passed to config()', async () => {
+    const invoke = vi.fn().mockResolvedValue({ response: 'ok', usage: {} });
+    serverMocks.config.mockReturnValue({ invoke });
+    await vercelMessages('my-flag', 'hello', { kind: 'user', key: 'u' }, { maxRetries: 6 });
+    const args = serverMocks.config.mock.calls[0][0];
+    expect(args).not.toHaveProperty('maxRetries');
+    await args.handler(baseConfig, 'q');
+    expect(aiMocks.generateText.mock.calls[0][0].maxRetries).toBe(6);
   });
 });

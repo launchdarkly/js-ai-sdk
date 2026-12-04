@@ -108,8 +108,6 @@ vi.mock('@opentelemetry/api', () => ({
   },
 }));
 
-vi.mock('dotenv/config', () => ({}));
-
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function makeMockClient() {
@@ -235,7 +233,7 @@ describe('lifecycle', () => {
       delete process.env.LD_BASE_URI;
     });
 
-    it('stamps highlight.project_id resource attribute with the resolved SDK key', async () => {
+    it('stamps launchdarkly.project_id resource attribute with the resolved SDK key', async () => {
       const mockClient = makeMockClient();
       mockLdInit.mockReturnValue(mockClient);
       process.env.LD_SDK_KEY = 'sdk-test-key';
@@ -244,8 +242,11 @@ describe('lifecycle', () => {
       await initClient();
 
       expect(mockResourceFromAttributes).toHaveBeenCalledWith(
-        expect.objectContaining({ 'highlight.project_id': 'sdk-test-key' }),
+        expect.objectContaining({ 'launchdarkly.project_id': 'sdk-test-key' }),
       );
+      for (const [attributes] of mockResourceFromAttributes.mock.calls) {
+        expect(attributes).not.toHaveProperty(['highlight.project_id']);
+      }
     });
 
     it('configures GZIP compression on the OTLP exporter', async () => {
@@ -330,6 +331,21 @@ describe('lifecycle', () => {
           ['[LaunchDarkly] Ignoring unrecognized initClient option(s): sdkkey'],
           ['[LaunchDarkly] Ignoring unrecognized initClient option(s): alpha, zeta'],
         ]);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('treats captureContent as an unrecognized option that does not set the default', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const { initClient } = await import('../lifecycle.js');
+        const { effectiveCaptureContent } = await import('../sdk-options.js');
+        await initClient(makeMockClient(), { captureContent: false } as never);
+        expect(warn.mock.calls).toEqual([
+          ['[LaunchDarkly] Ignoring unrecognized initClient option(s): captureContent'],
+        ]);
+        expect(effectiveCaptureContent(undefined)).toBe(true);
       } finally {
         warn.mockRestore();
       }
@@ -506,6 +522,22 @@ describe('lifecycle', () => {
   });
 
   describe('shutdown', () => {
+    it('restores the configure defaults and clears the invocation lock, with no client', async () => {
+      const { shutdown } = await import('../lifecycle.js');
+      const { configure, effectiveCaptureContent, noteAiInvocation } = await import('../sdk-options.js');
+      configure({ options: { captureContent: false } });
+      noteAiInvocation();
+      expect(() => configure({ options: { captureContent: true } })).toThrow(/cannot change/);
+
+      const done = shutdown();
+      // Reset before any await, on the same early path as the rest of the singleton state.
+      expect(effectiveCaptureContent(undefined)).toBe(true);
+      await done;
+      configure({ options: { captureContent: false } });
+      expect(effectiveCaptureContent(undefined)).toBe(false);
+      await shutdown();
+    });
+
     it('clears the singleton so getClient throws again', async () => {
       const mockClient = makeMockClient();
       mockLdInit.mockReturnValue(mockClient);
@@ -655,6 +687,113 @@ describe('lifecycle', () => {
       expect(otel.held.trace).toBe(tracerProviders[0]);
     });
 
+    // A passed client while an attempt is in flight, in each order the attempt
+    // and the passed call's own telemetry setup can finish.
+    function deferredClient() {
+      const settle = { resolve: () => {}, reject: (_err: Error) => {} };
+      const client = { ...makeMockClient(), close: vi.fn().mockResolvedValue(undefined) };
+      client.waitForInitialization = vi.fn(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            settle.resolve = resolve;
+            settle.reject = reject;
+          }),
+      );
+      return { client, settle };
+    }
+
+    it('abandons an in-flight init that finishes while a passed client sets up telemetry', async () => {
+      // The attempt finishes before the passed call's telemetry setup does. It
+      // must still see that it was replaced, rather than adopting its client
+      // for the passed call to overwrite, leaving it open.
+      const { client: first, settle } = deferredClient();
+      mockLdInit.mockReturnValueOnce(first);
+      process.env.LD_SDK_KEY = 'test-key';
+      const byocClient = { ...makeMockClient(), close: vi.fn().mockResolvedValue(undefined) };
+
+      const { initClient, getClient } = await import('../lifecycle.js');
+      const inFlight = initClient();
+      await vi.waitFor(() => expect(first.waitForInitialization).toHaveBeenCalled());
+      const passed = initClient(byocClient);
+      settle.resolve();
+
+      await expect(inFlight).rejects.toThrow(/abandoned/);
+      await expect(passed).resolves.toBe(byocClient);
+      expect(getClient()).toBe(byocClient);
+      expect(first.close).toHaveBeenCalledOnce();
+      expect(byocClient.close).not.toHaveBeenCalled();
+    });
+
+    it('rejects an in-flight init replaced by a passed client and then shutdown()', async () => {
+      const { client: first, settle } = deferredClient();
+      mockLdInit.mockReturnValueOnce(first);
+      process.env.LD_SDK_KEY = 'test-key';
+      const byocClient = { ...makeMockClient(), close: vi.fn().mockResolvedValue(undefined) };
+
+      const { initClient, getClient, shutdown } = await import('../lifecycle.js');
+      const inFlight = initClient();
+      await vi.waitFor(() => expect(first.waitForInitialization).toHaveBeenCalled());
+      await initClient(byocClient);
+      await shutdown();
+      settle.resolve();
+
+      await expect(inFlight).rejects.toThrow(/abandoned/);
+      expect(() => getClient()).toThrow(/not initialized/i);
+      expect(first.close).toHaveBeenCalledOnce();
+      // Installed before shutdown(), so shutdown() closed it.
+      expect(byocClient.close).toHaveBeenCalledOnce();
+    });
+
+    it('rejects a passed client that shutdown() abandons during its telemetry setup', async () => {
+      const byocClient = { ...makeMockClient(), close: vi.fn().mockResolvedValue(undefined) };
+
+      const { initClient, getClient, shutdown } = await import('../lifecycle.js');
+      const passed = initClient(byocClient);
+      await shutdown();
+
+      await expect(passed).rejects.toThrow(/abandoned/);
+      expect(() => getClient()).toThrow(/not initialized/i);
+      expect(byocClient.close).not.toHaveBeenCalled();
+    });
+
+    it('rejects an in-flight init that fails after a passed client replaced it', async () => {
+      // The init error comes first, so callers get it rather than the
+      // abandonment error: still a rejection.
+      const { client: first, settle } = deferredClient();
+      mockLdInit.mockReturnValueOnce(first);
+      process.env.LD_SDK_KEY = 'test-key';
+      const byocClient = { ...makeMockClient(), close: vi.fn().mockResolvedValue(undefined) };
+
+      const { initClient, getClient } = await import('../lifecycle.js');
+      const inFlight = initClient();
+      await vi.waitFor(() => expect(first.waitForInitialization).toHaveBeenCalled());
+      const passed = initClient(byocClient);
+      settle.reject(new Error('timeout'));
+
+      await expect(inFlight).rejects.toThrow('timeout');
+      await expect(passed).resolves.toBe(byocClient);
+      expect(getClient()).toBe(byocClient);
+      expect(first.close).toHaveBeenCalledOnce();
+      expect(byocClient.close).not.toHaveBeenCalled();
+      // The failed attempt leaves its provider to the passed client.
+      expect(tracerProviders).toHaveLength(1);
+      expect(mockTracerProviderShutdown).not.toHaveBeenCalled();
+      expect(otel.held.trace).toBe(tracerProviders[0]);
+    });
+
+    it('has later calls join a passed client still setting up telemetry', async () => {
+      const byocClient = makeMockClient();
+      const other = makeMockClient();
+
+      const { initClient, getClient } = await import('../lifecycle.js');
+      const calls = [initClient(byocClient), initClient(other), initClient({ sdkKey: 'test-key' })];
+
+      for (const got of await Promise.all(calls)) expect(got).toBe(byocClient);
+      expect(getClient()).toBe(byocClient);
+      expect(mockLdInit).not.toHaveBeenCalled();
+      expect(tracerProviders).toHaveLength(1);
+    });
+
     it('is a no-op (does not throw) when called without a prior initClient', async () => {
       const { shutdown } = await import('../lifecycle.js');
       // Should not throw even though the client was never initialized.
@@ -711,8 +850,7 @@ describe('lifecycle', () => {
       });
 
       it('a throwing hook is logged and fails neither the other hooks nor client teardown', async () => {
-        // Experimental code reached from core through a hook must not break
-        // the core call.
+        // Feature cleanup reached through a hook must not break shutdown().
         const { registerShutdownHook } = await import('../shutdown-hooks.js');
         registerShutdownHook('test: throws', () => {
           throw new Error('clear exploded');
@@ -750,13 +888,15 @@ describe('lifecycle', () => {
         expect(second).toHaveBeenCalledOnce();
       });
 
-      it('loading the package root registers no Agent Skills hook', async () => {
-        // The root entry point must not import experimental code. Agent Skills
-        // registers its hook when its core module loads, so the hook's absence
-        // after loading the root shows the root never loaded that module.
+      it('loading the package root registers the Agent Skills hook and no experimental hook', async () => {
+        // Agent Skills is exported from the root, and registers its hook when
+        // its core module loads, so the root's shutdown() clears its state.
+        // The root must still not load experimental code.
         await import('../index.js');
 
-        expect([...(hooks()?.keys() ?? [])].filter((name) => !name.startsWith('test: '))).toEqual([]);
+        const names = [...(hooks()?.keys() ?? [])].filter((name) => !name.startsWith('test: '));
+        expect(names).toEqual(['Agent Skills']);
+        expect(names.filter((name) => /experimental/i.test(name))).toEqual([]);
       });
     });
   });
@@ -879,7 +1019,7 @@ describe('lifecycle', () => {
     it('tears down the provider of an init in flight at shutdown, so the next init builds its own', async () => {
       // shutdown() used to return early without a client, leaving the in-flight
       // attempt's provider registered for the next init to reuse — with the
-      // abandoned attempt's sdkKey as highlight.project_id.
+      // abandoned attempt's sdkKey as launchdarkly.project_id.
       let resolveFirst: () => void = () => {};
       const first = makeMockClient();
       first.waitForInitialization = vi.fn(
@@ -901,7 +1041,7 @@ describe('lifecycle', () => {
       expect(tracerProviders).toHaveLength(2);
       expect(otel.held.trace).toBe(tracerProviders[1]);
       expect(mockResourceFromAttributes).toHaveBeenLastCalledWith(
-        expect.objectContaining({ 'highlight.project_id': 'second-key' }),
+        expect.objectContaining({ 'launchdarkly.project_id': 'second-key' }),
       );
 
       resolveFirst();
@@ -915,7 +1055,7 @@ describe('lifecycle', () => {
       // No await before shutdown(): setupTelemetry is still awaiting its
       // imports, so there is no provider yet for shutdown to tear down. One
       // built afterwards would outlive the attempt and be reused by the next
-      // init, with the abandoned attempt's sdkKey as highlight.project_id.
+      // init, with the abandoned attempt's sdkKey as launchdarkly.project_id.
       const first = { ...makeMockClient(), close: vi.fn().mockResolvedValue(undefined) };
       mockLdInit.mockReturnValueOnce(first).mockReturnValueOnce(makeMockClient());
 
@@ -931,7 +1071,7 @@ describe('lifecycle', () => {
       expect(otel.held.trace).toBe(tracerProviders[0]);
       expect(mockResourceFromAttributes).toHaveBeenCalledOnce();
       expect(mockResourceFromAttributes).toHaveBeenCalledWith(
-        expect.objectContaining({ 'highlight.project_id': 'second-key' }),
+        expect.objectContaining({ 'launchdarkly.project_id': 'second-key' }),
       );
     });
 
@@ -976,7 +1116,7 @@ describe('lifecycle', () => {
 
     it('builds the retry its own provider, with the options the retry passed', async () => {
       // Reusing the failed attempt's provider would stamp its spans with the
-      // failed attempt's sdkKey as highlight.project_id.
+      // failed attempt's sdkKey as launchdarkly.project_id.
       const failed = makeMockClient();
       failed.waitForInitialization = vi.fn().mockRejectedValue(new Error('timeout'));
       mockLdInit.mockReturnValueOnce(failed).mockReturnValueOnce(makeMockClient());
@@ -986,7 +1126,7 @@ describe('lifecycle', () => {
       await initClient({ sdkKey: 'second-key' });
 
       expect(mockResourceFromAttributes).toHaveBeenLastCalledWith(
-        expect.objectContaining({ 'highlight.project_id': 'second-key' }),
+        expect.objectContaining({ 'launchdarkly.project_id': 'second-key' }),
       );
     });
   });
@@ -1072,9 +1212,31 @@ describe('lifecycle', () => {
       expect(result.meta?.variationKey).toBe('v1');
     });
 
+    it('does not latch configure, since it makes no AI call', async () => {
+      const mockClient = makeMockClient();
+      mockClient.variation = vi.fn().mockResolvedValue({
+        _ldMeta: { enabled: true, variationKey: 'v1', version: 1, mode: 'messages' },
+        model: { name: 'gpt-4o' },
+        provider: { name: 'OpenAI' },
+        instructions: 'You are helpful.',
+      });
+      mockLdInit.mockReturnValue(mockClient);
+      process.env.LD_SDK_KEY = 'test-key';
+
+      const { inspectConfig } = await import('../lifecycle.js');
+      const { configure, effectiveCaptureContent } = await import('../sdk-options.js');
+      configure({ options: { captureContent: true } });
+      const result = await inspectConfig('my-flag', { kind: 'user' as const, key: 'user-1' });
+
+      expect(result.enabled).toBe(true);
+      expect(mockClient.variation).toHaveBeenCalled();
+      expect(() => configure({ options: { captureContent: false } })).not.toThrow();
+      expect(effectiveCaptureContent(undefined)).toBe(false);
+    });
+
     it('does not fail on a malformed skills field', async () => {
-      // Agent Skills is experimental, so its field cannot break a core call
-      // (TESTING.md §0.3). `skillRefs` rejects it instead.
+      // A malformed skills field cannot break a config call; `skillRefs`
+      // rejects it instead.
       const mockClient = makeMockClient();
       mockClient.variation = vi.fn().mockResolvedValue({
         _ldMeta: { enabled: true, variationKey: 'v1', version: 1, mode: 'messages' },

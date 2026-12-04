@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly, so an advisory published against an unchanged lockfile still surfaces.
+  schedule:
+    - cron: '0 13 * * 1'
 
 # The `setup` job installs deps and builds @launchdarkly/ai-server (the core client),
 # then shares the compiled output with downstream jobs via the `client-dist`
@@ -19,13 +22,13 @@ jobs:
     name: Install & build core
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Enable Corepack
         run: corepack enable
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: yarn
@@ -37,7 +40,7 @@ jobs:
         run: yarn workspace @launchdarkly/ai-server build
 
       - name: Upload client build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: client-dist
           path: packages/client/dist
@@ -49,13 +52,13 @@ jobs:
     needs: setup
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Enable Corepack
         run: corepack enable
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: yarn
@@ -72,13 +75,13 @@ jobs:
     needs: setup
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Enable Corepack
         run: corepack enable
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: yarn
@@ -89,19 +92,43 @@ jobs:
       - name: Package consistency (sherif)
         run: yarn lint:pkg
 
+  # ─── Dependency audit ───────────────────────────────────────────────────────
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    # A newly published advisory shows red on PRs but does not fail the workflow; push and the weekly run still fail.
+    continue-on-error: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: yarn
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Audit runtime dependencies
+        run: make audit
+
   # ─── Type check ─────────────────────────────────────────────────────────────
   typecheck:
     name: Type check
     needs: setup
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Enable Corepack
         run: corepack enable
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: yarn
@@ -110,7 +137,7 @@ jobs:
         run: yarn install --frozen-lockfile
 
       - name: Download client build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: client-dist
           path: packages/client/dist
@@ -118,11 +145,24 @@ jobs:
       - name: Type check all packages
         run: yarn typecheck
 
-      # Fails when a public name changes in either entry point of
-      # @launchdarkly/ai-server without the checked-in report under
-      # packages/client/etc/ being updated (yarn workspace @launchdarkly/ai-server api:update).
-      - name: Check client API reports
-        run: yarn workspace @launchdarkly/ai-server api:check
+      # Fails when a public name or signature changes in any entry point
+      # without its checked-in report under packages/<package>/etc/ being
+      # updated (yarn api:update).
+      - name: Check API reports
+        run: yarn api:check
+
+      # Fails when an entry point exports a name its approved list in
+      # api-surface/ does not allow, or stops exporting an unmarked one. Runs
+      # after api:check, which guarantees the reports it reads are current.
+      - name: Test the API surface check
+        run: yarn test:api-surface
+
+      - name: Check exports against the approved API surface
+        run: yarn api:surface
+
+      # The PR and release checks themselves run in api-compatibility.yml.
+      - name: Test the API compatibility check
+        run: yarn test:api-breaking
 
   # ─── Test ───────────────────────────────────────────────────────────────────
   test:
@@ -130,13 +170,13 @@ jobs:
     needs: setup
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Enable Corepack
         run: corepack enable
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: yarn
@@ -145,7 +185,7 @@ jobs:
         run: yarn install --frozen-lockfile
 
       - name: Download client build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: client-dist
           path: packages/client/dist
@@ -166,13 +206,13 @@ jobs:
       matrix:
         node: [22, 24]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Enable Corepack
         run: corepack enable
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
           cache: yarn
@@ -189,13 +229,13 @@ jobs:
     needs: [format, lint, typecheck, test]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Enable Corepack
         run: corepack enable
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: yarn
@@ -205,3 +245,13 @@ jobs:
 
       - name: Build all packages
         run: yarn build
+
+      - name: Test the packaging check
+        run: yarn test:check-packaging
+
+      # Fails when a package imports something it does not declare, or when the
+      # packed tarballs do not install together and load through require() and
+      # import() in an empty project. The workspace tests cannot catch either,
+      # because the workspace installs every package's dependencies at once.
+      - name: Check the packed packages install and load
+        run: yarn check:packaging
