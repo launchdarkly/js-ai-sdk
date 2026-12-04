@@ -325,6 +325,11 @@ describe('toSemconvFinishReason', () => {
     ['tool_calls', 'tool_calls'],
     ['content_filter', 'content_filter'],
     ['function_call', 'tool_calls'],
+    // Gemini FinishReason filter family
+    ['SAFETY', 'content_filter'],
+    ['recitation', 'content_filter'],
+    ['PROHIBITED_CONTENT', 'content_filter'],
+    ['spii', 'content_filter'],
     // Case-insensitively, so a provider that shouts its enum is still mapped.
     ['END_TURN', 'stop'],
     ['Tool_Use', 'tool_calls'],
