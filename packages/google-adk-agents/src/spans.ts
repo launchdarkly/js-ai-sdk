@@ -13,6 +13,7 @@ import {
   setLdSpanAttributes,
   setModelIdentityAttributes,
   setUsageSpanAttributes,
+  toSemconvFinishReason,
 } from '@launchdarkly/ai-server';
 import { type Context, context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
 
@@ -71,12 +72,25 @@ export function succeedSpan(span: Span | undefined): void {
   span.end();
 }
 
-export function finishModelSpan(span: Span | undefined, config: AiConfigRep, usage: SpanUsage): void {
+export function finishModelSpan(
+  span: Span | undefined,
+  config: AiConfigRep,
+  usage: SpanUsage,
+  finishReason?: string,
+): void {
   if (!span) return;
   span.setAttribute('gen_ai.response.model', modelName(config));
   setUsageSpanAttributes(span, usage);
+  if (finishReason) span.setAttribute('gen_ai.response.finish_reasons', [finishReason]);
   span.setStatus({ code: SpanStatusCode.OK });
   span.end();
+}
+
+/** Maps an ADK / Gemini finish reason through the shared semconv table. */
+export function finishReasonOf(llmResponse: { finishReason?: unknown } | undefined): string | undefined {
+  const raw = llmResponse?.finishReason;
+  const value = raw && typeof raw === 'object' && 'value' in (raw as object) ? (raw as { value: unknown }).value : raw;
+  return toSemconvFinishReason(typeof value === 'string' ? value : undefined);
 }
 
 export function failSpan(span: Span | undefined, error: unknown, tracker?: Set<Span>): void {
