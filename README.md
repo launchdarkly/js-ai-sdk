@@ -129,13 +129,15 @@ Optional dependencies stay behind a runtime `import()` in both formats. This cov
 
 ### 1. Install
 
-**Node.js** — single install, no peer dependency wiring:
+**Node.js** — single install:
 
 ```bash
 npm install @launchdarkly/ai-node @launchdarkly/ai-openai-messages dotenv
 ```
 
 `@launchdarkly/ai-node` is a thin barrel that re-exports all of `@launchdarkly/ai-server` and carries `@launchdarkly/node-server-sdk` as a hard dependency. `initClient()` auto-discovers it at runtime — no extra setup required.
+
+`@opentelemetry/api` is a required peer dependency of every package that emits spans. npm 7+ and pnpm 8+ install it for you; with Yarn or older package managers, add it yourself (`yarn add @opentelemetry/api`). See [Optional peer dependencies](#optional-peer-dependencies) for why it is a peer.
 
 **Edge / custom runtime** (Vercel, Cloudflare, etc.) — use the core package and pass your own client:
 
@@ -578,6 +580,8 @@ When running inside `graph()`, every node's events carry the graph key, tool inv
 ### Optional peer dependencies
 
 The OpenTelemetry SDK packages are **optional peer dependencies** of `@launchdarkly/ai-server`, detected at runtime via dynamic import. Install `@launchdarkly/ai-otel` to get all of them in one step. `@launchdarkly/node-server-sdk` is an optional peer dependency of `@launchdarkly/ai-server` but a **hard dependency** of `@launchdarkly/ai-node`.
+
+**`@opentelemetry/api`** is a **required** peer dependency of `@launchdarkly/ai-server` and every handler package, so the application's copy is the only one. A copy of the API uses the process's OTel globals only when they were registered by the same minor version or newer, so a second copy can silently drop every span this SDK emits. npm 7+ and pnpm 8+ install it automatically; with Yarn or older package managers, add it to your application. If another library has registered the globals through a copy this SDK cannot use, `initClient()` logs a `console.warn` naming that version; run `npm ls @opentelemetry/api` to find it.
 
 **`@launchdarkly/node-server-sdk`:**
 - **Via `@launchdarkly/ai-node`:** Always present — `initClient(options?)` auto-discovers it with no extra configuration.
