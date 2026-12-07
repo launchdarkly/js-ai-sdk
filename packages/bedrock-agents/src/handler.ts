@@ -3,6 +3,7 @@ import {
   type AiConfigRep,
   addCachedTokensToInput,
   type ContentCaptureOptions,
+  camelizeModelParameters,
   type config,
   configInternal,
   createHandlerInternal,
@@ -11,6 +12,7 @@ import {
   type LDContext,
   type Message,
   type NativeTool,
+  normalizeModelParameters,
   type ProviderHandler,
   parseTemplate,
   reportUsage,
@@ -36,6 +38,7 @@ import {
   type BedrockModelOptions,
   BeforeModelCallEvent,
   BeforeToolCallEvent,
+  type InvokeOptions,
   MaxTokensError,
   type MessageData,
   type ModelStreamUpdateEvent,
@@ -263,6 +266,34 @@ function modelOptions(config: AiConfigRep, options: BedrockAgentsHandlerOptions,
   return { ...explicit, ...documented, ...endpoint, modelId };
 }
 
+/**
+ * `maxTurns` is an `invoke()` / `stream()` option, not a `BedrockModelOptions` field: it caps the
+ * agentic loop rather than tuning any single model call, so it is read out of `model.parameters`
+ * separately and forwarded to Strands' per-request `limits` instead of the `BedrockModel`
+ * constructor. Both `max_turns` (the UI's spelling) and `maxTurns` are read.
+ */
+function buildMaxTurns(parameters: AiConfigRep['model']['parameters'] | unknown): number | undefined {
+  const maxTurns = camelizeModelParameters(normalizeModelParameters(parameters)).maxTurns;
+  return typeof maxTurns === 'number' ? maxTurns : undefined;
+}
+
+/**
+ * Strands rejects a non-positive limit, and an unset cap must omit the options object entirely so
+ * the call keeps its "no limit" contract (and its original single-argument shape).
+ */
+function turnLimit(
+  parameters: AiConfigRep['model']['parameters'] | unknown,
+): { turns: number; options: InvokeOptions } | undefined {
+  const turns = buildMaxTurns(parameters);
+  return turns !== undefined && Number.isFinite(turns) && turns > 0
+    ? { turns, options: { limits: { turns } } }
+    : undefined;
+}
+
+function turnsLimitError(turns: number): Error {
+  return new Error(`Tool loop exceeded the maximum number of turns (${turns})`);
+}
+
 function installClient(model: BedrockModel, client: BedrockRuntimeClient | undefined): void {
   if (!client) return;
   const runtime = model as unknown as Record<string, unknown>;
@@ -486,8 +517,10 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
               : spanMessages(input),
         });
         const hooks = attachSpans(agent, modelId, trace.setSpan(context.active(), root), captureContent);
+        const limit = turnLimit(config.model.parameters);
         try {
-          const result = await agent.invoke(input);
+          const result = limit ? await agent.invoke(input, limit.options) : await agent.invoke(input);
+          if (limit && result.stopReason === 'limitTurns') throw turnsLimitError(limit.turns);
           const output =
             result.structuredOutput !== undefined ? result.structuredOutput : messageText(result.lastMessage);
           const textOutput = typeof output === 'string' ? output : JSON.stringify(output);
@@ -520,13 +553,16 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
             : spanMessages(input),
       });
       const hooks = attachSpans(agent, modelId, trace.setSpan(context.active(), root), captureContent);
+      const limit = turnLimit(config.model.parameters);
       let output = '';
       let usage: RawUsage | undefined;
       try {
-        for await (const rawEvent of agent.stream(input)) {
+        const events = limit ? agent.stream(input, limit.options) : agent.stream(input);
+        for await (const rawEvent of events) {
           const event = rawEvent as unknown as {
             type?: string;
             result?: {
+              stopReason?: string;
               lastMessage?: unknown;
               metrics?: { accumulatedUsage?: unknown };
             };
@@ -539,6 +575,7 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
             }
           }
           if (event.type === 'agentResultEvent' && event.result) {
+            if (limit && event.result.stopReason === 'limitTurns') throw turnsLimitError(limit.turns);
             output = messageText(event.result.lastMessage) || output;
             usage = mapUsage(event.result.metrics?.accumulatedUsage as Record<string, unknown> | undefined);
           }
