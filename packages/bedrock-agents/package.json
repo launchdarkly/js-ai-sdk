@@ -57,12 +57,15 @@
     "@aws-sdk/client-bedrock-runtime": "^3.1124.0",
     "@launchdarkly/ai-server": "^1.2.0",
     "@modelcontextprotocol/client": "^2.4.0",
-    "@opentelemetry/api": "^1.9.1",
     "@strands-agents/sdk": "^1.16.0",
     "zod": "^4.6.7"
   },
+  "peerDependencies": {
+    "@opentelemetry/api": "^1.9.0"
+  },
   "devDependencies": {
     "@microsoft/api-extractor": "^7.60.1",
+    "@opentelemetry/api": "^1.9.1",
     "@opentelemetry/context-async-hooks": "^2.8.0",
     "@opentelemetry/sdk-trace-base": "^2.8.0",
     "@types/node": "^22.0.0",
