@@ -25,7 +25,6 @@ vi.mock('@opentelemetry/exporter-trace-otlp-http', () => ({
 
 import { usageRows } from '../../../../scripts/api-surface.mjs';
 import { config } from '../client.js';
-import type { ShadowTask } from '../experimental.js';
 import * as experimentalEntry from '../experimental.js';
 import { graph } from '../graph.js';
 import * as rootEntry from '../index.js';
@@ -43,6 +42,7 @@ import type {
   ProviderHandler,
   RawSkillObject,
   ReconcileReport,
+  ShadowTask,
   TrackData,
 } from '../types.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from '../version.js';
@@ -234,8 +234,7 @@ const CALLS: Record<string, Call> = {
   'client.inspectConfig': (inspectConfig) => settle(inspectConfig('k', ctx)),
   'client.runJudge': (runJudge) => settle(runJudge({} as JudgeTask, [])),
   'client.buildJudgeTasks': (buildJudgeTasks) => settle(buildJudgeTasks(judgeArgs())),
-  'experimental.shadowConfig': (shadowConfig) => fire(() => shadowConfig({ key: 'k' })),
-  'experimental.runShadow': (runShadow) => settle(runShadow(shadowTask(), [])),
+  'client.runShadow': (runShadow) => settle(runShadow(shadowTask(), [])),
   'client.createHandler': (createHandler) =>
     fire(() => createHandler(['OpenAI', 'messages'], async () => ({ output: '' }))),
   // Throws on missing credentials; the report is the first statement, so it still lands.

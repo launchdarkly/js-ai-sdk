@@ -635,6 +635,14 @@ export type ProviderResponse<T = string> = {
    */
   judgeTasks?: JudgeTask[];
   /**
+   * The sampled shadow requests, produced when `skipShadows: true`. Each task is
+   * plain data that survives `structuredClone`. Run it with
+   * `runShadow(task, handlers)`.
+   *
+   * `undefined` when `skipShadows` is `false` (shadows run in the background).
+   */
+  shadowTasks?: ShadowTask[];
+  /**
    * Tracking payload from this invocation. Carried inside each {@link JudgeTask}
    * so that background judge results are attributed to the originating request
    * (run ID, config key, graph key, etc.).
@@ -747,6 +755,8 @@ export type StreamEvent =
       response: string;
       usage: TokenUsage;
       judgeResults?: ProviderResponse['judgeResults'];
+      /** The sampled shadow requests, present only when `skipShadows` is `true`. See {@link ProviderResponse.shadowTasks}. */
+      shadowTasks?: ShadowTask[];
     };
 
 /**
@@ -841,6 +851,53 @@ export type ConfigArgs = {
    * response has been returned to the caller.
    */
   skipJudges?: boolean;
+  /**
+   * When `true`, the shadow requests LaunchDarkly attached to the matched rule or
+   * fallthrough are not run in the background. `invoke()` returns them as
+   * `shadowTasks` instead, and `stream()` returns them on its `done` event. Run
+   * each one with `runShadow(task, handlers)`, for example on a queue or a worker.
+   */
+  skipShadows?: boolean;
+  /** How long a shadow request may run before it is tracked as an error with `error: 'timeout'`. Default 30000. */
+  shadowTimeoutMs?: number;
+};
+
+/**
+ * Everything needed to run and track one sampled shadow request. Running it
+ * evaluates no flag except the shadow's judges. Plain data, so it survives
+ * `structuredClone`. `config()` returns these as `shadowTasks` when
+ * `skipShadows` is `true`. Run one with `runShadow(task, handlers)`.
+ */
+export type ShadowTask = {
+  configKey: string;
+  shadowRequestId: string;
+  config: AiConfigRep;
+  meta: VariationMeta;
+  userInput: string | undefined;
+  history: Message[] | undefined;
+  variables: Record<string, unknown> | undefined;
+  context: LDContext;
+  timeoutMs: number;
+  trackData: {
+    runId: string;
+    isShadow: true;
+    primaryVariationKey: string;
+    shadowRequestId: string;
+    ownerKind: string;
+    ownerId: string;
+  };
+  spanAttributes: Record<string, string | boolean>;
+  /** The caller's conversation id when the shadow was sampled. `runShadow()` runs under exactly this id. */
+  conversationId?: string;
+};
+
+/** The outcome of one shadow run. The answer is discarded, so there is none. */
+export type ShadowResult = {
+  usage: TokenUsage;
+  trackData: TrackData & ShadowTask['trackData'];
+  error?: string;
+  /** The shadow's own judge scores, present only when at least one of its judges scored. */
+  judgeResults?: ProviderResponse['judgeResults'];
 };
 
 /**

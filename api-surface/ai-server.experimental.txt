@@ -21,10 +21,10 @@
 - InlineDatasetRow
 - Judge
 - RunOptions
-+ runShadow  usage=experimental.runShadow
+- runShadow  # deprecated: moved to the package root
 - RunSummary
 - Scorer
-+ shadowConfig  usage=experimental.shadowConfig
-+ ShadowConfigArgs
-+ ShadowResult
-+ ShadowTask
+- shadowConfig  # deprecated: config() runs shadow requests
+- ShadowConfigArgs  # deprecated: ConfigArgs takes skipShadows and shadowTimeoutMs
+- ShadowResult  # deprecated: moved to the package root
+- ShadowTask  # deprecated: moved to the package root

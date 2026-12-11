@@ -1,8 +1,18 @@
+import { context as otelContext } from '@opentelemetry/api';
+
 import { bindConversationId } from './conversation.js';
 import { buildJudgeTasksInternal, runJudges } from './judges.js';
-import { extractVariation } from './lifecycle.js';
 import { resolveHandlers, resolveTools } from './registry.js';
 import { reportUsage } from './sdk-usage.js';
+import {
+  assertShadowTimeout,
+  DEFAULT_SHADOW_TIMEOUT_MS,
+  evaluateWithShadows,
+  prepareShadowTasks,
+  type ShadowEvaluation,
+  type ShadowRequest,
+  startShadow,
+} from './shadow-requests.js';
 import { type ExecuteStreamDoneEvent, executeAndStream, executeAndTrack } from './tracking.js';
 import type {
   AiConfigRep,
@@ -11,24 +21,11 @@ import type {
   Message,
   ProviderHandler,
   ProviderResponse,
+  ShadowTask,
   StreamEvent,
   VariationMeta,
 } from './types.js';
-import { coversProviderName, normalizeMode, parseJSONWithPossibleFences, selectModeHandler } from './utils.js';
-
-/** @internal The response `config().invoke()` returns and grades, shared with shadow requests. */
-export function resolveOutputFormatResponse(
-  rawResponse: unknown,
-  outputFormat: Record<string, unknown> | undefined,
-): unknown {
-  if (!outputFormat) return rawResponse ?? '';
-  if (typeof rawResponse !== 'string') return rawResponse;
-  const parsed = parseJSONWithPossibleFences(rawResponse);
-  // Best-effort: if the model returns unparseable output (e.g. an agent's mid-loop text),
-  // return the raw string rather than throwing. Callers cannot guarantee structured output
-  // on every turn.
-  return parsed ?? rawResponse;
-}
+import { coversProviderName, normalizeMode, resolveOutputFormatResponse, selectModeHandler } from './utils.js';
 
 export type { AiConfigRep };
 
@@ -61,11 +58,77 @@ function selectHandler(
  * and `stream` do not report. Package wrappers call this so a wrapper call
  * reports only the wrapper's own helper.
  *
+ * It also runs the shadow requests LaunchDarkly attached to the rule or
+ * fallthrough that served the call. Shadows start once the served variation
+ * has returned (or its stream has reached `done`), never delay it, and never
+ * run when it fails. With `skipShadows`, they are returned as `shadowTasks`
+ * instead.
+ *
  * @internal Exported for the LaunchDarkly handler packages; applications should
  * call {@link config}.
  */
-export const configInternal = (input: ConfigArgs) =>
-  configFromVariation(input, (context) => extractVariation(input.key, context));
+export const configInternal = (input: ConfigArgs) => {
+  const { skipShadows = false, shadowTimeoutMs = DEFAULT_SHADOW_TIMEOUT_MS } = input;
+  assertShadowTimeout(shadowTimeoutMs);
+  const localHandlers = input.handler === undefined ? undefined : [input.handler].flat();
+
+  /** One served call: its run, and the shadows of the variation it evaluated. */
+  function served() {
+    const state: { evaluation?: ShadowEvaluation } = {};
+    const run = configFromVariation(input, async (context) => {
+      state.evaluation = await evaluateWithShadows(input.key, context);
+      return state.evaluation;
+    });
+    /** Returns the sampled shadows with `skipShadows`; otherwise starts them and returns none. */
+    const shadows = (request: ShadowRequest): ShadowTask[] => {
+      if (!state.evaluation) return [];
+      const handlers = resolveHandlers(input.registry, localHandlers) ?? [];
+      const tasks = prepareShadowTasks(input.key, state.evaluation, request, handlers, shadowTimeoutMs);
+      if (skipShadows) return tasks;
+      for (const task of tasks) startShadow(task, handlers);
+      return [];
+    };
+    return { run, shadows };
+  }
+
+  async function invoke<T = string>(
+    userInput: string | undefined,
+    context: LDContext,
+    variables?: Record<string, unknown>,
+    history?: Message[],
+  ): Promise<ProviderResponse<T>> {
+    const { run, shadows } = served();
+    const response = await run.invoke<T>(userInput, context, variables, history);
+    const shadowTasks = shadows({ userInput, context, variables, history });
+    return skipShadows ? { ...response, shadowTasks } : response;
+  }
+
+  function stream(
+    userInput: string | undefined,
+    context: LDContext,
+    variables?: Record<string, unknown>,
+    history?: Message[],
+  ): AsyncGenerator<StreamEvent> {
+    const { run, shadows } = served();
+    // Shadows are parented to the caller's trace and conversation, not to wherever the stream is iterated.
+    const callerContext = otelContext.active();
+    const events = run.stream(userInput, context, variables, history);
+    return (async function* () {
+      for await (const event of events) {
+        if (event.type === 'done') {
+          const shadowTasks = otelContext.with(callerContext, () =>
+            shadows({ userInput, context, variables, history }),
+          );
+          yield skipShadows ? { ...event, shadowTasks } : event;
+        } else {
+          yield event;
+        }
+      }
+    })();
+  }
+
+  return { invoke, stream };
+};
 
 /** @internal {@link configInternal} on the variation `evaluate` returns, instead of on a flag evaluation. */
 export const configFromVariation = (
