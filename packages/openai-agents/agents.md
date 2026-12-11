@@ -199,7 +199,7 @@ Span names and attributes are described in [Implementation Details → Telemetry
 
 ## Code-defined agents (`src/resolve.ts`)
 
-`resolveOpenAIAgent` calls the core's `resolveCodeDefinedInternal`, which evaluates the config and decides the row, then `agent.clone(changes)`. `changes` is empty on the linked row and `mapVariationOntoAgent()` otherwise.
+`resolveOpenAIAgent` calls the core's `resolveCodeDefinedInternal`, which evaluates the config and decides the row, then `agent.clone(changes)`. `changes` is empty on the code-owned linked row and `mapVariationOntoAgent()` otherwise, including the linked variation when `_ldMeta.managedInCode` is `false`. The native graph applies the same rule per node.
 
 - **Tracking seams.** Listeners on the copy (`agent_start`, `agent_tool_start` / `agent_tool_end`, `agent_handoff`, `agent_end`) and the copy's `model` wrapped in `SpanningModel`, whose parent is a function so each turn's `chat` span goes under the run it belongs to. A run's state is keyed on the `RunContext` the listeners receive. With several open runs, the turn is matched to its run by the Agents SDK trace (`getCurrentTrace()`), which each `Runner.run` creates.
 - **Usage** is the run context's `usage` at the run's end minus its value at the start, so it is right whether or not the model could be wrapped.

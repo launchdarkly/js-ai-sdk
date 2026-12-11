@@ -400,7 +400,18 @@ export async function resolveCodeDefinedInternal(args: CodeDefinedArgs): Promise
 
   const { served } = evaluation;
   const variationKey = served.meta.variationKey ?? '';
-  const linked = variationKey === options.linkedVariation;
+  // Ownership is read on every evaluation. Only an explicit `false` hands the linked variation to
+  // LaunchDarkly: absent or not a boolean is code-owned, which is what every older payload means.
+  const isLinkedKey = variationKey === options.linkedVariation;
+  const detached = isLinkedKey && (served.meta as { managedInCode?: unknown }).managedInCode === false;
+  const linked = isLinkedKey && !detached;
+  if (detached) {
+    logOnce(
+      'info',
+      `${key}\0detached\0${variationKey}\0${served.meta.version ?? ''}`,
+      `Variation "${variationKey}" of "${key}" is owned by LaunchDarkly, not the code linked to it. LaunchDarkly's content runs.`,
+    );
+  }
   const renderVariables = { ...options.variables, ldContext: { ...options.context } };
   const render = (text: string) => parseTemplate(text, renderVariables);
 

@@ -441,7 +441,7 @@ All three runners:
 
 #### 3f. Code-defined prompts and agents
 
-To get runtime control over a prompt or agent you keep in code, pass it through your framework's `resolve` call, for example `resolveOpenAIAgent` (one line); without that call, synced prompts get offline evaluations and visibility only. The code's definition is the default, and LaunchDarkly decides per request: the linked variation runs your content unchanged, another variation (an experiment arm, a guarded rollout's candidate) runs on a copy, and an off or missing config runs your own object, untracked. You keep running your framework yourself.
+To get runtime control over a prompt or agent you keep in code, pass it through your framework's `resolve` call, for example `resolveOpenAIAgent` (one line); without that call, synced prompts get offline evaluations and visibility only. The code's definition is the default, and LaunchDarkly decides per request: the linked variation runs your content unchanged while code owns it (after `ldcli sync prompts detach`, `_ldMeta.managedInCode: false`, it runs LaunchDarkly's content instead), another variation (an experiment arm, a guarded rollout's candidate) runs on a copy, and an off or missing config runs your own object, untracked. You keep running your framework yourself.
 
 | Framework | Call | Package |
 | --- | --- | --- |

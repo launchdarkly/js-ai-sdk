@@ -158,7 +158,7 @@ On error: `span.recordException(err)`, status ERROR, span ended, error re-thrown
 
 ## Code-defined prompts (`src/resolve.ts`)
 
-`resolveLangChainPrompt` calls the core's `resolveCodeDefinedInternal`. Its callbacks key each run on LangChain's root run id and map every child run id to its root through `parentRunId`, so one result's callbacks track concurrent runs. LangChain's callback manager passes a chain start's `parentRunId` fourth, not where the declared method signature puts it, so both positions are read. Every callback is synchronous, as in `buildSpanCallbacks`.
+`resolveLangChainPrompt` calls the core's `resolveCodeDefinedInternal`, which decides the row, including whether the linked variation is code-owned (`_ldMeta.managedInCode`). Its callbacks key each run on LangChain's root run id and map every child run id to its root through `parentRunId`, so one result's callbacks track concurrent runs. LangChain's callback manager passes a chain start's `parentRunId` fourth, not where the declared method signature puts it, so both positions are read. Every callback is synchronous, as in `buildSpanCallbacks`.
 
 ## OTel Setup
 

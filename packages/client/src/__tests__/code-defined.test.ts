@@ -666,3 +666,59 @@ describe('response shapes', () => {
     expect(responseText({ something: 'else' })).toBeUndefined();
   });
 });
+
+describe('ownership of the linked variation (_ldMeta.managedInCode)', () => {
+  const linkedWith = (managedInCode: unknown) => {
+    const value = variation('code', { instructions: 'LaunchDarkly content for {{ldContext.key}}.' });
+    return { ...value, _ldMeta: { ...value._ldMeta, managedInCode } };
+  };
+
+  it.each([
+    ['true', true],
+    ['absent', undefined],
+    ['the string "false"', 'false'],
+    ['0', 0],
+    ['null', null],
+  ])('runs the code prompt when managedInCode is %s', async (_, managedInCode) => {
+    const value = linkedWith(managedInCode);
+    if (managedInCode === undefined) delete (value._ldMeta as Record<string, unknown>).managedInCode;
+    await initClient(makeClient({ 'prompt-key': value }));
+    const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(resolved).toMatchObject({ prompt: CODE_PROMPT, source: 'linked', variationKey: 'code' });
+  });
+
+  it('runs LaunchDarkly content, tracked under the linked variation with no drift, when managedInCode is false', async () => {
+    const client = makeClient({ 'prompt-key': linkedWith(false) });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, { ...ARGS, model: 'gpt-4o-mini' });
+    expect(resolved).toMatchObject({
+      prompt: 'LaunchDarkly content for u1.',
+      model: 'gpt-4o',
+      source: 'variation',
+      variationKey: 'code',
+    });
+    await resolved.track(() => chatResponse(), { input: 'hi' });
+    expect(events(client)[0][1]).toMatchObject({ variationKey: 'code', version: 3 });
+    expect(root().attributes['launchdarkly.code.drift']).toBeUndefined();
+    expect(codeLogs('info')).toHaveLength(1);
+    await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(codeLogs('info')).toHaveLength(1);
+  });
+
+  it('reads ownership on every evaluation: a flip between two calls takes effect on the next', async () => {
+    const values: Record<string, unknown> = { 'prompt-key': linkedWith(true) };
+    await initClient(makeClient(values));
+    expect((await resolvePrompt(CODE_PROMPT, ARGS)).source).toBe('linked');
+    values['prompt-key'] = linkedWith(false);
+    const second = await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(second.source).toBe('variation');
+    expect(second.prompt).toBe('LaunchDarkly content for u1.');
+    expect(codeLogs('info').filter((c) => String(c[0]).includes('owned by LaunchDarkly'))).toHaveLength(1);
+  });
+
+  it('treats a non-linked variation with managedInCode true as another variation', async () => {
+    const value = variation('candidate');
+    await initClient(makeClient({ 'prompt-key': { ...value, _ldMeta: { ...value._ldMeta, managedInCode: true } } }));
+    expect((await resolvePrompt(CODE_PROMPT, ARGS)).source).toBe('variation');
+  });
+});

@@ -118,7 +118,20 @@ function codeNodeAgent(
     );
   }
   let changes = {};
-  if (node.meta.variationKey !== linkedVariation) {
+  // Only an explicit `managedInCode: false` makes the linked variation LaunchDarkly's; it then runs as any other.
+  const detached =
+    node.meta.variationKey === linkedVariation && (node.meta as { managedInCode?: unknown }).managedInCode === false;
+  if (detached) {
+    const id = `graph-detached\0${node.key}\0${linkedVariation}\0${node.meta.version ?? ''}`;
+    if (!warned.has(id)) {
+      warned.add(id);
+      // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction; logged once
+      console.info(
+        `[LaunchDarkly] Node "${node.key}" variation "${linkedVariation}" is owned by LaunchDarkly. Its content runs on the code agent.`,
+      );
+    }
+  }
+  if (node.meta.variationKey !== linkedVariation || detached) {
     const functionTools = Object.fromEntries(
       Object.entries(toolHandlers).filter(([name, fn]) => isFunctionTool(name, fn)),
     ) as Record<string, ToolHandlerFn>;

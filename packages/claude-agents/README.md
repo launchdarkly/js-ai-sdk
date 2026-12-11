@@ -124,7 +124,8 @@ const options = await resolveClaudeAgentOptions(
 for await (const message of query({ prompt, options })) { /* ... */ }
 ```
 
-- **The linked variation served:** a copy with your own content, unchanged.
+- **The linked variation served, owned by code** (`_ldMeta.managedInCode` `true` or absent): a copy with your own content, unchanged.
+- **The linked variation served, owned by LaunchDarkly** (`_ldMeta.managedInCode: false`, for example after `ldcli sync prompts detach`): LaunchDarkly's content on a copy, exactly as for another variation below, tracked under the linked variation. When it cannot run on your options, your own options, untracked.
 - **Another variation served:** a copy with that variation's system prompt (appended to a `preset` system prompt instead of replacing it), model, the model parameters the handler forwards (merged over yours), and `allowedTools` filtered to the variation's tools. A provider other than Anthropic or Bedrock returns your options unchanged.
 - **Off, missing or unreachable:** your own options, untracked. The condition is logged once.
 

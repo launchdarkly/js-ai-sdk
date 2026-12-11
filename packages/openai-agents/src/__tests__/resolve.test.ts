@@ -685,3 +685,67 @@ describe('toOpenAIAgents with code agents', () => {
     expect(() => toOpenAIAgents(Promise.resolve(graph('code')), { agents: { root: codeAgent() } })).toThrow(TypeError);
   });
 });
+
+describe('ownership of the linked variation (_ldMeta.managedInCode)', () => {
+  const linkedWith = (managedInCode: unknown, overrides: Record<string, unknown> = {}) => {
+    const value = variation('code', { instructions: 'LaunchDarkly content.', ...overrides });
+    return { ...value, _ldMeta: { ...value._ldMeta, managedInCode } };
+  };
+
+  it.each([
+    ['true', true],
+    ['the string "false"', 'false'],
+    ['0', 0],
+    ['null', null],
+  ])('runs the code content when managedInCode is %s', async (_, managedInCode) => {
+    await serve(linkedWith(managedInCode));
+    const copy = await resolveOpenAIAgent(codeAgent(), ARGS);
+    expect(copy.instructions).toBe(CODE_PROMPT);
+  });
+
+  it('maps LaunchDarkly content onto a copy, tracked under the linked variation, when managedInCode is false', async () => {
+    await serve(linkedWith(false));
+    const agent = codeAgent();
+    const copy = await resolveOpenAIAgent(agent, ARGS);
+    expect(copy).not.toBe(agent);
+    expect(copy.instructions).toBe('LaunchDarkly content.');
+    expect(agent.instructions).toBe(CODE_PROMPT);
+    script.push(() => text('done'));
+    await run(copy, 'hi');
+    expect(events(client)[0][1]).toMatchObject({ variationKey: 'code', version: 2 });
+    expect(roots()[0].attributes['launchdarkly.code.drift']).toBeUndefined();
+  });
+
+  it('returns the code agent, untracked, when LaunchDarkly content cannot run on it', async () => {
+    await serve(linkedWith(false, { provider: { name: 'Anthropic' } }));
+    const agent = codeAgent();
+    expect(await resolveOpenAIAgent(agent, ARGS)).toBe(agent);
+    expect(codeLogs('warn')).toHaveLength(1);
+    script.push(() => text('done'));
+    await run(agent, 'hi');
+    expect(events(client)).toEqual([]);
+  });
+
+  it('runs LaunchDarkly content on a graph node whose linked variation is not code-owned', async () => {
+    const node = {
+      key: 'root',
+      config: { model: { name: 'gpt-4.1' }, provider: { name: 'OpenAI' }, instructions: 'Graph prompt.' },
+      meta: { variationKey: 'code', version: 1, managedInCode: false },
+      edges: [],
+      isTerminal: true,
+    } as never;
+    const def = {
+      key: 'g',
+      enabled: true,
+      root: node,
+      getNode: () => node,
+      reverseTraverse: async (fn: (n: unknown, ctx: Record<string, unknown>) => Promise<void>) => fn(node, {}),
+    } as never;
+    script.push(() => text('graph done'));
+    await toOpenAIAgents(Promise.resolve(def), {
+      agents: { root: codeAgent() },
+      linkedVariations: { root: 'code' },
+    }).invoke('hi');
+    expect(requests[0].systemInstructions).toBe('Graph prompt.');
+  });
+});

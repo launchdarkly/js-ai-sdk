@@ -911,13 +911,15 @@ const completion = await resolved.track(
 
 | LaunchDarkly serves | `resolvePrompt` returns | Tracked |
 | --- | --- | --- |
-| `linkedVariation` | The code's prompt, unchanged, with `source: 'linked'`. LaunchDarkly's copy is never applied to it, even when the two differ | Yes, under the linked variation |
+| `linkedVariation`, owned by code (`_ldMeta.managedInCode` is `true` or absent) | The code's prompt, unchanged, with `source: 'linked'`. LaunchDarkly's copy is never applied to it, even when the two differ | Yes, under the linked variation |
+| `linkedVariation`, owned by LaunchDarkly (`_ldMeta.managedInCode` is `false`, for example after `ldcli sync prompts detach`) | LaunchDarkly's content, exactly as for another variation, with `source: 'variation'`. Logged once at info per variation version | Yes, under the linked variation |
 | Another variation, such as an experiment arm or a guarded rollout's candidate | That variation's prompt, rendered with `variables` and `ldContext`, in the shape you passed, with its model, provider and parameters merged over yours, and `source: 'variation'` | Yes, under that variation |
 | Nothing the code can run: the config is off, missing, invalid, or the client is unreachable | Your own values, with `source: 'fallback'` | No. The condition is logged once |
 
 - **`linkedVariation` is required.** It is the only argument that rejects: an empty value is a programming error. A served variation whose key differs only by case is another variation.
+- **Who owns the linked variation** is read from `_ldMeta.managedInCode` on every evaluation. Only an explicit `false` hands it to LaunchDarkly; a missing field or a value that is not a boolean means the code owns it, so payloads from older servers and caches keep running the code. A detach therefore needs no app change: the same call starts running LaunchDarkly's content, and later edits to it reach production with no deploy.
 - **No kill switch.** A turned-off config runs your code. To stop it from LaunchDarkly, check `inspectConfig` yourself.
-- **Drift.** When the linked variation is served and its prompt or model differs from yours, the root span carries `launchdarkly.code.drift = true`, and the SDK logs at info once per variation version. Your prompt still runs.
+- **Drift.** When the code-owned linked variation is served and its prompt or model differs from yours, the root span carries `launchdarkly.code.drift = true`, and the SDK logs at info once per variation version. Your prompt still runs.
 - **`track(call, { input })`** runs your provider call as one run: one `runId`, the `$ld:ai:*` events `config().invoke()` sends, and an `invoke_agent` span with one `chat` child, under the span that is current. It returns the call's response unchanged, or rejects with its error. Usage and output are read from OpenAI Chat Completions and Responses, Anthropic Messages, Bedrock Converse and LangChain `AIMessage` responses. On `fallback`, `track` runs the call and records nothing. Tracking never fails the call.
 - **Judges and shadows** of the served variation run in the background once the call succeeds, after `track` has returned. They need `handlers`, and shadows need `input` too. `skipJudges` with `onJudgeTask`, and `skipShadows` with `onShadowTask`, hand you each task for `runJudge` / `runShadow` instead.
 - **Content capture** follows `captureContent`, or the process setting (`configure()`) when it is not set.

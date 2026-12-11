@@ -280,7 +280,7 @@ The plugin's name comes from its directory's base name, so no manifest is writte
 
 ## Code-defined options (`src/resolve.ts`)
 
-`resolveClaudeAgentOptions` calls the core's `resolveCodeDefinedInternal`, then spreads the options with `mapVariationOntoOptions()`'s changes (empty on the linked row) and appends its hook matchers to each event's list.
+`resolveClaudeAgentOptions` calls the core's `resolveCodeDefinedInternal`, then spreads the options with `mapVariationOntoOptions()`'s changes (empty on the code-owned linked row; a linked variation with `_ldMeta.managedInCode: false` is mapped like any other) and appends its hook matchers to each event's list.
 
 - **Runs** are keyed on `session_id`: `UserPromptSubmit` starts one and records the transcript's size, `Stop` reads the entries written after it (grouped by `message.id`, skipping `<synthetic>`) for `chat` spans and usage, and ends the run with `last_assistant_message`. `StopFailure` ends it as a failure.
 - **Tools** are tracked from `PreToolUse` / `PostToolUse` / `PostToolUseFailure`, under the tool key with any `mcp__<server>__` prefix removed.

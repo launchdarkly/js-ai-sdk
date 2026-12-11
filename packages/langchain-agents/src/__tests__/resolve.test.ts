@@ -268,3 +268,43 @@ describe('tracking a run through the callbacks', () => {
     expect(order).toEqual(['returned', 'judge']);
   });
 });
+
+describe('ownership of the linked variation (_ldMeta.managedInCode)', () => {
+  const linkedWith = (managedInCode: unknown, overrides: Record<string, unknown> = {}) => {
+    const value = variation('code', { instructions: 'LaunchDarkly content.', ...overrides });
+    return { ...value, _ldMeta: { ...value._ldMeta, managedInCode } };
+  };
+
+  it.each([
+    ['true', true],
+    ['the string "false"', 'false'],
+    ['0', 0],
+    ['null', null],
+  ])('returns the code prompt and model when managedInCode is %s', async (_, managedInCode) => {
+    await serve(linkedWith(managedInCode));
+    const model = new ScriptedModel([]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    expect(resolved).toMatchObject({ prompt: CODE_PROMPT, source: 'linked' });
+    expect(resolved.model).toBe(model);
+  });
+
+  it('returns LaunchDarkly content and a model built from it, tracked under the linked variation, when managedInCode is false', async () => {
+    await serve(linkedWith(false));
+    const code = new ScriptedModel([]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: code as never });
+    expect(resolved).toMatchObject({ prompt: 'LaunchDarkly content.', source: 'variation', variationKey: 'code' });
+    expect(resolved.model).not.toBe(code);
+    const model = new ScriptedModel([reply('done')]);
+    await runAgent(resolved, model);
+    expect(events(client)[0][1]).toMatchObject({ variationKey: 'code', version: 5 });
+    expect(roots()[0].attributes['launchdarkly.code.drift']).toBeUndefined();
+  });
+
+  it('returns the code values, untracked, when LaunchDarkly content cannot run', async () => {
+    await serve(linkedWith(false, { provider: { name: 'Mistral' } }));
+    const model = new ScriptedModel([]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    expect(resolved).toMatchObject({ prompt: CODE_PROMPT, source: 'fallback', callbacks: [] });
+    expect(codeLogs('warn')).toHaveLength(1);
+  });
+});

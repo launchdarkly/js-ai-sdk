@@ -107,7 +107,8 @@ const agent = createAgent({ model: resolved.model ?? model, systemPrompt: resolv
 const result = await agent.invoke({ messages: [new HumanMessage(question)] }, { callbacks: resolved.callbacks });
 ```
 
-- **The linked variation served:** your prompt and model, unchanged.
+- **The linked variation served, owned by code** (`_ldMeta.managedInCode` `true` or absent): your prompt and model, unchanged.
+- **The linked variation served, owned by LaunchDarkly** (`_ldMeta.managedInCode: false`): LaunchDarkly's content and a model built from it, exactly as for another variation below, tracked under the linked variation.
 - **Another variation served:** that variation's prompt, rendered, and a chat model built from its provider, model name and parameters, as the handler builds one (OpenAI, Anthropic or Bedrock). Its tools are not applied: you bind your own.
 - **Off, missing or unreachable, or another provider:** your own values, with no callbacks. The condition is logged once.
 

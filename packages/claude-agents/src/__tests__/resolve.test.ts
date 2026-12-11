@@ -361,3 +361,41 @@ describe('readTurns', () => {
     expect(await readTurns(join(dir, 'missing.jsonl'), 0)).toEqual([]);
   });
 });
+
+describe('ownership of the linked variation (_ldMeta.managedInCode)', () => {
+  const linkedWith = (managedInCode: unknown, overrides: Record<string, unknown> = {}) => {
+    const value = variation('code', { instructions: 'LaunchDarkly content.', ...overrides });
+    return { ...value, _ldMeta: { ...value._ldMeta, managedInCode } };
+  };
+
+  it.each([
+    ['true', true],
+    ['the string "false"', 'false'],
+    ['0', 0],
+    ['null', null],
+  ])('runs the code content when managedInCode is %s', async (_, managedInCode) => {
+    await serve(linkedWith(managedInCode));
+    expect((await resolveClaudeAgentOptions(codeOptions(), ARGS)).systemPrompt).toBe(CODE_PROMPT);
+  });
+
+  it('maps LaunchDarkly content onto a copy, tracked under the linked variation, when managedInCode is false', async () => {
+    await serve(linkedWith(false));
+    const options = codeOptions();
+    const copy = await resolveClaudeAgentOptions(options, ARGS);
+    expect(copy.systemPrompt).toBe('LaunchDarkly content.');
+    expect(options.systemPrompt).toBe(CODE_PROMPT);
+    await oneToolRun(copy);
+    expect(events(client).find(([n]) => n === '$ld:ai:generation:success')?.[1]).toMatchObject({
+      variationKey: 'code',
+      version: 4,
+    });
+    expect(roots()[0].attributes['launchdarkly.code.drift']).toBeUndefined();
+  });
+
+  it('returns the code options, untracked, when LaunchDarkly content cannot run on them', async () => {
+    await serve(linkedWith(false, { provider: { name: 'OpenAI' } }));
+    const options = codeOptions();
+    expect(await resolveClaudeAgentOptions(options, ARGS)).toBe(options);
+    expect(codeLogs('warn')).toHaveLength(1);
+  });
+});
