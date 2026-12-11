@@ -186,6 +186,8 @@ export const toVercelAgents = (
             const agent = agents.get(current.key);
             if (!agent) throw new Error(`Vercel agent "${current.key}" was not built`);
             selectedTargets.delete(current.key);
+            // Each node is its own model call and is counted as its own run, under a fresh run id.
+            const nodeRunId = crypto.randomUUID();
             const nodeStartedAt = Date.now();
             const result = await agent.generate({ messages });
             const usage = normalizeUsage(result.usage);
@@ -193,7 +195,7 @@ export const toVercelAgents = (
             total.output += usage.output;
             total.total += usage.total;
             response = result.text;
-            trackNodeUsage(current, def.key, runId, context, Date.now() - nodeStartedAt, usage);
+            trackNodeUsage(current, def.key, nodeRunId, context, Date.now() - nodeStartedAt, usage);
 
             const target = selectedTargets.get(current.key);
             if (!target || visited.has(target)) break;

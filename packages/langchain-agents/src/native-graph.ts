@@ -238,10 +238,19 @@ export const toLangGraph = (
           // the tools step sets `handedOff` when that call routes.
           // `callIds` holds its last model call's tool call ids; `start` is where the
           // node's current visit began.
-          const routing: { first?: string; handedOff: boolean; callIds: Set<string | undefined>; start: number } = {
+          // `runId` is the current visit's own run id: each node is its own model call and is
+          // counted as its own run, so every visit gets a fresh one instead of the graph's.
+          const routing: {
+            first?: string;
+            handedOff: boolean;
+            callIds: Set<string | undefined>;
+            start: number;
+            runId: string;
+          } = {
             handedOff: false,
             callIds: new Set(),
             start: 0,
+            runId: '',
           };
 
           // Handoff tools for each child edge — returning Command routes the graph
@@ -301,6 +310,7 @@ export const toLangGraph = (
             // anything else means the node was just entered.
             if (!(last && ToolMessage.isInstance(last) && routing.callIds.has(last.tool_call_id))) {
               routing.start = state.messages.length;
+              routing.runId = crypto.randomUUID();
             }
             const conversationMessages = [
               ...toNeutralHistory(state.messages.slice(0, routing.start)),
@@ -328,7 +338,7 @@ export const toLangGraph = (
             totalUsage.output += usage.output;
             totalUsage.total += usage.total;
 
-            trackNode(node, nodeStartTime, usage, ldContext, def, runId);
+            trackNode(node, nodeStartTime, usage, ldContext, def, routing.runId);
 
             return { messages: [result] };
           };

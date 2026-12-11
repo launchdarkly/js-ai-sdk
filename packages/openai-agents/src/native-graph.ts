@@ -187,10 +187,29 @@ export const toOpenAIAgents = (
 
         // Attach run-level lifecycle hooks for LD tracking
         const runner = new Runner();
+        // Each node is its own model call and is counted as its own run: every entry into a
+        // node gets a fresh run id, which its node-level events carry instead of the graph's.
+        // The id is minted when the node is entered (at the handoff to it or its start hook,
+        // whichever comes first) and cleared when the entry ends (at its agent_end or a handoff
+        // out), so a re-entered node gets a new one.
+        const nodeRunIds = new Map<string, string>();
+        // Ends a node's open entry and tracks its generation under the entry's run id. The SDK
+        // fires agent_end only for the agent that gives the final output, so a node that hands
+        // off ends its entry here from agent_handoff.
+        const endEntry = (nodeKey: string) => {
+          const nodeRunId = nodeRunIds.get(nodeKey);
+          if (!nodeRunId) return;
+          nodeRunIds.delete(nodeKey);
+          const node = ldContext ? def.getNode(nodeKey) : undefined;
+          if (!ldContext || !node) return;
+          getClient().track('$ld:ai:generation:success', ldContext, makeNodeTrackData(node, def.key, nodeRunId), 1);
+        };
 
         runner.on('agent_start', (_runCtx: unknown, agent: { name: string }) => {
           const nodeKey = agentNameToKey.get(agent.name);
-          if (!nodeKey || path.includes(nodeKey)) return;
+          if (!nodeKey) return;
+          if (!nodeRunIds.has(nodeKey)) nodeRunIds.set(nodeKey, crypto.randomUUID());
+          if (path.includes(nodeKey)) return;
           const index = path.length;
           path.push(nodeKey);
           if (!ldContext) return;
@@ -202,19 +221,15 @@ export const toOpenAIAgents = (
 
         runner.on('agent_end', (_runCtx: unknown, agent: { name: string }, _output: string) => {
           const nodeKey = agentNameToKey.get(agent.name);
-          if (!nodeKey) return;
-          if (ldContext) {
-            const node = def.getNode(nodeKey);
-            if (node) {
-              const trackData = makeNodeTrackData(node, def.key, runId);
-              getClient().track('$ld:ai:generation:success', ldContext, trackData, 1);
-            }
-          }
+          if (nodeKey) endEntry(nodeKey);
         });
 
-        runner.on('agent_handoff', (_runCtx: unknown, fromAgent: { name: string }, _toAgent: { name: string }) => {
-          if (!ldContext) return;
+        runner.on('agent_handoff', (_runCtx: unknown, fromAgent: { name: string }, toAgent: { name: string }) => {
           const fromKey = agentNameToKey.get(fromAgent.name);
+          if (fromKey) endEntry(fromKey);
+          const toKey = agentNameToKey.get(toAgent.name);
+          if (toKey && !nodeRunIds.has(toKey)) nodeRunIds.set(toKey, crypto.randomUUID());
+          if (!ldContext) return;
           if (fromKey) {
             const fromNode = def.getNode(fromKey);
             if (fromNode) {
