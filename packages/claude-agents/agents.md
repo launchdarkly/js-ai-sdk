@@ -25,6 +25,7 @@ That means the LaunchDarkly flag variation must have `provider.name === "Anthrop
 | `src/native-graph.ts` | `toClaudeAgents()` native graph adapter |
 | `src/builtins.ts` | Pre-constructed `NativeTool` sentinels for Claude built-in tools |
 | `src/index.ts` | Barrel: re-exports all public symbols |
+| `src/resolve.ts` | `resolveClaudeAgentOptions()` — code-defined options: the variation mapping, and the hooks that track each run |
 
 ---
 
@@ -276,6 +277,14 @@ For a variation with skills, `prepareSkills`:
 The plugin's name comes from its directory's base name, so no manifest is written. The skill names are qualified because a bare name would also match a host plugin's skill. The tool hooks are installed whenever `Skill` is in `tools`, so a `Skill` call gets an `execute_tool Skill` span. There's no shared root, no watcher and no prune: every run writes exactly its own variation's references, which is also how detaching a skill takes effect. `cleanup` removes the run's directory; a failed removal is logged with `console.warn` and never replaces the run's own outcome.
 
 ---
+
+## Code-defined options (`src/resolve.ts`)
+
+`resolveClaudeAgentOptions` calls the core's `resolveCodeDefinedInternal`, then spreads the options with `mapVariationOntoOptions()`'s changes (empty on the linked row) and appends its hook matchers to each event's list.
+
+- **Runs** are keyed on `session_id`: `UserPromptSubmit` starts one and records the transcript's size, `Stop` reads the entries written after it (grouped by `message.id`, skipping `<synthetic>`) for `chat` spans and usage, and ends the run with `last_assistant_message`. `StopFailure` ends it as a failure.
+- **Tools** are tracked from `PreToolUse` / `PostToolUse` / `PostToolUseFailure`, under the tool key with any `mcp__<server>__` prefix removed.
+- **Thinking.** The handler turns thinking off when a config does not set it. On the code's options, the code's own `thinking` stays unless the variation sets one.
 
 ## OTel Setup
 

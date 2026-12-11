@@ -94,6 +94,25 @@ const result = await toLangGraph(
 console.log(result.response);
 ```
 
+### Code-defined prompts — `resolveLangChainPrompt()`
+
+Keep your system prompt in code, link it to an AI Config variation with `ldcli sync prompts link`, and pass it through `resolveLangChainPrompt`. A compiled agent's prompt cannot change after `createAgent`, so it returns the pieces you build the agent with, plus callbacks to pass in each run.
+
+```ts
+import { createAgent } from 'langchain';
+import { resolveLangChainPrompt } from '@launchdarkly/ai-langchain-agents';
+
+const resolved = await resolveLangChainPrompt(SUPPORT_PROMPT, { key: 'support', context, linkedVariation: 'code', model });
+const agent = createAgent({ model: resolved.model ?? model, systemPrompt: resolved.prompt, tools });
+const result = await agent.invoke({ messages: [new HumanMessage(question)] }, { callbacks: resolved.callbacks });
+```
+
+- **The linked variation served:** your prompt and model, unchanged.
+- **Another variation served:** that variation's prompt, rendered, and a chat model built from its provider, model name and parameters, as the handler builds one (OpenAI, Anthropic or Bedrock). Its tools are not applied: you bind your own.
+- **Off, missing or unreachable, or another provider:** your own values, with no callbacks. The condition is logged once.
+
+Each root run the callbacks see is tracked as `config().invoke()` tracks one, with the variation's judges and shadows in the background once it succeeds. A run that throws is tracked as a failure.
+
 ## How It Works
 
 - Uses the system prompt and conversation history defined in your LaunchDarkly flag config.

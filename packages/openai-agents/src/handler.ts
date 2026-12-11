@@ -43,6 +43,7 @@ import type {
 } from '@openai/agents';
 import { Agent, Runner, tool } from '@openai/agents';
 import { type Context, context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
+import { type AnyAgent, mapVariationOntoAgent } from './agent-mapping.js';
 import { buildMaxTurns, buildModelSettings } from './model-parameters.js';
 import { buildOutputType } from './utils.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
@@ -198,7 +199,7 @@ function finishModelSpan(
   span.end();
 }
 
-function startToolSpan(toolName: string, toolCallId: string, parentContext: Context): Span {
+export function startToolSpan(toolName: string, toolCallId: string, parentContext: Context): Span {
   const span = trace.getTracer(TRACER_NAME).startSpan(`execute_tool ${toolName}`, undefined, parentContext);
   span.setAttribute('gen_ai.operation.name', 'execute_tool');
   span.setAttribute('gen_ai.tool.name', toolName);
@@ -210,7 +211,7 @@ function startToolSpan(toolName: string, toolCallId: string, parentContext: Cont
  * `endedSpans` is passed from paths where a `finally` may race this to the same span; elsewhere
  * there is exactly one end and the tracker is unnecessary.
  */
-function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
+export function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
   const exception = error instanceof Error ? error : new Error(String(error));
   span.recordException(exception);
   span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
@@ -229,7 +230,7 @@ function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
  * A string that is not JSON is returned unchanged rather than dropped: a truncated stream is worth
  * reporting verbatim, and reporting nothing would lose what the model asked for.
  */
-function toolArguments(raw: unknown): unknown {
+export function toolArguments(raw: unknown): unknown {
   if (typeof raw !== 'string') return raw;
   try {
     return JSON.parse(raw) as unknown;
@@ -314,19 +315,39 @@ const toToolDefinitions = (tools: ReadonlyArray<unknown>): ToolDefinitionInput[]
  * Wraps a resolved Agents-SDK model so each provider turn (`getResponse` / `getStreamedResponse`)
  * is bracketed by a `chat` child span with that turn's usage. The Agents SDK runs the loop
  * internally and exposes no per-turn hook, so intercepting the model is the reliable seam.
+ *
+ * `parent` is a function for a code-defined agent, whose copy serves every run of the request:
+ * each turn's span goes under the run it belongs to.
  */
-class SpanningModel implements Model {
+export class SpanningModel implements Model {
   constructor(
-    private readonly inner: Model,
-    private readonly config: AiConfigRep,
-    private readonly parentContext: Context,
-    private readonly captureContent: boolean,
+    private readonly inner: Model | (() => Promise<Model>),
+    private readonly config: Pick<AiConfigRep, 'model'>,
+    private readonly parent: Context | (() => Context),
+    private readonly captureContent: boolean | (() => boolean),
   ) {}
+
+  private get parentContext(): Context {
+    return typeof this.parent === 'function' ? this.parent() : this.parent;
+  }
+
+  private get capture(): boolean {
+    return typeof this.captureContent === 'function' ? this.captureContent() : this.captureContent;
+  }
+
+  private resolvedInner?: Promise<Model>;
+
+  /** The wrapped model, resolved once: a code agent's model name is resolved on its first turn. */
+  private model(): Promise<Model> {
+    if (typeof this.inner !== 'function') return Promise.resolve(this.inner);
+    this.resolvedInner ??= this.inner();
+    return this.resolvedInner;
+  }
 
   /** The request is the only place a `chat` span can learn what this turn actually saw. */
   private recordRequest(span: Span, request: ModelRequest): void {
-    if (!this.captureContent) return;
-    setInputContentAttributes(span, this.captureContent, {
+    if (!this.capture) return;
+    setInputContentAttributes(span, this.capture, {
       systemInstructions: request.systemInstructions,
       messages: requestMessages(request.input),
       toolDefinitions: toToolDefinitions(request.tools ?? []),
@@ -334,14 +355,20 @@ class SpanningModel implements Model {
   }
 
   async getResponse(request: ModelRequest): Promise<ModelResponse> {
-    const span = startModelSpan(this.config, this.parentContext);
+    const span = startModelSpan(this.config as AiConfigRep, this.parentContext);
     this.recordRequest(span, request);
     try {
-      const response = await this.inner.getResponse(request);
-      if (this.captureContent) {
-        setOutputContentAttributes(span, this.captureContent, responseMessages(response.output ?? []));
+      const inner = await this.model();
+      const response = await inner.getResponse(request);
+      if (this.capture) {
+        setOutputContentAttributes(span, this.capture, responseMessages(response.output ?? []));
       }
-      finishModelSpan(span, this.config, response.usage as unknown as Record<string, unknown>, finishReasons(response));
+      finishModelSpan(
+        span,
+        this.config as AiConfigRep,
+        response.usage as unknown as Record<string, unknown>,
+        finishReasons(response),
+      );
       return response;
     } catch (err) {
       failSpan(span, err);
@@ -350,7 +377,9 @@ class SpanningModel implements Model {
   }
 
   getStreamedResponse(request: ModelRequest): AsyncIterable<StreamEvent> {
-    const { inner, config, parentContext, captureContent } = this;
+    const { parentContext, capture: captureContent } = this;
+    const config = this.config as AiConfigRep;
+    const model = () => this.model();
     const recordRequest = (span: Span) => this.recordRequest(span, request);
     return (async function* () {
       const span = startModelSpan(config, parentContext);
@@ -360,6 +389,7 @@ class SpanningModel implements Model {
       let output: ReadonlyArray<unknown> | undefined;
       let reasons: string[] | undefined;
       try {
+        const inner = await model();
         for await (const event of inner.getStreamedResponse(request)) {
           // The terminal `response_done` event carries this turn's usage and its output items.
           if ((event as { type?: string }).type === 'response_done') {
@@ -402,7 +432,7 @@ class SpanningModel implements Model {
  * SDK's own provider — and with it the model cache and OpenAI client — rather than building a
  * fresh one per request.
  */
-function defaultModelProvider(): ModelProvider {
+export function defaultModelProvider(): ModelProvider {
   return new Runner().config.modelProvider;
 }
 
@@ -459,7 +489,10 @@ function attachToolSpanHooks(
   };
 }
 
-const buildAgentTools = (configTools: Record<string, Tool>, toolHandlers: Record<string, ToolHandlerFn | NativeTool>) =>
+export const buildAgentTools = (
+  configTools: Record<string, Tool>,
+  toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
+) =>
   Object.entries(configTools)
     .filter(([name]) => Object.hasOwn(toolHandlers, name) && isFunctionTool(name, toolHandlers[name]))
     .map(([name, toolConfig]) =>
@@ -528,7 +561,7 @@ function buildAgentAndPrompt(
   userInput: string,
   toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
   variables: Record<string, unknown>,
-  { includeOutputType = true }: { includeOutputType?: boolean } = {},
+  { includeOutputType = true, baseAgent }: { includeOutputType?: boolean; baseAgent?: AnyAgent } = {},
   history?: Message[],
 ) {
   let instructions: string | undefined;
@@ -559,6 +592,18 @@ function buildAgentAndPrompt(
       configMessages: config.instructions ? [] : configConversationTurns(config, variables),
     });
     prompt = toRunnerInput(turns);
+  }
+
+  if (baseAgent) {
+    // The code's agent, with the config applied to a copy by the same mapping `resolveOpenAIAgent`
+    // uses: its tools, guardrails and output type are what runs.
+    const functionTools = Object.fromEntries(
+      Object.entries(toolHandlers).filter(([, fn]) => typeof fn === 'function'),
+    ) as Record<string, ToolHandlerFn>;
+    const agent = baseAgent.clone(
+      mapVariationOntoAgent(baseAgent, config, { instructions, toolHandlers: functionTools }),
+    );
+    return { agent, prompt, instructions };
   }
 
   const tools = config.tools ? buildAgentTools(config.tools, toolHandlers) : [];
@@ -599,13 +644,30 @@ function promptToSpanMessages(prompt: string | OpenAIInputItem[]): SpanMessage[]
   }));
 }
 
-export function createOpenAIAgentsHandler({ captureContent }: ContentCaptureOptions = {}): ProviderHandler {
+/**
+ * The OpenAI Agents handler. With `agent`, a code-defined agent, each generation runs a copy of it
+ * with the config's instructions, model, model settings and tool selection applied, the same
+ * mapping `resolveOpenAIAgent` uses, so the agent's own tools, guardrails and output type are what
+ * runs: for offline evaluations of an agent kept in code. Without it, the agent is built from the
+ * config.
+ */
+export function createOpenAIAgentsHandler({
+  captureContent,
+  agent,
+}: ContentCaptureOptions & {
+  /** A code-defined agent to run each generation on a copy of. */
+  // biome-ignore lint/suspicious/noExplicitAny: an Agent of any context and output type
+  agent?: Agent<any, any>;
+} = {}): ProviderHandler {
   reportUsage('openai-agents.createOpenAIAgentsHandler', LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
-  return createOpenAIAgentsHandlerInternal({ captureContent });
+  return createOpenAIAgentsHandlerInternal({ captureContent, agent });
 }
 
 /** `createOpenAIAgentsHandler` without the `$ld:ai:sdk:usage` report. Package-internal; not exported from the package index. */
-export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCaptureOptions = {}): ProviderHandler {
+export function createOpenAIAgentsHandlerInternal({
+  captureContent,
+  agent: baseAgent,
+}: ContentCaptureOptions & { agent?: AnyAgent } = {}): ProviderHandler {
   const handler = createHandlerInternal(
     ['OpenAI', 'agent'],
     async (
@@ -631,7 +693,7 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
           userInput,
           toolHandlers,
           variables,
-          undefined,
+          { baseAgent },
           history,
         );
         setInputContentAttributes(span, captureContent, {
@@ -657,7 +719,12 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
           span.setStatus({ code: SpanStatusCode.OK });
           span.end();
           // When outputFormat is set the Agents SDK returns a parsed object; pass it through directly.
-          const output = config.outputFormat ? finalOutput : String(finalOutput);
+          // A code agent's own output type is serialized.
+          const output = config.outputFormat
+            ? finalOutput
+            : typeof finalOutput === 'string'
+              ? finalOutput
+              : JSON.stringify(finalOutput);
           return { output, usage: { input_tokens: inputTokens, output_tokens: outputTokens } };
         } catch (err) {
           toolTelemetry.closeOpenSpans(err);
@@ -700,6 +767,7 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
         variables,
         {
           includeOutputType: false,
+          baseAgent,
         },
         history,
       );

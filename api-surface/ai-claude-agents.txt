@@ -22,4 +22,5 @@ ClaudeWebSearch
 ClaudeWrite
 createClaudeAgentsHandler  usage=claude-agents.createClaudeAgentsHandler
 createClaudeAgentsSkillsHandler  usage=claude-agents.createClaudeAgentsSkillsHandler
++ resolveClaudeAgentOptions  usage=claude-agents.resolveClaudeAgentOptions  # joining: code-defined prompts and agents
 toClaudeAgents  usage=claude-agents.toClaudeAgents

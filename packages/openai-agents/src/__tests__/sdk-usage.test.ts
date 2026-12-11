@@ -4,6 +4,7 @@
 
 import type { LDClientInterface, LDContext } from '@launchdarkly/ai-server';
 import { initClient, shutdown } from '@launchdarkly/ai-server';
+import { Agent } from '@openai/agents';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { usageRows } from '../../../../scripts/api-surface.mjs';
 import {
@@ -72,6 +73,9 @@ const fire = (call: () => unknown): Promise<void> => {
  * function the package exports under the name the list gives.
  */
 const CALLS: Record<string, Call[]> = {
+  'openai-agents.resolveOpenAIAgent': [
+    (fn) => settle(fn(new Agent({ name: 'code' }), { key: 'k', context: ctx, linkedVariation: 'code' })),
+  ],
   'openai-agents.openaiAgents': [(fn) => settle(fn('k', 'q', ctx))],
   'openai-agents.createOpenAIAgentsHandler': [(fn) => fire(() => fn())],
   'openai-agents.openaiGraph': [

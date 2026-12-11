@@ -10,4 +10,6 @@ createLangChainAgentsHandler  usage=langchain-agents.createLangChainAgentsHandle
 langchainAgents  usage=langchain-agents.langchainAgents
 langchainGraph  usage=langchain-agents.langchainGraph
 LangChainModelSource
++ LangChainResolvedPrompt  # joining: code-defined prompts and agents
++ resolveLangChainPrompt  usage=langchain-agents.resolveLangChainPrompt  # joining: code-defined prompts and agents
 toLangGraph  usage=langchain-agents.toLangGraph

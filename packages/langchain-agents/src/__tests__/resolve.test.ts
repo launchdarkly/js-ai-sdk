@@ -1,0 +1,270 @@
+// The real LangChain agent runs here, with a fake chat model, so the callbacks see LangChain's own
+// callback machinery.
+import { AIMessage, HumanMessage } from '@langchain/core/messages';
+import { tool } from '@langchain/core/tools';
+import { FakeChatModel } from '@langchain/core/utils/testing';
+import {
+  initClient,
+  type LDClientInterface,
+  type LDContext,
+  type ProviderHandler,
+  shutdown,
+} from '@launchdarkly/ai-server';
+import { context, trace } from '@opentelemetry/api';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
+import { createAgent } from 'langchain';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { resetCodeDefinedForTesting, waitForCodeRunsForTesting } from '../../../client/src/code-defined.js';
+import { resolveLangChainPrompt } from '../resolve.js';
+
+const CONTEXT: LDContext = { kind: 'user', key: 'u1' };
+const BOOKKEEPING = new Set(['$ld:ai:sdk:usage', '$ld:ai:sdk:info']);
+const CODE_PROMPT = 'You are the code prompt.';
+
+const exporter = new InMemorySpanExporter();
+const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+beforeAll(() => {
+  context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+  trace.setGlobalTracerProvider(provider);
+});
+
+/** Replies with each scripted message in turn. */
+class ScriptedModel extends FakeChatModel {
+  constructor(private readonly replies: Array<AIMessage | Error>) {
+    super({});
+  }
+
+  bindTools() {
+    return this;
+  }
+
+  async _generate(): Promise<{ generations: Array<{ text: string; message: AIMessage }> }> {
+    const next = this.replies.shift();
+    if (!next) throw new Error('script is empty');
+    if (next instanceof Error) throw next;
+    return { generations: [{ text: String(next.content), message: next }] };
+  }
+}
+
+const usage = { input_tokens: 10, output_tokens: 5, total_tokens: 15 };
+const reply = (content: string) => new AIMessage({ content, usage_metadata: usage });
+const toolCall = () =>
+  new AIMessage({ content: '', tool_calls: [{ id: 'c1', name: 'lookup', args: { q: 'x' } }], usage_metadata: usage });
+
+const lookup = tool(async ({ q }: { q: string }) => `found ${q}`, {
+  name: 'lookup',
+  description: 'Look up',
+  schema: z.object({ q: z.string() }),
+});
+
+type FakeClient = LDClientInterface & { track: ReturnType<typeof vi.fn> };
+function makeClient(values: Record<string, unknown>, reason: unknown = { kind: 'FALLTHROUGH' }): FakeClient {
+  return {
+    variation: vi.fn(async (key: string, _c: unknown, fallback: unknown) => values[key] ?? fallback),
+    variationDetail: vi.fn(async (key: string, _c: unknown, fallback: unknown) =>
+      key in values ? { value: values[key], reason } : { value: fallback, reason },
+    ),
+    track: vi.fn(),
+    flush: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockResolvedValue(undefined),
+  } as unknown as FakeClient;
+}
+
+const variation = (key: string, overrides: Record<string, unknown> = {}) => ({
+  _ldMeta: { enabled: true, variationKey: key, version: 5, mode: 'agent' },
+  model: { name: 'gpt-4o', parameters: { temperature: 0.4 } },
+  provider: { name: 'OpenAI' },
+  instructions: key === 'code' ? CODE_PROMPT : 'Served prompt for {{ldContext.key}}.',
+  ...overrides,
+});
+
+const events = (client: FakeClient) =>
+  client.track.mock.calls.filter((c) => !BOOKKEEPING.has(c[0])).map((c) => [c[0], c[2] ?? {}, c[3]] as const);
+const names = (client: FakeClient) => events(client).map(([n]) => n);
+const spans = () => exporter.getFinishedSpans();
+const roots = () => spans().filter((s) => s.name === 'invoke_agent');
+
+let client: FakeClient;
+const serve = async (value: unknown, extra: Record<string, unknown> = {}) => {
+  client = makeClient({ 'prompt-key': value, ...extra });
+  await initClient(client);
+};
+const ARGS = { key: 'prompt-key', context: CONTEXT, linkedVariation: 'code' };
+
+const logs = () => ({
+  info: vi.spyOn(console, 'info').mockImplementation(() => {}),
+  warn: vi.spyOn(console, 'warn').mockImplementation(() => {}),
+  error: vi.spyOn(console, 'error').mockImplementation(() => {}),
+  debug: vi.spyOn(console, 'debug').mockImplementation(() => {}),
+});
+let log: ReturnType<typeof logs>;
+const codeLogs = (level: keyof ReturnType<typeof logs>) =>
+  log[level].mock.calls.filter((c) => !String(c[0]).includes('OpenTelemetry'));
+
+beforeEach(async () => {
+  await shutdown();
+  resetCodeDefinedForTesting();
+  exporter.reset();
+  log = logs();
+  process.env.OPENAI_API_KEY ??= 'test-key-not-used';
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await shutdown();
+});
+
+/** Runs the agent the app builds from `resolved`, with its callbacks. */
+async function runAgent(
+  resolved: Awaited<ReturnType<typeof resolveLangChainPrompt>>,
+  model: ScriptedModel,
+  question = 'hi',
+) {
+  const agent = createAgent({ model, tools: [lookup], systemPrompt: resolved.prompt });
+  return agent.invoke({ messages: [new HumanMessage(question)] }, { callbacks: resolved.callbacks });
+}
+
+describe('resolveLangChainPrompt: what each served condition returns', () => {
+  it('returns the code prompt and model on the linked variation, with tracking callbacks', async () => {
+    await serve(variation('code'));
+    const model = new ScriptedModel([reply('done')]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    expect(resolved).toMatchObject({ prompt: CODE_PROMPT, source: 'linked', variationKey: 'code' });
+    expect(resolved.model).toBe(model);
+    expect(resolved.callbacks).toHaveLength(1);
+    await runAgent(resolved, model);
+    expect(names(client)).toEqual([
+      '$ld:ai:duration:total',
+      '$ld:ai:generation:success',
+      '$ld:ai:tokens:total',
+      '$ld:ai:tokens:input',
+      '$ld:ai:tokens:output',
+    ]);
+    expect(events(client)[0][1]).toMatchObject({ variationKey: 'code', version: 5 });
+  });
+
+  it('returns the served prompt and a model built from the variation otherwise, and warns once about its tools', async () => {
+    await serve(
+      variation('candidate', {
+        tools: { lookup: { name: 'lookup', type: 'function', parameters: { type: 'object', properties: {} } } },
+      }),
+    );
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, ARGS);
+    expect(resolved.prompt).toBe('Served prompt for u1.');
+    expect(resolved.source).toBe('variation');
+    expect((resolved.model as unknown as { model: string }).model).toBe('gpt-4o');
+    expect((resolved.model as unknown as { temperature: number }).temperature).toBe(0.4);
+    await resolveLangChainPrompt(CODE_PROMPT, ARGS);
+    expect(codeLogs('warn')).toHaveLength(1);
+  });
+
+  it('returns the code values, untracked, for a provider with no LangChain integration here', async () => {
+    await serve(variation('candidate', { provider: { name: 'Mistral' } }));
+    const model = new ScriptedModel([]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    expect(resolved).toMatchObject({ prompt: CODE_PROMPT, source: 'fallback', callbacks: [] });
+    expect(resolved.model).toBe(model);
+    expect(codeLogs('warn')).toHaveLength(1);
+  });
+
+  it.each([
+    ['turned off', () => makeClient({ 'prompt-key': { _ldMeta: { enabled: false } } }), 'info'],
+    ['missing', () => makeClient({}, { kind: 'ERROR', errorKind: 'FLAG_NOT_FOUND' }), 'warn'],
+    ['not ready', () => makeClient({}, { kind: 'ERROR', errorKind: 'CLIENT_NOT_READY' }), 'warn'],
+    ['invalid', () => makeClient({ 'prompt-key': { _ldMeta: { enabled: true } } }), 'warn'],
+  ] as const)('returns the code values, untracked, when the config is %s', async (_, make, level) => {
+    client = make();
+    await initClient(client);
+    const model = new ScriptedModel([reply('done')]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    expect(resolved.prompt).toBe(CODE_PROMPT);
+    expect(resolved.model).toBe(model);
+    expect(resolved.callbacks).toEqual([]);
+    await runAgent(resolved, model);
+    expect(events(client)).toEqual([]);
+    await resolveLangChainPrompt(CODE_PROMPT, ARGS);
+    expect(codeLogs(level)).toHaveLength(1);
+  });
+
+  it('reports langchain-agents.resolveLangChainPrompt once, and nothing from its callbacks', async () => {
+    await serve(variation('code'));
+    const model = new ScriptedModel([reply('a')]);
+    await runAgent(await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never }), model);
+    const helpers = client.track.mock.calls.filter((c) => c[0] === '$ld:ai:sdk:usage').map((c) => c[2]?.helper);
+    expect(helpers).toEqual(['langchain-agents.resolveLangChainPrompt']);
+  });
+});
+
+describe('tracking a run through the callbacks', () => {
+  it('gives a one-tool run one invoke_agent, a chat span per turn and one execute_tool, under one runId', async () => {
+    await serve(variation('code'));
+    const model = new ScriptedModel([toolCall(), reply('answer')]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    await runAgent(resolved, model);
+    expect(roots()).toHaveLength(1);
+    const rootId = roots()[0].spanContext().spanId;
+    const children = spans()
+      .filter((s) => s.parentSpanContext?.spanId === rootId)
+      .map((s) => s.name);
+    expect(children.filter((n) => n.startsWith('chat '))).toHaveLength(2);
+    expect(children.filter((n) => n === 'execute_tool lookup')).toHaveLength(1);
+    expect(new Set(events(client).map(([, d]) => d.runId)).size).toBe(1);
+    expect(events(client).find(([n]) => n === '$ld:ai:tool_call')?.[1]).toMatchObject({ toolKey: 'lookup' });
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:total')?.[2]).toBe(30);
+  });
+
+  it('gives two runs, and two concurrent runs, their own runIds', async () => {
+    await serve(variation('code'));
+    const model = new ScriptedModel([reply('a'), reply('b'), reply('c'), reply('d')]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    await runAgent(resolved, model);
+    await runAgent(resolved, model);
+    await Promise.all([runAgent(resolved, model, 'x'), runAgent(resolved, model, 'y')]);
+    expect(new Set(events(client).map(([, d]) => d.runId)).size).toBe(4);
+    expect(roots()).toHaveLength(4);
+  });
+
+  it('tracks a run that throws as a failure, exactly, and the app gets the error', async () => {
+    await serve(variation('code'));
+    const model = new ScriptedModel([new Error('model down')]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    await expect(runAgent(resolved, model)).rejects.toThrow('model down');
+    expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+  });
+
+  it('hands the app the result when the client track throws', async () => {
+    await serve(variation('code'));
+    client.track.mockImplementation(() => {
+      throw new Error('track failed');
+    });
+    const model = new ScriptedModel([reply('fine')]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    const result = await runAgent(resolved, model);
+    expect(result.messages.at(-1)?.content).toBe('fine');
+  });
+
+  it('runs the judges in the background once the run succeeded', async () => {
+    const order: string[] = [];
+    const judge = (async () => {
+      order.push('judge');
+      return { output: '{"score":1,"reasoning":"ok"}', usage: {} };
+    }) as unknown as ProviderHandler;
+    judge.providesFor = ['JudgeProvider', 'messages'];
+    await serve(variation('code', { judgeConfiguration: { judges: [{ key: 'judge', samplingRate: 1 }] } }), {
+      judge: {
+        _ldMeta: { enabled: true, variationKey: 'j', mode: 'judge' },
+        model: { name: 'j' },
+        provider: { name: 'JudgeProvider' },
+        messages: [{ role: 'system', content: 'Judge.' }],
+      },
+    });
+    const model = new ScriptedModel([reply('answer')]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never, handlers: [judge] });
+    await runAgent(resolved, model);
+    order.push('returned');
+    await waitForCodeRunsForTesting();
+    expect(order).toEqual(['returned', 'judge']);
+  });
+});

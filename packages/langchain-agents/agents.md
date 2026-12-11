@@ -28,6 +28,7 @@ The handler is model-agnostic — it accepts any `BaseChatModel`. The default is
 | `src/graph.ts` | `langchainGraph()` convenience wrapper around `graph()` |
 | `src/native-graph.ts` | `toLangGraph()` native graph adapter |
 | `src/index.ts` | Barrel: re-exports all public symbols |
+| `src/resolve.ts` | `resolveLangChainPrompt()` and `LangChainResolvedPrompt` — code-defined prompts, and the callbacks that track each root run |
 
 ---
 
@@ -154,6 +155,10 @@ Span attributes set after the agent run:
 On error: `span.recordException(err)`, status ERROR, span ended, error re-thrown.
 
 ---
+
+## Code-defined prompts (`src/resolve.ts`)
+
+`resolveLangChainPrompt` calls the core's `resolveCodeDefinedInternal`. Its callbacks key each run on LangChain's root run id and map every child run id to its root through `parentRunId`, so one result's callbacks track concurrent runs. LangChain's callback manager passes a chain start's `parentRunId` fourth, not where the declared method signature puts it, so both positions are read. Every callback is synchronous, as in `buildSpanCallbacks`.
 
 ## OTel Setup
 

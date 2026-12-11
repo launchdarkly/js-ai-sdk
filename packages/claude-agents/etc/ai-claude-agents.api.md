@@ -12,9 +12,11 @@ import { GraphStreamEvent } from '@launchdarkly/ai-server';
 import { LDContext } from '@launchdarkly/ai-server';
 import { Message } from '@launchdarkly/ai-server';
 import { NativeTool } from '@launchdarkly/ai-server';
+import type { Options } from '@anthropic-ai/claude-agent-sdk';
 import { ProviderGraphResponse } from '@launchdarkly/ai-server';
 import { ProviderHandler } from '@launchdarkly/ai-server';
 import { ProviderResponse } from '@launchdarkly/ai-server';
+import { ResolveOptions } from '@launchdarkly/ai-server';
 import { SettingSource } from '@anthropic-ai/claude-agent-sdk';
 import { ToolHandlerFn } from '@launchdarkly/ai-server';
 
@@ -75,6 +77,9 @@ export function createClaudeAgentsHandler(options?: ContentCaptureOptions & Clau
 
 // @public
 export function createClaudeAgentsSkillsHandler(options?: ClaudeAgentsSkillsHandlerOptions): ProviderHandler;
+
+// @public
+export function resolveClaudeAgentOptions(options: Options, args: ResolveOptions): Promise<Options>;
 
 // @public
 export const toClaudeAgents: (defPromise: Promise<GraphDefinition>, opts?: {

@@ -41,7 +41,8 @@ That call is the whole integration. Everything it does is configured in LaunchDa
     - [3c. `graph(key, options)](#3c-graphkey-options)`
     - [3d. `resolveGraph(key, options)](#3d-resolvegraphkey-options)`
     - [3e. Framework-native graph runners](#3e-framework-native-graph-runners)
-    - [3f. Built-in / native tools (`NativeTool`)](#3f-built-in--native-tools-nativetool)
+    - [3f. Code-defined prompts and agents](#3f-code-defined-prompts-and-agents)
+    - [3g. Built-in / native tools (`NativeTool`)](#3g-built-in--native-tools-nativetool)
 - [Managing configuration](#managing-configuration)
   - [Global registry](#global-registry)
   - [Scoping configuration](#scoping-configuration)
@@ -438,7 +439,25 @@ All three runners:
 
 ---
 
-#### 3f. Built-in / native tools (`NativeTool`)
+#### 3f. Code-defined prompts and agents
+
+To get runtime control over a prompt or agent you keep in code, pass it through your framework's `resolve` call, for example `resolveOpenAIAgent` (one line); without that call, synced prompts get offline evaluations and visibility only. The code's definition is the default, and LaunchDarkly decides per request: the linked variation runs your content unchanged, another variation (an experiment arm, a guarded rollout's candidate) runs on a copy, and an off or missing config runs your own object, untracked. You keep running your framework yourself.
+
+| Framework | Call | Package |
+| --- | --- | --- |
+| OpenAI Agents SDK | `resolveOpenAIAgent(agent, options)` | `@launchdarkly/ai-openai-agents` |
+| Claude Agent SDK | `resolveClaudeAgentOptions(options, args)` | `@launchdarkly/ai-claude-agents` |
+| LangChain | `resolveLangChainPrompt(prompt, args)` | `@launchdarkly/ai-langchain-agents` |
+| Any provider SDK | `resolvePrompt(prompt, args)`, then `track(call)` | `@launchdarkly/ai-server` |
+
+```ts
+const agent = await resolveOpenAIAgent(supportAgent, { key: 'support-agent', context, linkedVariation: 'code' });
+const result = await run(agent, question);
+```
+
+`linkedVariation` is the variation `ldcli sync prompts link` publishes your code to. See each package's README for what is mapped and how runs are tracked.
+
+#### 3g. Built-in / native tools (`NativeTool`)
 
 Some provider SDKs expose built-in capabilities (e.g. `WebSearch` in the Claude Agent SDK) that are handled natively by the provider rather than dispatched to a user function. Use a `NativeTool` sentinel in `toolHandlers` to opt in:
 

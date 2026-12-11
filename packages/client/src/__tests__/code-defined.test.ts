@@ -1,0 +1,668 @@
+import { context as otelContext, trace } from '@opentelemetry/api';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import {
+  BasicTracerProvider,
+  InMemorySpanExporter,
+  type ReadableSpan,
+  SimpleSpanProcessor,
+} from '@opentelemetry/sdk-trace-base';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { mockLdInit } = vi.hoisted(() => ({ mockLdInit: vi.fn() }));
+vi.mock('@launchdarkly/node-server-sdk', () => ({ init: (...args: unknown[]) => mockLdInit(...args) }));
+
+import { resetCodeDefinedForTesting, resolveCodeDefinedInternal, waitForCodeRunsForTesting } from '../code-defined.js';
+import { initClient, shutdown } from '../lifecycle.js';
+import { resolvePrompt, responseText, responseUsage } from '../resolve-prompt.js';
+import { configure } from '../sdk-options.js';
+import { waitForShadowsForTesting } from '../shadow-requests.js';
+import type { JudgeTask, LDClientInterface, LDContext, Message, ProviderHandler, ShadowTask } from '../types.js';
+
+const CONTEXT: LDContext = { kind: 'user', key: 'u1' };
+const FALLTHROUGH = { kind: 'FALLTHROUGH' };
+const BOOKKEEPING = new Set(['$ld:ai:sdk:usage', '$ld:ai:sdk:info']);
+const CODE_PROMPT = 'You are the code prompt.';
+
+const exporter = new InMemorySpanExporter();
+const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+
+beforeAll(() => {
+  otelContext.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+  trace.setGlobalTracerProvider(provider);
+});
+
+function variation(key: string, overrides: Record<string, unknown> = {}, meta: Record<string, unknown> = {}) {
+  return {
+    _ldMeta: { enabled: true, variationKey: key, version: 3, mode: 'completion', ...meta },
+    model: { name: 'gpt-4o', parameters: { temperature: 0.2 } },
+    provider: { name: 'OpenAI' },
+    instructions: key === 'code' ? CODE_PROMPT : 'Hello {{name}} from {{ldContext.key}}.',
+    ...overrides,
+  };
+}
+
+function judgeVariation() {
+  return {
+    _ldMeta: { enabled: true, variationKey: 'j', version: 1, mode: 'judge' },
+    model: { name: 'judge-model' },
+    provider: { name: 'OpenAI' },
+    messages: [{ role: 'system', content: 'Judge it.' }],
+    evaluationMetricKey: '$ld:ai:judge:accuracy',
+  };
+}
+
+type FakeClient = LDClientInterface & {
+  track: ReturnType<typeof vi.fn>;
+  variation: ReturnType<typeof vi.fn>;
+  variationDetail: ReturnType<typeof vi.fn>;
+};
+
+/** A client serving `values` by flag key, with `reason` on the AI Config's evaluation. */
+function makeClient(values: Record<string, unknown>, reason: unknown = FALLTHROUGH): FakeClient {
+  return {
+    variation: vi.fn(async (key: string, _ctx: unknown, fallback: unknown) => values[key] ?? fallback),
+    variationDetail: vi.fn(async (key: string, _ctx: unknown, fallback: unknown) =>
+      key in values ? { value: values[key], reason } : { value: fallback, reason },
+    ),
+    track: vi.fn(),
+    flush: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockResolvedValue(undefined),
+  } as unknown as FakeClient;
+}
+
+type Event = [name: string, data: Record<string, unknown>, value: unknown];
+const events = (client: FakeClient): Event[] =>
+  client.track.mock.calls
+    .filter((c) => !BOOKKEEPING.has(c[0]))
+    .map((c) => [c[0], (c[2] ?? {}) as Record<string, unknown>, c[3]]);
+const names = (client: FakeClient) => events(client).map(([name]) => name);
+const usageHelpers = (client: FakeClient) =>
+  client.track.mock.calls.filter((c) => c[0] === '$ld:ai:sdk:usage').map((c) => c[2]?.helper);
+
+function recordingHandler(provider: string, mode: string, output: string, onCall?: () => void): ProviderHandler {
+  const handler = (async () => {
+    onCall?.();
+    return { output, usage: { input_tokens: 1, output_tokens: 1 } };
+  }) as unknown as ProviderHandler;
+  handler.providesFor = [provider, mode as 'messages'];
+  return handler;
+}
+
+const chatResponse = (text = 'answer') => ({
+  choices: [{ message: { role: 'assistant', content: text } }],
+  usage: { prompt_tokens: 7, completion_tokens: 3 },
+});
+
+const spy = () => ({
+  debug: vi.spyOn(console, 'debug').mockImplementation(() => {}),
+  info: vi.spyOn(console, 'info').mockImplementation(() => {}),
+  warn: vi.spyOn(console, 'warn').mockImplementation(() => {}),
+  error: vi.spyOn(console, 'error').mockImplementation(() => {}),
+});
+
+let logs: ReturnType<typeof spy>;
+/** The calls at `level` that are not about the test's own OpenTelemetry setup. */
+const codeLogs = (level: keyof ReturnType<typeof spy>) =>
+  logs[level].mock.calls.filter((c) => !String(c[0]).includes('OpenTelemetry'));
+
+beforeEach(async () => {
+  await shutdown();
+  resetCodeDefinedForTesting();
+  exporter.reset();
+  logs = spy();
+  delete process.env.LD_SDK_KEY;
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await shutdown();
+});
+
+const ARGS = { key: 'prompt-key', context: CONTEXT, linkedVariation: 'code' };
+
+describe('resolvePrompt: what each served condition returns', () => {
+  it('returns the code prompt unchanged on the linked variation, tracked under it', async () => {
+    const client = makeClient({ 'prompt-key': variation('code') });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, { ...ARGS, model: 'gpt-4o' });
+    expect(resolved).toMatchObject({ prompt: CODE_PROMPT, source: 'linked', variationKey: 'code', model: 'gpt-4o' });
+
+    const response = await resolved.track(() => chatResponse(), { input: 'hi' });
+    expect(response).toEqual(chatResponse());
+    const tracked = events(client);
+    expect(tracked.map(([n]) => n)).toEqual([
+      '$ld:ai:duration:total',
+      '$ld:ai:generation:success',
+      '$ld:ai:tokens:total',
+      '$ld:ai:tokens:input',
+      '$ld:ai:tokens:output',
+    ]);
+    expect(tracked[0][1]).toMatchObject({ configKey: 'prompt-key', variationKey: 'code', version: 3 });
+    expect(new Set(tracked.map(([, d]) => d.runId)).size).toBe(1);
+    expect(tracked.find(([n]) => n === '$ld:ai:tokens:total')?.[2]).toBe(10);
+    expect(codeLogs('info')).toHaveLength(0);
+  });
+
+  it('does not render a template in the code prompt on the linked variation', async () => {
+    await initClient(makeClient({ 'prompt-key': variation('code', { instructions: 'Hi {{name}}' }) }));
+    const resolved = await resolvePrompt('Hi {{name}}', { ...ARGS, variables: { name: 'Ada' } });
+    expect(resolved.prompt).toBe('Hi {{name}}');
+  });
+
+  it('returns the served variation rendered, with its model and merged parameters', async () => {
+    const client = makeClient({ 'prompt-key': variation('candidate') });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, {
+      ...ARGS,
+      variables: { name: 'Ada' },
+      model: 'gpt-4o-mini',
+      provider: 'OpenAI',
+      parameters: { temperature: 1, top_p: 0.5 },
+    });
+    expect(resolved).toMatchObject({
+      prompt: 'Hello Ada from u1.',
+      model: 'gpt-4o',
+      provider: 'OpenAI',
+      parameters: { temperature: 0.2, top_p: 0.5 },
+      source: 'variation',
+      variationKey: 'candidate',
+    });
+    await resolved.track(() => chatResponse(), { input: 'hi' });
+    expect(events(client)[0][1]).toMatchObject({ variationKey: 'candidate', modelName: 'gpt-4o' });
+  });
+
+  it('treats a key that differs from linkedVariation only by case as another variation', async () => {
+    await initClient(makeClient({ 'prompt-key': variation('Code') }));
+    const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(resolved.source).toBe('variation');
+  });
+
+  it.each([
+    ['turned off', () => makeClient({ 'prompt-key': { ...variation('code'), _ldMeta: { enabled: false } } }), 'info'],
+    ['missing', () => makeClient({}, { kind: 'ERROR', errorKind: 'FLAG_NOT_FOUND' }), 'warn'],
+    ['missing without a reason', () => makeClient({}, undefined), 'warn'],
+    ['not ready', () => makeClient({}, { kind: 'ERROR', errorKind: 'CLIENT_NOT_READY' }), 'warn'],
+    ['invalid', () => makeClient({ 'prompt-key': { _ldMeta: { enabled: true }, model: 'not-an-object' } }), 'warn'],
+  ] as const)('returns the code prompt untracked when the config is %s, and logs once at %s', async (_, client, level) => {
+    const fake = client();
+    await initClient(fake);
+    const prompt = [{ role: 'system', content: CODE_PROMPT }] as Message[];
+    const resolved = await resolvePrompt(prompt, { ...ARGS, model: 'm', parameters: { a: 1 } });
+    expect(resolved.prompt).toBe(prompt);
+    expect(resolved.source).toBe('fallback');
+    expect(resolved.model).toBe('m');
+    await expect(resolved.track(() => 'x', { input: 'hi' })).resolves.toBe('x');
+    expect(events(fake)).toEqual([]);
+    expect(exporter.getFinishedSpans()).toEqual([]);
+    expect(codeLogs(level)).toHaveLength(1);
+
+    await resolvePrompt(prompt, ARGS);
+    expect(codeLogs(level)).toHaveLength(1);
+  });
+
+  it('returns the code prompt untracked, and warns once, when the client is unreachable', async () => {
+    mockLdInit.mockImplementation(() => {
+      throw new Error('no SDK key');
+    });
+    const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(resolved.prompt).toBe(CODE_PROMPT);
+    expect(resolved.source).toBe('fallback');
+    expect(codeLogs('warn')).toHaveLength(1);
+    await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(codeLogs('warn')).toHaveLength(1);
+  });
+
+  it('returns a value and does not raise for a client whose every method throws', async () => {
+    const throwing = {
+      variation: () => {
+        throw new Error('boom');
+      },
+      variationDetail: () => {
+        throw new Error('boom');
+      },
+      track: () => {
+        throw new Error('boom');
+      },
+      flush: async () => {},
+      close: async () => {},
+    } as unknown as LDClientInterface;
+    await initClient(throwing);
+    const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(resolved.source).toBe('fallback');
+    await expect(resolved.track(() => 'x')).resolves.toBe('x');
+  });
+
+  it('rejects only for invalid arguments', async () => {
+    await initClient(makeClient({ 'prompt-key': variation('code') }));
+    await expect(resolvePrompt(CODE_PROMPT, { ...ARGS, linkedVariation: '' })).rejects.toThrow(TypeError);
+    await expect(resolvePrompt(CODE_PROMPT, { ...ARGS, skipJudges: true })).rejects.toThrow(/onJudgeTask/);
+    await expect(resolvePrompt(CODE_PROMPT, { ...ARGS, skipShadows: true })).rejects.toThrow(/onShadowTask/);
+  });
+
+  it('never mutates the code prompt, on any row', async () => {
+    const prompt: Message[] = [
+      { role: 'system', content: CODE_PROMPT },
+      { role: 'user', content: 'hello' },
+    ];
+    const before = structuredClone(prompt);
+    for (const value of [variation('code'), variation('candidate'), { _ldMeta: { enabled: false } }]) {
+      await shutdown();
+      await initClient(makeClient({ 'prompt-key': value }));
+      const resolved = await resolvePrompt(prompt, ARGS);
+      await resolved.track(() => chatResponse(), { input: 'q' });
+      expect(prompt).toEqual(before);
+    }
+  });
+});
+
+describe('resolvePrompt: prompt shapes', () => {
+  it('turns a message variation into one instruction string, and drops non-system messages with one warning', async () => {
+    const messages = [
+      { role: 'system', content: 'First.' },
+      { role: 'system', content: 'Second.' },
+      { role: 'user', content: 'Dropped.' },
+    ];
+    await initClient(makeClient({ 'prompt-key': variation('candidate', { instructions: undefined, messages }) }));
+    const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(resolved.prompt).toBe('First.\nSecond.');
+    expect(codeLogs('warn')).toHaveLength(1);
+    await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(codeLogs('warn')).toHaveLength(1);
+  });
+
+  it('turns an instruction variation into one system message for a message-list prompt', async () => {
+    await initClient(makeClient({ 'prompt-key': variation('candidate') }));
+    const resolved = await resolvePrompt([{ role: 'system', content: CODE_PROMPT }] as Message[], {
+      ...ARGS,
+      variables: { name: 'Ada' },
+    });
+    expect(resolved.prompt).toEqual([{ role: 'system', content: 'Hello Ada from u1.' }]);
+  });
+});
+
+describe('resolvePrompt: the drift signal', () => {
+  it('marks the root span only when the linked variation differs from the code, and logs once at info', async () => {
+    await initClient(makeClient({ 'prompt-key': variation('code') }));
+    const same = await resolvePrompt(`${CODE_PROMPT}  \n`, ARGS);
+    await same.track(() => chatResponse());
+    expect(same.prompt).toBe(`${CODE_PROMPT}  \n`);
+    expect(root().attributes['launchdarkly.code.drift']).toBeUndefined();
+    expect(codeLogs('info')).toHaveLength(0);
+
+    exporter.reset();
+    const differs = await resolvePrompt('A newer code prompt.', ARGS);
+    expect(differs.prompt).toBe('A newer code prompt.');
+    await differs.track(() => chatResponse());
+    expect(root().attributes['launchdarkly.code.drift']).toBe(true);
+    expect(codeLogs('info')).toHaveLength(1);
+    await resolvePrompt('A newer code prompt.', ARGS);
+    expect(codeLogs('info')).toHaveLength(1);
+  });
+});
+
+const root = (): ReadableSpan => {
+  const roots = exporter.getFinishedSpans().filter((s) => s.name === 'invoke_agent');
+  expect(roots).toHaveLength(1);
+  return roots[0];
+};
+
+describe('ResolvedPrompt.track', () => {
+  it('records one invoke_agent root with one chat child, under the caller span', async () => {
+    const client = makeClient({ 'prompt-key': variation('code') });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, { ...ARGS, model: 'gpt-4o', provider: 'OpenAI' });
+    await trace.getTracer('app').startActiveSpan('app', async (span) => {
+      await resolved.track(() => chatResponse(), { input: 'hi' });
+      span.end();
+    });
+    const spans = exporter.getFinishedSpans();
+    const app = spans.find((s) => s.name === 'app');
+    const chat = spans.find((s) => s.name === 'chat gpt-4o');
+    expect(root().parentSpanContext?.spanId).toBe(app?.spanContext().spanId);
+    expect(chat?.parentSpanContext?.spanId).toBe(root().spanContext().spanId);
+    expect(root().attributes['launchdarkly.run.id']).toBe(events(client)[0][1].runId);
+    expect(chat?.attributes['gen_ai.usage.input_tokens']).toBe(7);
+  });
+
+  it('makes each track call its own run', async () => {
+    const client = makeClient({ 'prompt-key': variation('code') });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
+    await resolved.track(() => chatResponse());
+    await resolved.track(() => chatResponse());
+    expect(new Set(events(client).map(([, d]) => d.runId)).size).toBe(2);
+  });
+
+  it('rejects with the call error and tracks a failed run', async () => {
+    const client = makeClient({ 'prompt-key': variation('code') });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
+    const error = new Error('provider down');
+    await expect(
+      resolved.track(() => {
+        throw error;
+      }),
+    ).rejects.toBe(error);
+    expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+    expect(root().status.code).toBe(2);
+  });
+
+  it('returns the call result, and its error, when the client track throws', async () => {
+    const client = makeClient({ 'prompt-key': variation('code') });
+    await initClient(client);
+    client.track.mockImplementation(() => {
+      throw new Error('track failed');
+    });
+    const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
+    await expect(resolved.track(() => chatResponse('ok'))).resolves.toEqual(chatResponse('ok'));
+    const error = new Error('provider down');
+    await expect(
+      resolved.track(async () => {
+        throw error;
+      }),
+    ).rejects.toBe(error);
+  });
+
+  it('reports client.resolvePrompt once, and nothing from track', async () => {
+    const client = makeClient({ 'prompt-key': variation('code') });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
+    await resolved.track(() => chatResponse());
+    await resolved.track(() => chatResponse());
+    expect(usageHelpers(client)).toEqual(['client.resolvePrompt']);
+  });
+});
+
+describe('content capture', () => {
+  const capturedRoot = async (captureContent: boolean | undefined, processDefault?: boolean) => {
+    if (processDefault !== undefined) configure({ options: { captureContent: processDefault } });
+    await initClient(makeClient({ 'prompt-key': variation('code') }));
+    const resolved = await resolvePrompt(CODE_PROMPT, { ...ARGS, captureContent });
+    await resolved.track(() => chatResponse('the answer'), { input: 'hi' });
+    return root();
+  };
+
+  it.each([
+    [true, undefined, true],
+    [false, undefined, false],
+    [undefined, undefined, true],
+    [undefined, true, true],
+    [undefined, false, false],
+    [true, false, true],
+    [false, true, false],
+  ])('captureContent %s under the process default %s captures: %s', async (option, processDefault, captured) => {
+    const span = await capturedRoot(option, processDefault);
+    expect(span.attributes['gen_ai.output.messages'] !== undefined).toBe(captured);
+    const flagEvent = span.events.find((e) => e.name === 'feature_flag');
+    expect(String(flagEvent?.attributes?.['feature_flag.result.value']).includes(CODE_PROMPT)).toBe(captured);
+    // Identifiers and usage are never gated.
+    expect(span.attributes['launchdarkly.config.key']).toBe('prompt-key');
+    expect(span.attributes['gen_ai.usage.input_tokens']).toBe(7);
+  });
+});
+
+describe('judges on a tracked run', () => {
+  const withJudge = (key: string) =>
+    variation(key, { judgeConfiguration: { judges: [{ key: 'judge', samplingRate: 1 }] } });
+
+  it('runs the judges in the background, after track returned, with the same events as a deferred task', async () => {
+    const order: string[] = [];
+    const judge = recordingHandler('OpenAI', 'messages', '{"score": 0.9, "reasoning": "fine"}', () =>
+      order.push('judge'),
+    );
+    const client = makeClient({ 'prompt-key': withJudge('code'), judge: judgeVariation() });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, { ...ARGS, handlers: [judge] });
+    await resolved.track(() => chatResponse(), { input: 'hi' });
+    order.push('returned');
+    await waitForCodeRunsForTesting();
+    expect(order).toEqual(['returned', 'judge']);
+    const scores = events(client).filter(([n]) => n === '$ld:ai:judge:accuracy');
+    expect(scores).toHaveLength(1);
+    expect(scores[0][1]).toMatchObject({ variationKey: 'code', judgeConfigKey: 'judge' });
+
+    const tasks: JudgeTask[] = [];
+    const deferred = await resolvePrompt(CODE_PROMPT, {
+      ...ARGS,
+      handlers: [judge],
+      skipJudges: true,
+      onJudgeTask: (task) => tasks.push(task),
+    });
+    await deferred.track(() => chatResponse(), { input: 'hi' });
+    await waitForCodeRunsForTesting();
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]).toMatchObject({ configKey: 'judge', actualOutput: 'answer', userInput: 'hi' });
+  });
+
+  it('runs no judge for a failed run, or a response shape it cannot read', async () => {
+    const judge = recordingHandler('OpenAI', 'messages', '{"score": 1, "reasoning": "x"}');
+    const calls = vi.fn();
+    const counted = (async (...a: unknown[]) => {
+      calls();
+      return (judge as unknown as (...a: unknown[]) => unknown)(...a);
+    }) as unknown as ProviderHandler;
+    counted.providesFor = judge.providesFor;
+    await initClient(makeClient({ 'prompt-key': withJudge('code'), judge: judgeVariation() }));
+    const resolved = await resolvePrompt(CODE_PROMPT, { ...ARGS, handlers: [counted] });
+    await expect(
+      resolved.track(() => {
+        throw new Error('x');
+      }),
+    ).rejects.toThrow();
+    await resolved.track(() => ({ unknown: true }));
+    await waitForCodeRunsForTesting();
+    expect(calls).not.toHaveBeenCalled();
+  });
+
+  it('logs a callback that throws, and the run is unaffected', async () => {
+    const judge = recordingHandler('OpenAI', 'messages', '{"score": 1, "reasoning": "x"}');
+    await initClient(makeClient({ 'prompt-key': withJudge('code'), judge: judgeVariation() }));
+    const resolved = await resolvePrompt(CODE_PROMPT, {
+      ...ARGS,
+      handlers: [judge],
+      skipJudges: true,
+      onJudgeTask: () => {
+        throw new Error('queue full');
+      },
+    });
+    await expect(resolved.track(() => chatResponse(), { input: 'hi' })).resolves.toEqual(chatResponse());
+    await waitForCodeRunsForTesting();
+    expect(logs.warn).toHaveBeenCalled();
+  });
+});
+
+describe('shadows on a tracked run', () => {
+  const withShadow = (key: string) => ({
+    ...variation(key),
+    shadowConfiguration: {
+      shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+      variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+    },
+  });
+
+  it('runs B once through a matching handler, after track returned', async () => {
+    const order: string[] = [];
+    const b = recordingHandler('ShadowProvider', 'messages', 'shadow', () => order.push('shadow'));
+    const client = makeClient({ 'prompt-key': withShadow('code') });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, { ...ARGS, handlers: [b] });
+    await resolved.track(() => chatResponse(), { input: 'hi' });
+    order.push('returned');
+    await waitForCodeRunsForTesting();
+    await waitForShadowsForTesting();
+    expect(order).toEqual(['returned', 'shadow']);
+    expect(names(client).some((n) => n.startsWith('$ld:ai-shadow:'))).toBe(true);
+  });
+
+  it('starts none for a failed run, and hands back one task with skipShadows', async () => {
+    const b = recordingHandler('ShadowProvider', 'messages', 'shadow');
+    const calls = vi.fn();
+    const counted = (async (...a: unknown[]) => {
+      calls();
+      return (b as unknown as (...a: unknown[]) => unknown)(...a);
+    }) as unknown as ProviderHandler;
+    counted.providesFor = b.providesFor;
+    await initClient(makeClient({ 'prompt-key': withShadow('code') }));
+    const failing = await resolvePrompt(CODE_PROMPT, { ...ARGS, handlers: [counted] });
+    await expect(
+      failing.track(
+        () => {
+          throw new Error('x');
+        },
+        { input: 'hi' },
+      ),
+    ).rejects.toThrow();
+    await waitForCodeRunsForTesting();
+    await waitForShadowsForTesting();
+    expect(calls).not.toHaveBeenCalled();
+
+    const tasks: ShadowTask[] = [];
+    const deferred = await resolvePrompt(CODE_PROMPT, {
+      ...ARGS,
+      handlers: [counted],
+      skipShadows: true,
+      onShadowTask: (task) => tasks.push(task),
+    });
+    await deferred.track(() => chatResponse(), { input: 'hi' });
+    await waitForCodeRunsForTesting();
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]).toMatchObject({ shadowRequestId: 's1', userInput: 'hi' });
+    expect(calls).not.toHaveBeenCalled();
+  });
+
+  it('runs none without handlers or without an input, and logs once', async () => {
+    const b = recordingHandler('ShadowProvider', 'messages', 'shadow');
+    const calls = vi.fn();
+    const counted = (async (...a: unknown[]) => {
+      calls();
+      return (b as unknown as (...a: unknown[]) => unknown)(...a);
+    }) as unknown as ProviderHandler;
+    counted.providesFor = b.providesFor;
+    await initClient(makeClient({ 'prompt-key': withShadow('code') }));
+    const noHandlers = await resolvePrompt(CODE_PROMPT, ARGS);
+    await noHandlers.track(() => chatResponse(), { input: 'hi' });
+    const noInput = await resolvePrompt(CODE_PROMPT, { ...ARGS, handlers: [counted] });
+    await noInput.track(() => chatResponse());
+    await waitForCodeRunsForTesting();
+    await waitForShadowsForTesting();
+    expect(calls).not.toHaveBeenCalled();
+    expect(logs.debug.mock.calls.filter((c) => String(c[0]).includes('shadows'))).toHaveLength(1);
+  });
+});
+
+describe('the end-of-run fallback', () => {
+  const start = async (runTimeoutMs?: number) => {
+    const client = makeClient({ 'prompt-key': variation('code') });
+    await initClient(client);
+    const resolution = await resolveCodeDefinedInternal({
+      options: { ...ARGS, runTimeoutMs },
+      tracerName: 'test',
+      providerName: () => 'openai',
+    });
+    return { client, resolution };
+  };
+
+  it('ends a run that reported no end after runTimeoutMs, once, as run_unfinished', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, resolution } = await start(1000);
+      const run = resolution.startRun();
+      const cleanup = vi.fn();
+      run.onUnfinished(cleanup);
+      vi.advanceTimersByTime(1000);
+      run.succeed('late');
+      expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(root().attributes['error.type']).toBe('run_unfinished');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ends an open run on shutdown(), once', async () => {
+    const { client, resolution } = await start();
+    resolution.startRun();
+    const tracked = client.track;
+    await shutdown();
+    expect(tracked.mock.calls.filter((c) => c[0] === '$ld:ai:generation:error')).toHaveLength(1);
+    expect(root().attributes['error.type']).toBe('run_unfinished');
+  });
+
+  it('ends an open run when the returned copy is released', async () => {
+    let finalize: ((held: unknown) => void) | undefined;
+    const registered: unknown[] = [];
+    vi.stubGlobal(
+      'FinalizationRegistry',
+      class {
+        constructor(cb: (held: unknown) => void) {
+          finalize = cb;
+        }
+        register(_target: object, held: unknown) {
+          registered.push(held);
+        }
+      },
+    );
+    vi.resetModules();
+    const lifecycle = await import('../lifecycle.js');
+    const codeDefined = await import('../code-defined.js');
+    const client = makeClient({ 'prompt-key': variation('code') });
+    await lifecycle.initClient(client);
+    try {
+      const resolution = await codeDefined.resolveCodeDefinedInternal({
+        options: ARGS,
+        tracerName: 'test',
+        providerName: () => 'openai',
+      });
+      resolution.startRun();
+      resolution.watch({});
+      finalize?.(registered[0]);
+      finalize?.(registered[0]);
+      expect(client.track.mock.calls.filter((c) => c[0] === '$ld:ai:generation:error')).toHaveLength(1);
+    } finally {
+      await lifecycle.shutdown();
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('response shapes', () => {
+  it.each([
+    ['OpenAI Chat Completions', chatResponse('a'), 'a', { input: 7, output: 3 }],
+    [
+      'OpenAI Responses',
+      { output_text: 'b', output: [], usage: { input_tokens: 4, output_tokens: 2 } },
+      'b',
+      { input: 4, output: 2 },
+    ],
+    [
+      'Anthropic Messages',
+      {
+        type: 'message',
+        content: [{ type: 'text', text: 'c' }],
+        usage: { input_tokens: 5, output_tokens: 1, cache_read_input_tokens: 2 },
+      },
+      'c',
+      { input: 7, output: 1 },
+    ],
+    [
+      'Bedrock Converse',
+      { output: { message: { content: [{ text: 'd' }] } }, usage: { inputTokens: 3, outputTokens: 2 } },
+      'd',
+      { input: 3, output: 2 },
+    ],
+    [
+      'a LangChain AIMessage',
+      { content: 'e', usage_metadata: { input_tokens: 1, output_tokens: 1 } },
+      'e',
+      { input: 1, output: 1 },
+    ],
+  ])('reads %s', async (_, response, text, usage) => {
+    expect(responseText(response)).toBe(text);
+    const { parseUsage } = await import('../utils.js');
+    expect(parseUsage(responseUsage(response))).toMatchObject(usage);
+  });
+
+  it('reads no output from an unknown shape', () => {
+    expect(responseText({ something: 'else' })).toBeUndefined();
+  });
+});

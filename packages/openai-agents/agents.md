@@ -23,6 +23,8 @@ That means the LaunchDarkly flag variation must have `provider.name === "OpenAI"
 | `src/handler.ts` | All implementation — tool wiring, agent construction, run invocation, telemetry |
 | `src/graph.ts` | `openaiGraph()` convenience wrapper around `graph()` |
 | `src/native-graph.ts` | `toOpenAIAgents()` native graph adapter |
+| `src/agent-mapping.ts` | `mapVariationOntoAgent()` — the one mapping of a variation onto a code-defined `Agent`, used by `resolveOpenAIAgent`, the handler's `agent` option and the native graph's `agents` |
+| `src/resolve.ts` | `resolveOpenAIAgent()` — code-defined agents: the copy, its listeners and `SpanningModel`, and per-run tracking keyed on the `RunContext` |
 | `src/index.ts` | Barrel: re-exports all public symbols |
 
 ---
@@ -44,8 +46,12 @@ export const openaiAgents: (
 // Graph convenience wrapper — identical to graph(key, { ...options, handlers: [createOpenAIAgentsHandler()] })
 export function openaiGraph(key: string, options: Omit<GraphOptions, 'handlers'>): { invoke(input, context, variables?): Promise<ProviderGraphResponse> }
 
-// Native graph adapter — builds an OpenAI Agents SDK swarm from a resolved GraphDefinition
+// Native graph adapter — builds an OpenAI Agents SDK swarm from a resolved GraphDefinition.
+// opts.agents / opts.linkedVariations: code-defined agents per node key.
 export function toOpenAIAgents(def: Promise<GraphDefinition>, opts?: object): { invoke(input?, variables?): Promise<ProviderGraphResponse> }
+
+// Code-defined agents — returns a tracked copy of the app's agent, or the agent itself on a fallback
+export async function resolveOpenAIAgent(agent: Agent, options: ResolveOptions & { toolHandlers?; modelProvider? }): Promise<Agent>
 ```
 
 ---
@@ -190,6 +196,15 @@ Span names and attributes are described in [Implementation Details → Telemetry
 | `@opentelemetry/api` | `SpanStatusCode`, `trace.getTracer().startActiveSpan()` for span creation |
 
 ---
+
+## Code-defined agents (`src/resolve.ts`)
+
+`resolveOpenAIAgent` calls the core's `resolveCodeDefinedInternal`, which evaluates the config and decides the row, then `agent.clone(changes)`. `changes` is empty on the linked row and `mapVariationOntoAgent()` otherwise.
+
+- **Tracking seams.** Listeners on the copy (`agent_start`, `agent_tool_start` / `agent_tool_end`, `agent_handoff`, `agent_end`) and the copy's `model` wrapped in `SpanningModel`, whose parent is a function so each turn's `chat` span goes under the run it belongs to. A run's state is keyed on the `RunContext` the listeners receive. With several open runs, the turn is matched to its run by the Agents SDK trace (`getCurrentTrace()`), which each `Runner.run` creates.
+- **Usage** is the run context's `usage` at the run's end minus its value at the start, so it is right whether or not the model could be wrapped.
+- **No failure hook.** A run that throws fires no listener; the core's end-of-run fallback ends it (`run_unfinished`).
+- **`clone()` does not copy listeners.** The user's are copied from the agent's event emitter first, so they fire before the SDK's.
 
 ## Common Pitfalls
 

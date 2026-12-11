@@ -45,6 +45,27 @@ const result = await openaiAgents(
 );
 ```
 
+### Code-defined agents — `resolveOpenAIAgent()`
+
+Keep your agent in code, link its instructions to an AI Config variation with `ldcli sync prompts link`, and pass it through `resolveOpenAIAgent` to get runtime control over it. You keep running it with your own `Runner`.
+
+```ts
+import { Agent, run } from '@openai/agents';
+import { resolveOpenAIAgent } from '@launchdarkly/ai-openai-agents';
+
+const supportAgent = new Agent({ name: 'support', instructions: SUPPORT_PROMPT, model: 'gpt-4o', tools: [lookup] }); // unchanged
+const agent = await resolveOpenAIAgent(supportAgent, { key: 'support-agent', context, linkedVariation: 'code' });
+const result = await run(agent, question);
+```
+
+- **The linked variation served:** a copy with your agent's own content, unchanged.
+- **Another variation served** (an experiment arm, a guarded rollout's candidate): a copy with that variation's instructions (rendered with `variables` and `ldContext`), model, model settings (merged over yours) and tool selection. A variation's `tools` select your function tools by name and replace their description; a tool your agent does not define needs a `toolHandlers` entry. Name, handoffs, guardrails, output type and hosted tools stay yours. `max_turns` is a `Runner.run` option, so it is not applied. A provider other than OpenAI returns your agent unchanged.
+- **Off, missing or unreachable:** your own agent, untracked. The condition is logged once.
+
+Your agent is never changed. Each run of the copy, from `agent_start` to `agent_end` or a handoff away, is tracked as `config().invoke()` tracks one: one `runId`, `$ld:ai:*` events, an `invoke_agent` span with `chat` and `execute_tool` children, and the variation's judges and shadows in the background once the run succeeds. The Agents SDK reports no failed run to the agent, so a run that throws is ended as a failure when the copy is released, after `runTimeoutMs` (default 10 minutes), or on `shutdown()`. Your agent's listeners are copied onto the returned agent, ahead of the SDK's. A string model is resolved through the Agents SDK's default model provider; pass `modelProvider` when your `Runner` uses its own. With no model, your `Runner`'s model applies and turns get no `chat` span.
+
+`toOpenAIAgents()` takes code agents too: `agents` maps a node key to its code agent and `linkedVariations` to its linked variation. The graph's edges replace the agent's handoffs. For offline evaluations of a code agent, `createOpenAIAgentsHandler({ agent })` runs each row on a copy of it, with the same mapping.
+
 ## How It Works
 
 - Uses the system prompt and tools defined in your LaunchDarkly flag config.
