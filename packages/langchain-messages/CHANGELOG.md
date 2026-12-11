@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.2.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-langchain-messages-1.1.1...@launchdarkly/ai-langchain-messages-1.2.0) (2026-12-11)
+
+
+### Bug Fixes
+
+* warn when the OTel globals are unreadable and make @opentelemetry/api a peer dependency (breaking for Yarn and npm 6 installs) ([#260](https://github.com/launchdarkly/js-ai-sdk/issues/260)) ([4b472e3](https://github.com/launchdarkly/js-ai-sdk/commit/4b472e36a134a500c81d32d0226521693fd677f6))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @launchdarkly/ai-server bumped from ^1.2.0 to ^1.3.0
+
 ## [1.1.1](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-langchain-messages-1.1.0...@launchdarkly/ai-langchain-messages-1.1.1) (2026-12-02)
 
 
