@@ -644,7 +644,7 @@ be.
 **One prefix for everything LaunchDarkly owns: `launchdarkly.`** Anything that is
 not an OTel semantic convention goes under it — `launchdarkly.config.key`,
 `launchdarkly.variation.key`, `launchdarkly.run.id`, `launchdarkly.graph.key`,
-`launchdarkly.graph.path`, `launchdarkly.operation.type`,
+`launchdarkly.environment.id`, `launchdarkly.graph.path`, `launchdarkly.operation.type`,
 `launchdarkly.stream.abandoned` — and so do span names this SDK invents, such as
 `launchdarkly.graph`.
 

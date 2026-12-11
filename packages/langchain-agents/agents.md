@@ -136,6 +136,7 @@ Span attributes set before the call:
 - `gen_ai.operation.name` = `'chat'`
 - `gen_ai.system` = `'langchain'`
 - `gen_ai.request.model` = `config.model.name`
+- `gen_ai.provider.name` = `config.provider.name` lower-cased (`openai` when empty); Bedrock is `aws.bedrock`
 
 Conversation content, written unless capture is off for the run (the handler's
 explicit `captureContent`, otherwise the `configure()` default, which is `true`):
