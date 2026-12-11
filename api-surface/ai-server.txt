@@ -132,7 +132,13 @@ ReconcileReport
 Registry
 - RegistryInput  # internal: alias of Registry; ConfigArgs.registry and GraphOptions.registry take Registry
 - reportUsage  # internal: plumbing for the handler packages; moves to the internal entry point
+- resolveCodeDefinedInternal  # internal: plumbing for the handler packages; moves to the internal entry point
++ ResolvedPrompt  # joining: code-defined prompts and agents
++ ResolvedSource  # joining: code-defined prompts and agents
 resolveGraph  usage=client.resolveGraph
++ ResolveOptions  # joining: code-defined prompts and agents
++ resolvePrompt  usage=client.resolvePrompt  # joining: code-defined prompts and agents
++ ResolvePromptArgs  # joining: code-defined prompts and agents
 - RouteResult
 runJudge  usage=client.runJudge
 - RunNodeOptions

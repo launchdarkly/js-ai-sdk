@@ -805,7 +805,11 @@ type DetailClient = LDClientInterface & {
 export async function fetchVariation(
   key: string,
   userContext: LDContext,
-  { withReason = false, existingClientOnly = false }: { withReason?: boolean; existingClientOnly?: boolean } = {},
+  {
+    withReason = false,
+    existingClientOnly = false,
+    defaultValue = { enabled: false },
+  }: { withReason?: boolean; existingClientOnly?: boolean; defaultValue?: unknown } = {},
 ): Promise<{ value: unknown; reason?: unknown }> {
   if (existingClientOnly) {
     if (!existingClient()) throw new Error('No live LaunchDarkly client.');
@@ -824,9 +828,9 @@ export async function fetchVariation(
   }
   const client = getClient() as DetailClient;
   if (withReason && client.variationDetail) {
-    return client.variationDetail(key, userContext, { enabled: false });
+    return client.variationDetail(key, userContext, defaultValue);
   }
-  return { value: await client.variation(key, userContext, { enabled: false }) };
+  return { value: await client.variation(key, userContext, defaultValue) };
 }
 
 /** @internal Parses a raw variation value into its config and meta, and keeps the value. */

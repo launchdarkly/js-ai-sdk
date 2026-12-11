@@ -4,6 +4,7 @@
 
 ```ts
 
+import { Agent } from '@openai/agents';
 import { config } from '@launchdarkly/ai-server';
 import { ContentCaptureOptions } from '@launchdarkly/ai-server';
 import { GraphDefinition } from '@launchdarkly/ai-server';
@@ -11,14 +12,18 @@ import { GraphOptions } from '@launchdarkly/ai-server';
 import { GraphStreamEvent } from '@launchdarkly/ai-server';
 import { LDContext } from '@launchdarkly/ai-server';
 import { Message } from '@launchdarkly/ai-server';
+import { ModelProvider } from '@openai/agents';
 import { NativeTool } from '@launchdarkly/ai-server';
 import { ProviderGraphResponse } from '@launchdarkly/ai-server';
 import { ProviderHandler } from '@launchdarkly/ai-server';
 import { ProviderResponse } from '@launchdarkly/ai-server';
+import { ResolveOptions } from '@launchdarkly/ai-server';
 import { ToolHandlerFn } from '@launchdarkly/ai-server';
 
-// @public (undocumented)
-export function createOpenAIAgentsHandler(input?: ContentCaptureOptions): ProviderHandler;
+// @public
+export function createOpenAIAgentsHandler(input?: ContentCaptureOptions & {
+    agent?: Agent<any, any>;
+}): ProviderHandler;
 
 // @public (undocumented)
 export const openaiAgents: (configKey: string, userInput: string, context: LDContext, input?: Omit<Parameters<typeof config>[0], "handler" | "key"> & ContentCaptureOptions & {
@@ -32,9 +37,17 @@ export const openaiGraph: (key: string, options: Omit<GraphOptions, "handlers">)
 };
 
 // @public
+export function resolveOpenAIAgent<TAgent extends Agent<any, any>>(agent: TAgent, options: ResolveOptions & {
+    toolHandlers?: Record<string, ToolHandlerFn>;
+    modelProvider?: ModelProvider;
+}): Promise<TAgent>;
+
+// @public
 export const toOpenAIAgents: (defPromise: Promise<GraphDefinition>, opts?: {
     toolHandlers?: Record<string, ToolHandlerFn | NativeTool>;
     context?: LDContext;
+    agents?: Record<string, Agent<any, any>>;
+    linkedVariations?: Record<string, string>;
 }) => {
     invoke: (input?: string, variables?: Record<string, unknown>, history?: Message[]) => Promise<ProviderGraphResponse>;
 };

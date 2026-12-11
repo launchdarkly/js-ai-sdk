@@ -1,0 +1,401 @@
+// The Claude Agent SDK's hooks are called here the way the CLI calls them, with the same inputs,
+// so no Claude Code process starts. The transcript is a real file the test writes.
+import { appendFileSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { HookEvent, HookInput, Options } from '@anthropic-ai/claude-agent-sdk';
+import {
+  initClient,
+  type LDClientInterface,
+  type LDContext,
+  type ProviderHandler,
+  type ShadowTask,
+  shutdown,
+} from '@launchdarkly/ai-server';
+import { context, trace } from '@opentelemetry/api';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetCodeDefinedForTesting, waitForCodeRunsForTesting } from '../../../client/src/code-defined.js';
+import { mapVariationOntoOptions, readTurns, resolveClaudeAgentOptions } from '../resolve.js';
+
+const CONTEXT: LDContext = { kind: 'user', key: 'u1' };
+const BOOKKEEPING = new Set(['$ld:ai:sdk:usage', '$ld:ai:sdk:info']);
+const CODE_PROMPT = 'You are the code agent.';
+
+const exporter = new InMemorySpanExporter();
+const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+beforeAll(() => {
+  context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+  trace.setGlobalTracerProvider(provider);
+});
+
+type FakeClient = LDClientInterface & { track: ReturnType<typeof vi.fn> };
+function makeClient(values: Record<string, unknown>, reason: unknown = { kind: 'FALLTHROUGH' }): FakeClient {
+  return {
+    variation: vi.fn(async (key: string, _c: unknown, fallback: unknown) => values[key] ?? fallback),
+    variationDetail: vi.fn(async (key: string, _c: unknown, fallback: unknown) =>
+      key in values ? { value: values[key], reason } : { value: fallback, reason },
+    ),
+    track: vi.fn(),
+    flush: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockResolvedValue(undefined),
+  } as unknown as FakeClient;
+}
+
+function variation(key: string, overrides: Record<string, unknown> = {}) {
+  return {
+    _ldMeta: { enabled: true, variationKey: key, version: 4, mode: 'agent' },
+    model: { name: key === 'code' ? 'claude-haiku-4-5' : 'claude-sonnet-4-5' },
+    provider: { name: 'Anthropic' },
+    instructions: key === 'code' ? CODE_PROMPT : 'Served prompt for {{ldContext.key}}.',
+    ...overrides,
+  };
+}
+
+type Event = [string, Record<string, unknown>, unknown];
+const events = (client: FakeClient): Event[] =>
+  client.track.mock.calls.filter((c) => !BOOKKEEPING.has(c[0])).map((c) => [c[0], c[2] ?? {}, c[3]]);
+const names = (client: FakeClient) => events(client).map(([n]) => n);
+const spans = () => exporter.getFinishedSpans();
+const roots = () => spans().filter((s) => s.name === 'invoke_agent');
+
+let client: FakeClient;
+const serve = async (value: unknown, extra: Record<string, unknown> = {}) => {
+  client = makeClient({ 'agent-key': value, ...extra });
+  await initClient(client);
+};
+const ARGS = { key: 'agent-key', context: CONTEXT, linkedVariation: 'code' };
+
+let dir: string;
+let transcript: string;
+const line = (entry: Record<string, unknown>) => appendFileSync(transcript, `${JSON.stringify(entry)}\n`);
+const assistant = (id: string, model: string, usage: Record<string, number>, content: unknown[], timestamp: string) =>
+  line({ type: 'assistant', timestamp, message: { id, model, usage, content } });
+
+/** Calls each hook the options hold for `event`, in order, as the CLI does. */
+async function fire(options: Options, event: HookEvent, input: Record<string, unknown>) {
+  for (const matcher of options.hooks?.[event] ?? []) {
+    for (const hook of matcher.hooks) {
+      await hook(
+        { session_id: 's1', transcript_path: transcript, cwd: '/', hook_event_name: event, ...input } as HookInput,
+        input.tool_use_id as string | undefined,
+        { signal: new AbortController().signal },
+      );
+    }
+  }
+}
+
+/** One run: a prompt, one MCP tool call, two model responses (one written as two entries), and Stop. */
+async function oneToolRun(options: Options, end: 'Stop' | 'StopFailure' = 'Stop') {
+  writeFileSync(transcript, `${JSON.stringify({ type: 'user', message: { content: 'an earlier session' } })}\n`);
+  await fire(options, 'UserPromptSubmit', { prompt: 'hi' });
+  line({ type: 'user', timestamp: '2026-01-01T00:00:00.000Z', message: { content: 'hi' } });
+  assistant(
+    'm1',
+    'claude-haiku-4-5',
+    { input_tokens: 10, output_tokens: 2 },
+    [{ type: 'text', text: 'Let me look.' }],
+    '2026-01-01T00:00:01.000Z',
+  );
+  assistant(
+    'm1',
+    'claude-haiku-4-5',
+    { input_tokens: 10, output_tokens: 2 },
+    [{ type: 'tool_use', id: 't1', name: 'mcp__tools__lookup', input: { q: 'x' } }],
+    '2026-01-01T00:00:01.100Z',
+  );
+  await fire(options, 'PreToolUse', { tool_name: 'mcp__tools__lookup', tool_input: { q: 'x' }, tool_use_id: 't1' });
+  await fire(options, 'PostToolUse', {
+    tool_name: 'mcp__tools__lookup',
+    tool_input: { q: 'x' },
+    tool_response: 'found',
+    tool_use_id: 't1',
+  });
+  assistant(
+    '<s>',
+    '<synthetic>',
+    { input_tokens: 0, output_tokens: 0 },
+    [{ type: 'text', text: 'ignored' }],
+    '2026-01-01T00:00:02.000Z',
+  );
+  assistant(
+    'm2',
+    'claude-haiku-4-5',
+    { input_tokens: 20, output_tokens: 5, cache_read_input_tokens: 4 },
+    [{ type: 'text', text: 'Done.' }],
+    '2026-01-01T00:00:03.000Z',
+  );
+  if (end === 'Stop') await fire(options, 'Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+  else await fire(options, 'StopFailure', { error: 'rate_limit', error_details: 'slow down' });
+}
+
+const logs = () => ({
+  info: vi.spyOn(console, 'info').mockImplementation(() => {}),
+  warn: vi.spyOn(console, 'warn').mockImplementation(() => {}),
+  error: vi.spyOn(console, 'error').mockImplementation(() => {}),
+  debug: vi.spyOn(console, 'debug').mockImplementation(() => {}),
+});
+let log: ReturnType<typeof logs>;
+const codeLogs = (level: keyof ReturnType<typeof logs>) =>
+  log[level].mock.calls.filter((c) => !String(c[0]).includes('OpenTelemetry'));
+
+beforeEach(async () => {
+  await shutdown();
+  resetCodeDefinedForTesting();
+  exporter.reset();
+  log = logs();
+  userHook.mockClear();
+  dir = mkdtempSync(join(tmpdir(), 'ld-claude-resolve-'));
+  transcript = join(dir, 'session.jsonl');
+  writeFileSync(transcript, '');
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await shutdown();
+});
+
+const userHook = vi.fn(async () => ({ continue: true }));
+const codeOptions = (): Options => ({
+  systemPrompt: CODE_PROMPT,
+  model: 'claude-haiku-4-5',
+  allowedTools: ['mcp__tools__lookup', 'mcp__tools__write', 'Read'],
+  hooks: { Stop: [{ hooks: [userHook] }] },
+});
+
+describe('resolveClaudeAgentOptions: what each served condition returns', () => {
+  it('returns a copy with the code content on the linked variation, and appends its hooks after the code hooks', async () => {
+    await serve(variation('code'));
+    const options = codeOptions();
+    const copy = await resolveClaudeAgentOptions(options, ARGS);
+    expect(copy).not.toBe(options);
+    expect(copy.systemPrompt).toBe(options.systemPrompt);
+    expect(copy.allowedTools).toBe(options.allowedTools);
+    expect(copy.hooks?.Stop?.[0].hooks[0]).toBe(userHook);
+    expect(copy.hooks?.Stop).toHaveLength(2);
+    expect(options.hooks?.Stop).toHaveLength(1);
+  });
+
+  it('maps another variation onto a copy', async () => {
+    await serve(
+      variation('candidate', {
+        tools: { lookup: { name: 'lookup', type: 'function', parameters: { type: 'object', properties: {} } } },
+      }),
+    );
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    expect(copy.systemPrompt).toBe('Served prompt for u1.');
+    expect(copy.model).toBe('claude-sonnet-4-5');
+    expect(copy.allowedTools).toEqual(['mcp__tools__lookup']);
+  });
+
+  it('returns the code options, untracked, for a provider the Claude Agent SDK cannot reach, and warns once', async () => {
+    await serve(variation('candidate', { provider: { name: 'OpenAI' } }));
+    const options = codeOptions();
+    expect(await resolveClaudeAgentOptions(options, ARGS)).toBe(options);
+    expect(await resolveClaudeAgentOptions(options, ARGS)).toBe(options);
+    expect(codeLogs('warn')).toHaveLength(1);
+  });
+
+  it.each([
+    ['turned off', () => makeClient({ 'agent-key': { _ldMeta: { enabled: false } } }), 'info'],
+    ['missing', () => makeClient({}, { kind: 'ERROR', errorKind: 'FLAG_NOT_FOUND' }), 'warn'],
+    ['not ready', () => makeClient({}, { kind: 'ERROR', errorKind: 'CLIENT_NOT_READY' }), 'warn'],
+    ['invalid', () => makeClient({ 'agent-key': { _ldMeta: { enabled: true } } }), 'warn'],
+  ] as const)('returns the code options themselves when the config is %s', async (_, make, level) => {
+    client = make();
+    await initClient(client);
+    const options = codeOptions();
+    expect(await resolveClaudeAgentOptions(options, ARGS)).toBe(options);
+    expect(await resolveClaudeAgentOptions(options, ARGS)).toBe(options);
+    expect(codeLogs(level)).toHaveLength(1);
+  });
+
+  it('never mutates the code options, on any row', async () => {
+    const options = codeOptions();
+    const before = { ...options, hooks: { ...options.hooks } };
+    for (const value of [variation('code'), variation('candidate'), { _ldMeta: { enabled: false } }]) {
+      await shutdown();
+      await serve(value);
+      const copy = await resolveClaudeAgentOptions(options, ARGS);
+      await oneToolRun(copy);
+      expect(options).toEqual(before);
+      expect(options.hooks?.Stop).toHaveLength(1);
+    }
+  });
+
+  it('reports claude-agents.resolveClaudeAgentOptions once, and nothing from its hooks', async () => {
+    await serve(variation('code'));
+    await oneToolRun(await resolveClaudeAgentOptions(codeOptions(), ARGS));
+    const helpers = client.track.mock.calls.filter((c) => c[0] === '$ld:ai:sdk:usage').map((c) => c[2]?.helper);
+    expect(helpers).toEqual(['claude-agents.resolveClaudeAgentOptions']);
+  });
+});
+
+describe('tracking a run', () => {
+  it('tracks one run from its prompt to Stop, with chat spans and usage from the transcript', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await oneToolRun(copy);
+    expect(names(client)).toEqual([
+      '$ld:ai:tool_call',
+      '$ld:ai:duration:total',
+      '$ld:ai:generation:success',
+      '$ld:ai:tokens:total',
+      '$ld:ai:tokens:input',
+      '$ld:ai:tokens:output',
+    ]);
+    expect(events(client)[0][1]).toMatchObject({ toolKey: 'lookup', variationKey: 'code' });
+    expect(new Set(events(client).map(([, d]) => d.runId)).size).toBe(1);
+    // Two responses, one of them written as two entries; the synthetic one is skipped.
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:input')?.[2]).toBe(34);
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:output')?.[2]).toBe(7);
+    const [rootSpan] = roots();
+    const children = spans().filter((s) => s.parentSpanContext?.spanId === rootSpan.spanContext().spanId);
+    expect(children.map((s) => s.name).sort()).toEqual([
+      'chat claude-haiku-4-5',
+      'chat claude-haiku-4-5',
+      'execute_tool lookup',
+    ]);
+    expect(userHook).toHaveBeenCalledTimes(1);
+  });
+
+  it('tracks a StopFailure as a failed run', async () => {
+    await serve(variation('code'));
+    await oneToolRun(await resolveClaudeAgentOptions(codeOptions(), ARGS), 'StopFailure');
+    expect(names(client)).toEqual(['$ld:ai:tool_call', '$ld:ai:duration:total', '$ld:ai:generation:error']);
+    expect(roots()[0].status.code).toBe(2);
+  });
+
+  it('ends a run with no end signal once, after runTimeoutMs', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), { ...ARGS, runTimeoutMs: 20 });
+    await fire(copy, 'UserPromptSubmit', { prompt: 'hi' });
+    await new Promise((r) => setTimeout(r, 40));
+    await fire(copy, 'Stop', { stop_hook_active: false });
+    expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+    expect(roots()[0].attributes['error.type']).toBe('run_unfinished');
+  });
+
+  it('keeps the hooks from failing when the client track throws', async () => {
+    await serve(variation('code'));
+    client.track.mockImplementation(() => {
+      throw new Error('track failed');
+    });
+    await expect(oneToolRun(await resolveClaudeAgentOptions(codeOptions(), ARGS))).resolves.toBeUndefined();
+  });
+
+  it('runs judges in the background after Stop, and hands a shadow back with skipShadows', async () => {
+    const judgeCalls: string[] = [];
+    const judge = (async () => {
+      judgeCalls.push('judge');
+      return { output: '{"score":1,"reasoning":"ok"}', usage: {} };
+    }) as unknown as ProviderHandler;
+    judge.providesFor = ['JudgeProvider', 'messages'];
+    const served = {
+      ...variation('code', { judgeConfiguration: { judges: [{ key: 'judge', samplingRate: 1 }] } }),
+      shadowConfiguration: {
+        shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+        variations: { b: variation('b') },
+      },
+    };
+    await serve(served, {
+      judge: {
+        _ldMeta: { enabled: true, variationKey: 'j', mode: 'judge' },
+        model: { name: 'j' },
+        provider: { name: 'JudgeProvider' },
+        messages: [{ role: 'system', content: 'Judge.' }],
+      },
+    });
+    const tasks: ShadowTask[] = [];
+    const copy = await resolveClaudeAgentOptions(codeOptions(), {
+      ...ARGS,
+      handlers: [judge],
+      skipShadows: true,
+      onShadowTask: (t) => tasks.push(t),
+    });
+    await oneToolRun(copy);
+    expect(judgeCalls).toEqual([]);
+    await waitForCodeRunsForTesting();
+    expect(judgeCalls).toEqual(['judge']);
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]).toMatchObject({ userInput: 'hi', shadowRequestId: 's1' });
+  });
+});
+
+describe('mapVariationOntoOptions', () => {
+  const config = (overrides: Record<string, unknown> = {}) =>
+    ({ model: { name: 'claude-sonnet-4-5' }, provider: { name: 'Anthropic' }, ...overrides }) as never;
+
+  it('appends the variation text to a code preset', () => {
+    const changes = mapVariationOntoOptions(
+      { systemPrompt: { type: 'preset', preset: 'claude_code', append: 'code' } },
+      config(),
+      'served',
+    );
+    expect(changes.systemPrompt).toEqual({ type: 'preset', preset: 'claude_code', append: 'served' });
+  });
+
+  it('keeps the code thinking when the variation does not set it, and applies the variation parameters', () => {
+    const changes = mapVariationOntoOptions(
+      { thinking: { type: 'adaptive' } },
+      config({ model: { name: 'm', parameters: { effort: 'high' } } }),
+      undefined,
+    );
+    expect(changes).not.toHaveProperty('thinking');
+    expect(changes.effort).toBe('high');
+  });
+
+  it('leaves the code allowedTools unchanged when the variation has no tools', () => {
+    expect(mapVariationOntoOptions({ allowedTools: ['Read'] }, config(), undefined)).not.toHaveProperty('allowedTools');
+  });
+
+  it('accepts Bedrock and refuses other providers', () => {
+    expect(() => mapVariationOntoOptions({}, config({ provider: { name: 'Bedrock' } }), 'x')).not.toThrow();
+    expect(() => mapVariationOntoOptions({}, config({ provider: { name: 'OpenAI' } }), 'x')).toThrow(/not reachable/);
+  });
+});
+
+describe('readTurns', () => {
+  it('reads nothing from a missing transcript', async () => {
+    expect(await readTurns(join(dir, 'missing.jsonl'), 0)).toEqual([]);
+  });
+});
+
+describe('ownership of the linked variation (_ldMeta.managedInCode)', () => {
+  const linkedWith = (managedInCode: unknown, overrides: Record<string, unknown> = {}) => {
+    const value = variation('code', { instructions: 'LaunchDarkly content.', ...overrides });
+    return { ...value, _ldMeta: { ...value._ldMeta, managedInCode } };
+  };
+
+  it.each([
+    ['true', true],
+    ['the string "false"', 'false'],
+    ['0', 0],
+    ['null', null],
+  ])('runs the code content when managedInCode is %s', async (_, managedInCode) => {
+    await serve(linkedWith(managedInCode));
+    expect((await resolveClaudeAgentOptions(codeOptions(), ARGS)).systemPrompt).toBe(CODE_PROMPT);
+  });
+
+  it('maps LaunchDarkly content onto a copy, tracked under the linked variation, when managedInCode is false', async () => {
+    await serve(linkedWith(false));
+    const options = codeOptions();
+    const copy = await resolveClaudeAgentOptions(options, ARGS);
+    expect(copy.systemPrompt).toBe('LaunchDarkly content.');
+    expect(options.systemPrompt).toBe(CODE_PROMPT);
+    await oneToolRun(copy);
+    expect(events(client).find(([n]) => n === '$ld:ai:generation:success')?.[1]).toMatchObject({
+      variationKey: 'code',
+      version: 4,
+    });
+    expect(roots()[0].attributes['launchdarkly.code.drift']).toBeUndefined();
+  });
+
+  it('returns the code options, untracked, when LaunchDarkly content cannot run on them', async () => {
+    await serve(linkedWith(false, { provider: { name: 'OpenAI' } }));
+    const options = codeOptions();
+    expect(await resolveClaudeAgentOptions(options, ARGS)).toBe(options);
+    expect(codeLogs('warn')).toHaveLength(1);
+  });
+});

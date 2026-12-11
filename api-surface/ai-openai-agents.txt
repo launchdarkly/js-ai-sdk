@@ -9,4 +9,5 @@
 createOpenAIAgentsHandler  usage=openai-agents.createOpenAIAgentsHandler
 openaiAgents  usage=openai-agents.openaiAgents
 openaiGraph  usage=openai-agents.openaiGraph
++ resolveOpenAIAgent  usage=openai-agents.resolveOpenAIAgent  # joining: code-defined prompts and agents
 toOpenAIAgents  usage=openai-agents.toOpenAIAgents

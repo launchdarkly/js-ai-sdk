@@ -420,7 +420,10 @@ const ROOT_VALUES = [
   'pickForwardedModelParameters',
   'registerAiSdkPackage',
   'reportUsage',
+  // Non-reporting code-defined plumbing for the framework packages.
+  'resolveCodeDefinedInternal',
   'resolveGraph',
+  'resolvePrompt',
   'runJudge',
   'runShadow',
   'setConversationIdIfAbsent',

@@ -889,13 +889,13 @@ describe('lifecycle', () => {
       });
 
       it('loading the package root registers the core hooks and no experimental hook', async () => {
-        // Agent Skills and shadow requests are exported from the root, and register
+        // Agent Skills, shadow requests and code-defined runs are exported from the root, and register
         // their hooks when their core modules load, so the root's shutdown() clears
         // their state. The root must still not load experimental code.
         await import('../index.js');
 
         const names = [...(hooks()?.keys() ?? [])].filter((name) => !name.startsWith('test: '));
-        expect([...names].sort()).toEqual(['Agent Skills', 'Shadow requests']);
+        expect([...names].sort()).toEqual(['Agent Skills', 'Code-defined runs', 'Shadow requests']);
         expect(names.filter((name) => /experimental/i.test(name))).toEqual([]);
       });
     });

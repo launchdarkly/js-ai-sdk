@@ -118,6 +118,17 @@ export class TrajectoryRecorder {
     return wrapped;
   }
 
+  /**
+   * Records one call observed from outside a tool map, such as a framework's own tool hook on a
+   * code-defined agent. Returns the function that settles it; calling that again does nothing.
+   */
+  begin(key: string, args?: unknown): (outcome: { result?: unknown; error?: unknown }) => void {
+    const call = this.reserve(key, args === undefined ? [] : [args]);
+    return (outcome) => {
+      if (call && !call.done) settle(call, outcome);
+    };
+  }
+
   private wrapOne(key: string, implementation: (...args: unknown[]) => unknown) {
     const recorder = this;
     return function recorded(this: unknown, ...args: unknown[]): unknown {

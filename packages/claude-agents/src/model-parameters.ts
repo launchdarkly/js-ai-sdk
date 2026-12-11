@@ -42,7 +42,7 @@ const FORWARDED_QUERY_OPTION_KEYS = [
  * this package writes there. Without it the CLI sends its own default (32000 on
  * `claude-haiku-4-5`) whatever the config asks for.
  */
-const MAX_OUTPUT_TOKENS_ENV = 'CLAUDE_CODE_MAX_OUTPUT_TOKENS';
+export const MAX_OUTPUT_TOKENS_ENV = 'CLAUDE_CODE_MAX_OUTPUT_TOKENS';
 
 /**
  * The trace-context variables the Agent SDK sets on the CLI's environment from the active span. It

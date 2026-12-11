@@ -109,6 +109,28 @@ const result = await claudeGraph('support-graph', {}).invoke(
 );
 ```
 
+## Code-defined agents — `resolveClaudeAgentOptions()`
+
+Keep your `query()` options in code, link the system prompt to an AI Config variation with `ldcli sync prompts link`, and pass the options through `resolveClaudeAgentOptions` to get runtime control over them. You keep calling `query()` yourself.
+
+```ts
+import { query } from '@anthropic-ai/claude-agent-sdk';
+import { resolveClaudeAgentOptions } from '@launchdarkly/ai-claude-agents';
+
+const options = await resolveClaudeAgentOptions(
+  { systemPrompt: CODING_PROMPT, model: 'claude-haiku-4-5', allowedTools: ['Read', 'Grep'] },
+  { key: 'coding-agent', context, linkedVariation: 'code' },
+);
+for await (const message of query({ prompt, options })) { /* ... */ }
+```
+
+- **The linked variation served, owned by code** (`_ldMeta.managedInCode` `true` or absent): a copy with your own content, unchanged.
+- **The linked variation served, owned by LaunchDarkly** (`_ldMeta.managedInCode: false`, for example after `ldcli sync prompts detach`): LaunchDarkly's content on a copy, exactly as for another variation below, tracked under the linked variation. When it cannot run on your options, your own options, untracked.
+- **Another variation served:** a copy with that variation's system prompt (appended to a `preset` system prompt instead of replacing it), model, the model parameters the handler forwards (merged over yours), and `allowedTools` filtered to the variation's tools. A provider other than Anthropic or Bedrock returns your options unchanged.
+- **Off, missing or unreachable:** your own options, untracked. The condition is logged once.
+
+Your options are never changed. The copy's `hooks` gain LaunchDarkly's matchers after yours for each event. Each run, from `UserPromptSubmit` to `Stop`, is tracked as `config().invoke()` tracks one, with the variation's judges and shadows in the background. `chat` spans and token usage are read from the session transcript (`transcript_path`) at `Stop`, which is the Claude Code CLI's own format and not a documented contract. A `StopFailure` ends the run as a failure; a run that reports no end is ended as a failure when the options are released, after `runTimeoutMs`, or on `shutdown()`. Each shadow starts its own Claude Code process.
+
 ## Agent Skills
 
 `createClaudeAgentsHandler` doesn't give the model a variation's skills. `createClaudeAgentsSkillsHandler` does. It takes the same options, plus `skillsTempDir`.

@@ -51,6 +51,8 @@ No other `@launchdarkly/ai-*` package may define or duplicate these. They import
 | `src/index.ts` | Public barrel — the package root, and the only surface handler packages import from |
 | `src/shadow-requests.ts` | Shadow requests — `runShadow`, the evaluation that keeps `shadowConfiguration`, the `$ld:ai-shadow:*` key mapping, sampling, timeouts, and judges on the shadow. `config()` (`client.ts`) runs them |
 | `src/shadow-requests-deprecated.ts` | The deprecated experimental `shadowConfig` and `runShadow`, which delegate to `config()` and the core `runShadow` |
+| `src/code-defined.ts` | Code-defined prompts and agents — `ResolveOptions`, `ResolvedSource`, and `resolveCodeDefinedInternal`, the internal entry point the framework packages share: the one evaluation (`variationDetail`), the linked-variation decision (including `_ldMeta.managedInCode`: only `false` makes the linked variation LaunchDarkly's, which then runs like any other variation), the fallback rows and their once-per-process logging, the drift signal, and one `CodeRun` per run (events, the `invoke_agent` root, judges and shadows in the background, and the end-of-run fallback: `runTimeoutMs`, `FinalizationRegistry`, `shutdown()`) |
+| `src/resolve-prompt.ts` | `resolvePrompt`, `ResolvedPrompt`, `ResolvePromptArgs` — the prompt form, and the response readers its `track` uses |
 | `src/experimental.ts` | Experimental barrel — `@launchdarkly/ai-server/experimental`. Exports only the deprecated shadow request names (`shadowConfig`, `runShadow`) |
 
 The Agent Skills module dependencies run **one way only**:
@@ -169,6 +171,8 @@ summary. Regenerate it rather than hand-editing, or it drifts from `index.ts`.
 ```ts
 export type { AiConfigRep } from './client.js';
 export { config, configInternal } from './client.js';
+export type { ResolvedSource, ResolveOptions } from './code-defined.js';
+export { resolveCodeDefinedInternal } from './code-defined.js';
 export type { ContentCaptureOptions, SpanMessage, SpanMessagePart, ToolDefinitionInput } from './content.js';
 export {
   langChainContentText,
@@ -227,9 +231,12 @@ export {
   waitForTelemetry,
 } from './lifecycle.js';
 export { compose, globalRegistry, Registry } from './registry.js';
+export type { ResolvedPrompt, ResolvePromptArgs } from './resolve-prompt.js';
+export { resolvePrompt } from './resolve-prompt.js';
 export { registerAiSdkPackage } from './sdk-info.js';
-export { configure } from './sdk-options.js';
+export { configure, effectiveCaptureContent, noteAiInvocation } from './sdk-options.js';
 export { reportUsage } from './sdk-usage.js';
+export { runShadow } from './shadow-requests.js';
 export {
   allSkills,
   getSkill,
@@ -295,6 +302,8 @@ export type {
   RouteResult,
   RunNodeOptions,
   SDKOptions,
+  ShadowResult,
+  ShadowTask,
   Skill,
   SkillOutcome,
   SkillOutcomeReason,
@@ -328,6 +337,7 @@ export {
   createHandlerInternal,
   createRunUsage,
   endSpanOnce,
+  isFunctionTool,
   langChainSpanUsage,
   normalizeModelParameters,
   omitModelStamps,
@@ -337,6 +347,7 @@ export {
   setLdSpanAttributes,
   setModelIdentityAttributes,
   setUsageSpanAttributes,
+  validateMaxRetries,
 } from './utils.js';
 ```
 
