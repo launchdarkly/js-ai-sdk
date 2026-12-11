@@ -372,6 +372,9 @@ export function validateOfflineEvaluationKey(key: string): void {
   }
 }
 
+/** The AI Config variation an evaluation run evaluates, stamped on the evaluation record. */
+export type EvaluationLink = { configKey: string; variationKey: string };
+
 /**
  * Mutable config fields shared by create (POST) and reconcile (PATCH) on
  * `offline-evaluations`. Mode selects the handler only and is never sent.
@@ -379,13 +382,15 @@ export function validateOfflineEvaluationKey(key: string): void {
  * Pass `includeIdentity: true` on create so the body carries `key` + `name`
  * (name defaults to the key). PATCH omits both: the path already names the
  * evaluation, and sending `name: key` would reset a renamed evaluation.
+ * `link` stamps the AI Config the run evaluates; `variationVersion` is
+ * server-derived and never sent.
  */
 export function evaluationConfigBody(
   key: string,
   generation: ResolvedGeneration,
   tools: readonly EvalTool[],
   criteria: readonly Criterion[] = [],
-  options: { includeIdentity?: boolean } = {},
+  options: { includeIdentity?: boolean; link?: EvaluationLink } = {},
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {
     generationProvider: generation.provider,
@@ -398,6 +403,10 @@ export function evaluationConfigBody(
   if (options.includeIdentity) {
     body.key = key;
     body.name = key;
+  }
+  if (options.link !== undefined) {
+    body.configKey = options.link.configKey;
+    body.variationKey = options.link.variationKey;
   }
   if (generation.instructions !== undefined) {
     body.messages = [{ role: 'system', content: generation.instructions }];
@@ -427,11 +436,35 @@ function evaluationRefFrom(raw: Record<string, unknown>, fallbackKey: string): E
 }
 
 /**
+ * Read the offline evaluation `key` names, or `null` when it does not exist.
+ * Used to resolve a `configKey`/inferred run's variation before the AI Config
+ * reads; the response is handed to {@link ensureEvaluation} so the reconcile
+ * does not GET by key a second time.
+ */
+export async function fetchEvaluationRecord(
+  api: LDApiClient,
+  projectKey: string,
+  key: string,
+): Promise<Record<string, unknown> | null> {
+  const byKey = `projects/${segment(projectKey)}/offline-evaluations/${segment(key)}`;
+  try {
+    return requireObject(await api.get(byKey), 'evaluation');
+  } catch (err) {
+    if (err instanceof LDApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+/**
  * Resolve a stable evaluation by key on `…/offline-evaluations`:
  * GET → POST (create-only on miss) or always PATCH the full desired snapshot
  * when the evaluation already exists. The server decides whether anything
  * changed. No PUT. A POST 409 race re-GETs and continues as the update path.
  * A PATCH 409 (optimistic lock) re-GETs and retries the PATCH once.
+ *
+ * `options.existing` short-circuits the by-key GET: `undefined` reads it as
+ * usual, `null` means the caller already found it missing, and an object is
+ * the already-read record.
  */
 export async function ensureEvaluation(
   api: LDApiClient,
@@ -440,19 +473,27 @@ export async function ensureEvaluation(
   generation: ResolvedGeneration,
   tools: readonly EvalTool[],
   criteria: readonly Criterion[] = [],
+  options: { existing?: Record<string, unknown> | null; link?: EvaluationLink } = {},
 ): Promise<EvaluationRef> {
-  const createBody = evaluationConfigBody(key, generation, tools, criteria, { includeIdentity: true });
+  const createBody = evaluationConfigBody(key, generation, tools, criteria, {
+    includeIdentity: true,
+    link: options.link,
+  });
   // Omit name on PATCH so a renamed evaluation keeps its display name.
-  const patchBody = evaluationConfigBody(key, generation, tools, criteria);
+  const patchBody = evaluationConfigBody(key, generation, tools, criteria, { link: options.link });
   const collection = `projects/${segment(projectKey)}/offline-evaluations`;
   const byKey = `${collection}/${segment(key)}`;
 
   let missing = false;
-  try {
-    requireObject(await api.get(byKey), 'evaluation');
-  } catch (err) {
-    if (!(err instanceof LDApiError) || err.status !== 404) throw err;
-    missing = true;
+  if (options.existing !== undefined) {
+    missing = options.existing === null;
+  } else {
+    try {
+      requireObject(await api.get(byKey), 'evaluation');
+    } catch (err) {
+      if (!(err instanceof LDApiError) || err.status !== 404) throw err;
+      missing = true;
+    }
   }
 
   if (missing) {

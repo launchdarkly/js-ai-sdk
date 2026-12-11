@@ -33,6 +33,7 @@ import {
   servedJudge,
   stubClient,
   stubHandler,
+  terminalSummary,
 } from './evaluations-fakes.js';
 
 const lifecycle = vi.hoisted(() => ({ client: undefined as unknown, init: vi.fn(), resolve: vi.fn() }));
@@ -987,6 +988,303 @@ describe('aiConfig source', () => {
 // ---------------------------------------------------------------------------
 // Generation phase
 // ---------------------------------------------------------------------------
+
+describe('configKey source', () => {
+  const CONFIG = `projects/${PROJECT}/ai-configs/support`;
+  const VARIATION = `${CONFIG}/variations/v1`;
+  const MODEL_CONFIG = `projects/${PROJECT}/ai-configs/model-configs/OpenAI.gpt-4o`;
+
+  const configRun = (overrides: Record<string, unknown> = {}) =>
+    ({
+      key: 'eval-key',
+      dataset: DATASET,
+      handler: stubHandler(),
+      configKey: 'support',
+      criteria: [],
+      ...POLL,
+      ...overrides,
+    }) as RunOptions;
+
+  function routeConfig(api: FakeApi) {
+    return api
+      .on('GET', CONFIG, { body: { mode: 'completion' } })
+      .on('GET', VARIATION, {
+        body: {
+          items: [
+            {
+              version: 2,
+              modelConfigKey: 'OpenAI.gpt-4o',
+              model: { modelName: 'OpenAI.gpt-4o' },
+              messages: [{ role: 'user', content: 'new {{input}}' }],
+            },
+          ],
+        },
+      })
+      .on('GET', MODEL_CONFIG, { body: { provider: 'OpenAI', id: 'gpt-4o', params: {} } });
+  }
+
+  /** A hosted run whose by-key GET returns `link` (or 404 when it is null). */
+  function routeLinkedRun(
+    api: FakeApi,
+    link: Record<string, unknown> | null = { configKey: 'support', variationKey: 'v1' },
+  ) {
+    return routeConfig(api)
+      .on(
+        'GET',
+        EVALUATION_BY_KEY_PATH,
+        link === null ? { status: 404 } : { body: { id: 'ev-1', version: 3, key: 'eval-key', ...link } },
+      )
+      .on('PATCH', EVALUATION_BY_KEY_PATH, { body: { id: 'ev-1', version: 4, key: 'eval-key' } })
+      .on('POST', EVALUATION_PATH, { status: 201, body: { id: 'ev-1', version: 3, key: 'eval-key' } })
+      .on('GET', `projects/${PROJECT}/datasets/${DATASET}`, { body: { id: 'ds-id', key: DATASET } })
+      .on('GET', `projects/${PROJECT}/datasets/${DATASET}/rows`, { body: { items: [datasetRow(0)], totalCount: 1 } })
+      .on('POST', RUN_PATH, { status: 201, body: { id: 'run-1', evaluationId: 'ev-1', state: 'PENDING' } })
+      .on('GET', SUMMARY_PATH, terminalSummary(1));
+  }
+
+  it('resolves the variation from the linked evaluation and stamps the link on the reconcile', async () => {
+    const api = routeLinkedRun(new FakeApi());
+    const handler = stubHandler();
+    await makeModule(api).run(configRun({ handler }));
+    expect(api.sequence).toEqual([
+      `GET ${EVALUATION_BY_KEY_PATH}`,
+      `GET ${CONFIG}`,
+      `GET ${VARIATION}`,
+      `GET ${MODEL_CONFIG}`,
+      `GET projects/${PROJECT}/datasets/${DATASET}`,
+      `GET projects/${PROJECT}/datasets/${DATASET}/rows`,
+      `PATCH ${EVALUATION_BY_KEY_PATH}`,
+      `POST ${RUN_PATH}`,
+      `GET ${SUMMARY_PATH}`,
+    ]);
+    const patch = api.calls.find((call) => call.method === 'PATCH');
+    expect(patch?.body).toMatchObject({ configKey: 'support', variationKey: 'v1' });
+    expect(patch?.body).not.toHaveProperty('variationVersion');
+    expect(patch?.body).not.toHaveProperty('key');
+    expect(patch?.body).not.toHaveProperty('name');
+    expect(handler.mock.calls[0][0].messages).toEqual([{ role: 'user', content: 'new {{input}}' }]);
+  });
+
+  it('mints a linked evaluation when variationKey is explicit and the key is new', async () => {
+    const api = routeLinkedRun(new FakeApi(), null);
+    await makeModule(api).run(configRun({ variationKey: 'v1' }));
+    expect(api.sequence).toEqual([
+      `GET ${EVALUATION_BY_KEY_PATH}`,
+      `GET ${CONFIG}`,
+      `GET ${VARIATION}`,
+      `GET ${MODEL_CONFIG}`,
+      `GET projects/${PROJECT}/datasets/${DATASET}`,
+      `GET projects/${PROJECT}/datasets/${DATASET}/rows`,
+      `POST ${EVALUATION_PATH}`,
+      `POST ${RUN_PATH}`,
+      `GET ${SUMMARY_PATH}`,
+    ]);
+    const create = api.calls.find((call) => call.method === 'POST' && call.path === EVALUATION_PATH);
+    expect(create?.body).toMatchObject({ configKey: 'support', variationKey: 'v1' });
+    expect(create?.body).not.toHaveProperty('variationVersion');
+  });
+
+  it('throws after the evaluation read when no variation can be resolved and the key is new', async () => {
+    const api = new FakeApi().on('GET', EVALUATION_BY_KEY_PATH, { status: 404 });
+    await expect(makeModule(api).run(configRun())).rejects.toThrow(/support.*variationKey/);
+    expect(api.sequence).toEqual([`GET ${EVALUATION_BY_KEY_PATH}`]);
+  });
+
+  it('throws after the evaluation read when the evaluation is linked to a different config', async () => {
+    const api = new FakeApi().on('GET', EVALUATION_BY_KEY_PATH, {
+      body: { id: 'ev-1', version: 3, configKey: 'other', variationKey: 'v9' },
+    });
+    await expect(makeModule(api).run(configRun())).rejects.toThrow(/variationKey/);
+    expect(api.sequence).toEqual([`GET ${EVALUATION_BY_KEY_PATH}`]);
+  });
+
+  it('throws after the evaluation read when the linked evaluation has no variation', async () => {
+    const api = new FakeApi().on('GET', EVALUATION_BY_KEY_PATH, {
+      body: { id: 'ev-1', version: 3, configKey: 'support' },
+    });
+    await expect(makeModule(api).run(configRun())).rejects.toThrow(/variationKey/);
+    expect(api.sequence).toEqual([`GET ${EVALUATION_BY_KEY_PATH}`]);
+  });
+
+  it('warns and uses the explicit variation when it differs from the link', async () => {
+    const api = routeLinkedRun(new FakeApi(), { configKey: 'support', variationKey: 'v0' });
+    await makeModule(api).run(configRun({ variationKey: 'v1' }));
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/v0.*v1|v1.*v0/));
+    expect(api.sequence).toContain(`GET ${VARIATION}`);
+    const patch = api.calls.find((call) => call.method === 'PATCH');
+    expect(patch?.body).toMatchObject({ configKey: 'support', variationKey: 'v1' });
+  });
+
+  it("warns and evaluates the caller's config when it differs from the link", async () => {
+    const api = routeLinkedRun(new FakeApi(), { configKey: 'other', variationKey: 'v9' });
+    await makeModule(api).run(configRun({ variationKey: 'v1' }));
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/other.*support|support.*other/));
+    expect(api.sequence).toContain(`GET ${CONFIG}`);
+  });
+
+  it('rejects aiConfig together with configKey before any request', async () => {
+    const api = new FakeApi();
+    await expect(makeModule(api).run(configRun({ aiConfig: { key: 'support', variation: 'v1' } }))).rejects.toThrow(
+      /aiConfig.*configKey|configKey.*aiConfig/,
+    );
+    expect(api.calls).toHaveLength(0);
+  });
+
+  it('rejects variationKey with generation or aiConfig before any request', async () => {
+    const api = new FakeApi();
+    await expect(makeModule(api).run(hosted({ variationKey: 'v1' }))).rejects.toThrow(/variationKey/);
+    await expect(
+      makeModule(api).run(
+        hosted({ generation: undefined, aiConfig: { key: 'support', variation: 'v1' }, variationKey: 'v1' }),
+      ),
+    ).rejects.toThrow(/variationKey/);
+    expect(api.calls).toHaveLength(0);
+  });
+
+  it('rejects blank configKey and variationKey before any request', async () => {
+    const api = new FakeApi();
+    await expect(makeModule(api).run(configRun({ configKey: ' ' }))).rejects.toThrow(/configKey must not be blank/);
+    await expect(makeModule(api).run(configRun({ variationKey: '' }))).rejects.toThrow(
+      /variationKey must not be blank/,
+    );
+    expect(api.calls).toHaveLength(0);
+  });
+
+  it('rejects generation.mode with configKey before any request', async () => {
+    const api = new FakeApi();
+    await expect(makeModule(api).run(configRun({ generation: { mode: 'completion' } }))).rejects.toThrow(/mode/);
+    expect(api.calls).toHaveLength(0);
+  });
+
+  it('fails the run on a non-404 evaluation read error instead of treating it as unlinked', async () => {
+    const api = new FakeApi().on('GET', EVALUATION_BY_KEY_PATH, { status: 403, body: 'denied' });
+    await expect(makeModule(api).run(configRun())).rejects.toThrow();
+    expect(api.sequence).toEqual([`GET ${EVALUATION_BY_KEY_PATH}`]);
+  });
+});
+
+describe('inferred config source', () => {
+  const CONFIG = `projects/${PROJECT}/ai-configs/support`;
+  const VARIATION = `${CONFIG}/variations/v1`;
+  const MODEL_CONFIG = `projects/${PROJECT}/ai-configs/model-configs/OpenAI.gpt-4o`;
+
+  const inferredRun = (overrides: Record<string, unknown> = {}) =>
+    ({
+      key: 'eval-key',
+      dataset: DATASET,
+      handler: stubHandler(),
+      criteria: [],
+      ...POLL,
+      ...overrides,
+    }) as RunOptions;
+
+  function routeLinked(api: FakeApi, link: Record<string, unknown>) {
+    return api
+      .on('GET', EVALUATION_BY_KEY_PATH, { body: { id: 'ev-1', version: 3, key: 'eval-key', ...link } })
+      .on('PATCH', EVALUATION_BY_KEY_PATH, { body: { id: 'ev-1', version: 4, key: 'eval-key' } })
+      .on('GET', CONFIG, { body: { mode: 'completion' } })
+      .on('GET', VARIATION, {
+        body: {
+          items: [
+            {
+              version: 2,
+              modelConfigKey: 'OpenAI.gpt-4o',
+              model: { modelName: 'OpenAI.gpt-4o' },
+              messages: [{ role: 'user', content: 'new {{input}}' }],
+            },
+          ],
+        },
+      })
+      .on('GET', MODEL_CONFIG, { body: { provider: 'OpenAI', id: 'gpt-4o', params: {} } })
+      .on('GET', `projects/${PROJECT}/datasets/${DATASET}`, { body: { id: 'ds-id', key: DATASET } })
+      .on('GET', `projects/${PROJECT}/datasets/${DATASET}/rows`, { body: { items: [datasetRow(0)], totalCount: 1 } })
+      .on('POST', RUN_PATH, { status: 201, body: { id: 'run-1', evaluationId: 'ev-1', state: 'PENDING' } })
+      .on('GET', SUMMARY_PATH, terminalSummary(1));
+  }
+
+  it('infers the config from the evaluation record when no source is passed', async () => {
+    const api = routeLinked(new FakeApi(), { configKey: 'support', variationKey: 'v1' });
+    const handler = stubHandler();
+    await makeModule(api).run(inferredRun({ handler }));
+    expect(api.sequence).toEqual([
+      `GET ${EVALUATION_BY_KEY_PATH}`,
+      `GET ${CONFIG}`,
+      `GET ${VARIATION}`,
+      `GET ${MODEL_CONFIG}`,
+      `GET projects/${PROJECT}/datasets/${DATASET}`,
+      `GET projects/${PROJECT}/datasets/${DATASET}/rows`,
+      `PATCH ${EVALUATION_BY_KEY_PATH}`,
+      `POST ${RUN_PATH}`,
+      `GET ${SUMMARY_PATH}`,
+    ]);
+    expect(handler.mock.calls[0][0].messages).toEqual([{ role: 'user', content: 'new {{input}}' }]);
+    const patch = api.calls.find((call) => call.method === 'PATCH');
+    expect(patch?.body).toMatchObject({ configKey: 'support', variationKey: 'v1' });
+  });
+
+  it('pins the variation with variationKey when inferring', async () => {
+    const api = routeLinked(new FakeApi(), { configKey: 'support', variationKey: 'v0' });
+    await makeModule(api).run(inferredRun({ variationKey: 'v1' }));
+    expect(api.sequence).toContain(`GET ${VARIATION}`);
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/v0.*v1|v1.*v0/));
+  });
+
+  it('throws after one request when the evaluation does not exist', async () => {
+    const api = new FakeApi().on('GET', EVALUATION_BY_KEY_PATH, { status: 404 });
+    await expect(makeModule(api).run(inferredRun())).rejects.toThrow(/generation.*aiConfig.*configKey|configKey/);
+    expect(api.sequence).toEqual([`GET ${EVALUATION_BY_KEY_PATH}`]);
+  });
+
+  it('throws after one request when the evaluation is not linked to a config', async () => {
+    const api = new FakeApi().on('GET', EVALUATION_BY_KEY_PATH, { body: { id: 'ev-1', version: 3, key: 'eval-key' } });
+    await expect(makeModule(api).run(inferredRun())).rejects.toThrow(/not linked|configKey/);
+    expect(api.sequence).toEqual([`GET ${EVALUATION_BY_KEY_PATH}`]);
+  });
+
+  it('throws after one request when the linked evaluation has no variation and none is pinned', async () => {
+    const api = new FakeApi().on('GET', EVALUATION_BY_KEY_PATH, {
+      body: { id: 'ev-1', version: 3, key: 'eval-key', configKey: 'support' },
+    });
+    await expect(makeModule(api).run(inferredRun())).rejects.toThrow(/variationKey/);
+    expect(api.sequence).toEqual([`GET ${EVALUATION_BY_KEY_PATH}`]);
+  });
+});
+
+describe('config link stamping', () => {
+  it('stamps the link for an aiConfig run', async () => {
+    const api = routeHostedRun(new FakeApi())
+      .on('GET', `projects/${PROJECT}/ai-configs/support`, { body: { mode: 'completion' } })
+      .on('GET', `projects/${PROJECT}/ai-configs/support/variations/v1`, {
+        body: {
+          items: [
+            {
+              version: 2,
+              modelConfigKey: 'OpenAI.gpt-4o',
+              model: { modelName: 'OpenAI.gpt-4o' },
+              messages: [{ role: 'user', content: 'new {{input}}' }],
+            },
+          ],
+        },
+      })
+      .on('GET', `projects/${PROJECT}/ai-configs/model-configs/OpenAI.gpt-4o`, {
+        body: { provider: 'OpenAI', id: 'gpt-4o', params: {} },
+      });
+    await makeModule(api).run(
+      hosted({ generation: undefined, aiConfig: { key: 'support', variation: 'v1' }, criteria: [] }),
+    );
+    const create = api.calls.find((call) => call.method === 'POST' && call.path === EVALUATION_PATH);
+    expect(create?.body).toMatchObject({ configKey: 'support', variationKey: 'v1' });
+    expect(create?.body).not.toHaveProperty('variationVersion');
+  });
+
+  it('omits the link for a generation-only run', async () => {
+    const api = routeHostedRun(new FakeApi());
+    await makeModule(api).run(hosted());
+    const create = api.calls.find((call) => call.method === 'POST' && call.path === EVALUATION_PATH);
+    expect(create?.body).not.toHaveProperty('configKey');
+    expect(create?.body).not.toHaveProperty('variationKey');
+  });
+});
 
 describe('handler selection', () => {
   it('selects by provider', async () => {
