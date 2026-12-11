@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.0.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-server-1.2.0...@launchdarkly/ai-server-2.0.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* warn when the OTel globals are unreadable and make @opentelemetry/api a peer dependency (breaking for Yarn and npm 6 installs) ([#260](https://github.com/launchdarkly/js-ai-sdk/issues/260))
+
+### Features
+
+* add Bedrock messages and Strands agents handlers ([#269](https://github.com/launchdarkly/js-ai-sdk/issues/269)) ([5156f52](https://github.com/launchdarkly/js-ai-sdk/commit/5156f5286f087055c88f3d4fa83960e117f2dca3))
+* add launchdarkly.environment.id to every root span, shadows included ([#266](https://github.com/launchdarkly/js-ai-sdk/issues/266)) ([17c924d](https://github.com/launchdarkly/js-ai-sdk/commit/17c924d68000b4f8a7fbd3bade7f15854bc7ac71))
+
+
+### Bug Fixes
+
+* warn when the OTel globals are unreadable and make @opentelemetry/api a peer dependency (breaking for Yarn and npm 6 installs) ([#260](https://github.com/launchdarkly/js-ai-sdk/issues/260)) ([4b472e3](https://github.com/launchdarkly/js-ai-sdk/commit/4b472e36a134a500c81d32d0226521693fd677f6))
+
 ## [1.2.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-server-1.1.0...@launchdarkly/ai-server-1.2.0) (2026-12-02)
 
 
