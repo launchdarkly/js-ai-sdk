@@ -428,9 +428,9 @@ describe('run() argument validation', () => {
   });
 
   describe('generation', () => {
-    it('requires a generation source', async () => {
-      await rejects(base({ generation: undefined }), /Pass generation, or aiConfig/);
-    });
+    // Omitting every source no longer throws before network I/O: the config is
+    // inferred from the offline evaluation record (evaluations-run.test.ts,
+    // "inferred config source").
 
     it('requires provider and model', async () => {
       await rejects(base({ generation: completion({ provider: '' }) }), /generation.provider is required/);

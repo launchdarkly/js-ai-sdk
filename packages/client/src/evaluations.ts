@@ -35,6 +35,7 @@ import {
   type DatasetRef,
   DEFAULT_CONCURRENCY,
   DEFAULT_FLUSH_BOUND,
+  type EvaluationLink,
   type EvaluationRunRef,
   EventSink,
   ensureEvaluation,
@@ -43,6 +44,7 @@ import {
   fetchAiConfigMode,
   fetchDataset,
   fetchDatasetRows,
+  fetchEvaluationRecord,
   fetchEvaluationRun,
   fetchLatestVariation,
   fetchLinkedModelConfig,
@@ -166,8 +168,11 @@ export type InlineDatasetRow = {
 /**
  * Arguments to {@link EvaluationsModule.run}.
  *
- * Pass exactly one of `handler` and `handlers`, and either `generation` alone
- * or `aiConfig` with optional `generation` overrides.
+ * Pass exactly one of `handler` and `handlers`. The generation settings come
+ * from exactly one source: `generation` alone, `aiConfig` with optional
+ * `generation` overrides, `configKey` with optional `variationKey` and
+ * `generation` overrides, or — when none of those is passed — the AI Config
+ * the offline evaluation `key` names is linked to in LaunchDarkly.
  */
 export type RunOptions = {
   /**
@@ -180,6 +185,19 @@ export type RunOptions = {
   key: string;
   /** A hosted dataset key, or the rows of an inline dataset. */
   dataset: string | readonly InlineDatasetRow[];
+  /**
+   * The AI Config key to evaluate. The variation is `variationKey` when
+   * given, else the variation the offline evaluation `key` is linked to. The
+   * run stamps this config and variation onto the evaluation record.
+   */
+  configKey?: string;
+  /**
+   * The AI Config variation to evaluate. Valid with `configKey`, or with no
+   * source argument (the config is inferred from the evaluation record).
+   * Cannot be combined with `aiConfig`, or with `generation` as the sole
+   * source.
+   */
+  variationKey?: string;
   tools?: readonly EvalTool[];
   criteria?: readonly Criterion[];
   /** The most handler invocations in flight at once. Default 10. */
@@ -189,7 +207,12 @@ export type RunOptions = {
   /** Seconds to wait for every row to be accounted for. Default 180. */
   pollTimeoutSeconds?: number;
 } & ({ handler: ProviderHandler; handlers?: never } | { handlers: ProviderHandler[]; handler?: never }) &
-  ({ generation: GenerationConfig; aiConfig?: never } | { aiConfig: AIConfig; generation?: GenerationOverrides });
+  (
+    | { generation: GenerationConfig; aiConfig?: never; configKey?: never; variationKey?: never }
+    | { aiConfig: AIConfig; generation?: GenerationOverrides; configKey?: never; variationKey?: never }
+    | { configKey: string; variationKey?: string; generation?: GenerationOverrides; aiConfig?: never }
+    | { generation?: never; aiConfig?: never; configKey?: never; variationKey?: string }
+  );
 
 /** A dataset row as a scorer receives it. */
 export type DatasetRow = {
@@ -520,6 +543,55 @@ function mergeGeneration(base: VariationGeneration, overrides: Record<string, un
 // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction; a misconfigured run must be visible
 const warn = (message: string) => console.warn(`[LaunchDarkly] ${message}`);
 
+/**
+ * Resolve the AI Config variation a `configKey` or inferred run evaluates.
+ *
+ * The caller's values win. The evaluation record fills in a missing config
+ * and, when the record is linked to the same config, a missing variation —
+ * variation keys are scoped to a config, so a link to another config says
+ * nothing about this one. A value that differs from the link is used and
+ * warned about, since the reconcile re-links the evaluation to it.
+ */
+function resolveConfigLink(
+  key: string,
+  configKey: string | undefined,
+  variationKey: string | undefined,
+  record: Record<string, unknown> | null,
+): AIConfig {
+  const linkedConfig = typeof record?.configKey === 'string' && record.configKey ? record.configKey : undefined;
+  const linkedVariation =
+    typeof record?.variationKey === 'string' && record.variationKey ? record.variationKey : undefined;
+  const resolvedConfig = configKey ?? linkedConfig;
+  if (resolvedConfig === undefined) {
+    throw new EvaluationsError(
+      `No generation source: pass generation, aiConfig, or configKey, or link offline evaluation '${key}' to an AI Config in LaunchDarkly.`,
+    );
+  }
+  if (configKey !== undefined && linkedConfig !== undefined && linkedConfig !== configKey) {
+    warn(
+      `Offline evaluation '${key}' is linked to AI Config '${linkedConfig}'; evaluating '${configKey}' instead and re-linking the evaluation.`,
+    );
+  }
+  const sameConfig = linkedConfig === undefined || linkedConfig === resolvedConfig;
+  const linkedVariationForConfig = sameConfig ? linkedVariation : undefined;
+  const resolvedVariation = variationKey ?? linkedVariationForConfig;
+  if (resolvedVariation === undefined) {
+    throw new EvaluationsError(
+      `AI Config '${resolvedConfig}' needs a variation: pass variationKey, or link offline evaluation '${key}' to a variation of this config in LaunchDarkly.`,
+    );
+  }
+  if (
+    variationKey !== undefined &&
+    linkedVariationForConfig !== undefined &&
+    linkedVariationForConfig !== variationKey
+  ) {
+    warn(
+      `Offline evaluation '${key}' is linked to variation '${linkedVariationForConfig}'; evaluating variation '${variationKey}' instead and re-linking the evaluation.`,
+    );
+  }
+  return { key: resolvedConfig, variation: resolvedVariation };
+}
+
 // biome-ignore lint/suspicious/noConsole: opt-in event log, enabled by the caller with `logEvents`
 const info = (message: string) => console.info(`[LaunchDarkly] ${message}`);
 
@@ -590,6 +662,13 @@ export class EvaluationsModule {
    * `generation` overrides them field by field. When `tools` is omitted the
    * variation's tools are used, so each needs an implementation.
    *
+   * Pass `configKey` instead to name only the AI Config: the variation is
+   * `variationKey` when given, else the variation the offline evaluation `key`
+   * is linked to in LaunchDarkly. Passing no source argument at all infers
+   * the config from that link. Every run that evaluates an AI Config stamps
+   * `configKey` and `variationKey` onto the offline evaluation record, which
+   * is what lists the run under the config's Offline evals tab.
+   *
    * When the run's summary reports a criterion with a pass rate threshold,
    * `run()` also waits briefly for LaunchDarkly's verdict on the run, returns
    * it as `result.verdict`, and `result.passed` follows it.
@@ -615,17 +694,41 @@ export class EvaluationsModule {
     const runTools = [...(tools ?? [])];
     validateTools(runTools, this.projectKey);
 
-    const { aiConfig } = options;
+    const { aiConfig, configKey, variationKey } = options;
     const generationArg = options.generation as Record<string, unknown> | undefined;
-    if (aiConfig === undefined && generationArg === undefined) {
-      throw new EvaluationsError('Pass generation, or aiConfig to evaluate an existing AI Config variation.');
+    if (aiConfig !== undefined && configKey !== undefined) {
+      throw new EvaluationsError('Pass only one of aiConfig and configKey.');
+    }
+    for (const [name, value] of [
+      ['configKey', configKey],
+      ['variationKey', variationKey],
+    ] as const) {
+      if (value !== undefined && (typeof value !== 'string' || !value.trim())) {
+        throw new EvaluationsError(`${name} must not be blank`);
+      }
+    }
+    if (variationKey !== undefined && aiConfig !== undefined) {
+      throw new EvaluationsError('variationKey cannot be set with aiConfig: aiConfig already pins a variation.');
+    }
+    if (
+      variationKey !== undefined &&
+      aiConfig === undefined &&
+      configKey === undefined &&
+      generationArg !== undefined
+    ) {
+      throw new EvaluationsError(
+        'variationKey requires configKey, or an offline evaluation linked to an AI Config; it cannot be set with generation.',
+      );
     }
     if (generationArg !== undefined && !isPlainObject(generationArg)) {
       throw new EvaluationsError('generation must be an object');
     }
+    // `generation` alone is a complete inline source; with no source argument
+    // at all the config is inferred from the evaluation record.
+    const inlineSource = aiConfig === undefined && configKey === undefined && generationArg !== undefined;
     let generation: ResolvedGeneration | undefined;
     let handler: ProviderHandler | undefined;
-    if (aiConfig === undefined) {
+    if (inlineSource) {
       const settings = generationArg as GenerationConfig;
       const mode = validateMode(settings.mode);
       const { provider, model } = requireProviderAndModel(settings);
@@ -634,14 +737,18 @@ export class EvaluationsModule {
       checkPrompt(settings, mode, `the selected handler ${formatProvidesFor([handler])}`);
       generation = { ...withoutMode(settings), provider, model, mode };
     } else {
-      for (const field of ['key', 'variation'] as const) {
-        if (typeof aiConfig?.[field] !== 'string' || !aiConfig[field].trim()) {
-          throw new EvaluationsError(`aiConfig.${field} must not be blank`);
+      if (aiConfig !== undefined) {
+        for (const field of ['key', 'variation'] as const) {
+          if (typeof aiConfig[field] !== 'string' || !aiConfig[field].trim()) {
+            throw new EvaluationsError(`aiConfig.${field} must not be blank`);
+          }
         }
       }
       if (generationArg && 'mode' in generationArg) {
+        const sourceName =
+          aiConfig !== undefined ? 'aiConfig' : configKey !== undefined ? 'configKey' : 'the evaluation record';
         throw new EvaluationsError(
-          'generation.mode cannot be set with aiConfig: the AI Config supplies the mode, and its prompt shape depends on it.',
+          `generation.mode cannot be set with ${sourceName}: the AI Config supplies the mode, and its prompt shape depends on it.`,
         );
       }
     }
@@ -653,8 +760,20 @@ export class EvaluationsModule {
     let variationJudges: string[] = [];
 
     // ---- AI Config reads, each check as soon as its input arrives. ----
-    if (aiConfig !== undefined) {
-      const resolved = await this.resolveAiConfig(aiConfig, generationArg ?? {}, pool, tools, runTools);
+    let link: EvaluationLink | undefined;
+    let existing: Record<string, unknown> | null | undefined;
+    if (!inlineSource) {
+      let configRef: AIConfig;
+      if (aiConfig !== undefined) {
+        configRef = aiConfig;
+      } else {
+        // configKey, or inference: the evaluation record supplies the link,
+        // and the reconcile below reuses this read instead of GETting again.
+        existing = await fetchEvaluationRecord(this.api, this.projectKey, key);
+        configRef = resolveConfigLink(key, configKey, variationKey, existing);
+      }
+      link = { configKey: configRef.key, variationKey: configRef.variation };
+      const resolved = await this.resolveAiConfig(configRef, generationArg ?? {}, pool, tools, runTools);
       generation = resolved.generation;
       handler = resolved.handler;
       variationJudges = resolved.judgeKeys;
@@ -681,7 +800,10 @@ export class EvaluationsModule {
       datasetRef = {};
       rows = inlineRows.map((row) => renderRow(row.rowIdx, row));
     }
-    const evaluation = await ensureEvaluation(this.api, this.projectKey, key, generation, runTools, runCriteria);
+    const evaluation = await ensureEvaluation(this.api, this.projectKey, key, generation, runTools, runCriteria, {
+      existing,
+      link,
+    });
     const run = await createEvaluationRun(this.api, this.projectKey, evaluation.id, datasetRef.id);
     if (inlineRows !== undefined) {
       // Every batch must land before the first event: the run starts with a

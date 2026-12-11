@@ -847,6 +847,8 @@ export type RunNodeOptions = {
 export type RunOptions = {
     key: string;
     dataset: string | readonly InlineDatasetRow[];
+    configKey?: string;
+    variationKey?: string;
     tools?: readonly EvalTool[];
     criteria?: readonly Criterion[];
     concurrency?: number;
@@ -861,9 +863,23 @@ export type RunOptions = {
 }) & ({
     generation: GenerationConfig;
     aiConfig?: never;
+    configKey?: never;
+    variationKey?: never;
 } | {
     aiConfig: AIConfig;
     generation?: GenerationOverrides;
+    configKey?: never;
+    variationKey?: never;
+} | {
+    configKey: string;
+    variationKey?: string;
+    generation?: GenerationOverrides;
+    aiConfig?: never;
+} | {
+    generation?: never;
+    aiConfig?: never;
+    configKey?: never;
+    variationKey?: string;
 });
 
 // @public

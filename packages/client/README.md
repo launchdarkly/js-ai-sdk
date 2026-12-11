@@ -772,6 +772,25 @@ await evals.run({
 
 The variation's tools and judges are the defaults too. If it lists tools, pass `tools` with an implementation for each, or `tools: []` to run without them. Its judges become criteria with default thresholds unless you pass `criteria`; `criteria: []` runs without them.
 
+If you only know the AI Config key, pass `configKey` instead. The variation is `variationKey` when you give one, otherwise the variation the offline evaluation `key` is linked to in LaunchDarkly:
+
+```ts
+await evals.run({
+  key: 'support-qa',
+  dataset: 'support-golden',
+  handler: createOpenAIMessagesHandler(),
+  configKey: 'support-agent',
+});
+```
+
+Omit every source argument and the run evaluates whatever config the evaluation is linked to:
+
+```ts
+await evals.run({ key: 'support-qa', dataset: 'support-golden', handler: createOpenAIMessagesHandler() });
+```
+
+Every run that evaluates an AI Config stamps `configKey` and `variationKey` onto the offline evaluation record, which is what lists the run under the config's Offline evals tab. A `configKey` or inferred run reads the evaluation record first, so the variation can be resolved; a run with an explicit `variationKey` works even when the evaluation does not exist yet.
+
 #### Datasets in code
 
 Pass an array of rows as `dataset` instead of a dataset key. Each row has a non-empty `input`, and optionally `expectedOutput`, `variables` and `metadata`. A row's index is its position in the array.
