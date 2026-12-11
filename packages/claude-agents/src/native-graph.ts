@@ -309,7 +309,8 @@ export const toClaudeAgents = (
               totalUsage.output += usage.output;
               totalUsage.total += usage.total;
 
-              if (ldContext) {
+              // def.runNode already tracks a non-Anthropic node under its own run id.
+              if (ldContext && isAnthropicProvider(node)) {
                 const trackData = makeNodeTrackData(node, def.key, nodeRunId);
                 const duration = Date.now() - nodeStartTime;
                 getClient().track('$ld:ai:duration:total', ldContext, trackData, duration);
@@ -355,7 +356,8 @@ export const toClaudeAgents = (
         totalUsage.output += rootUsage.output;
         totalUsage.total += rootUsage.total;
 
-        if (ldContext) {
+        // def.runNode already tracks a non-Anthropic root under its own run id.
+        if (ldContext && isAnthropicProvider(root)) {
           const trackData = makeNodeTrackData(root, def.key, rootRunId);
           const duration = Date.now() - rootStartTime;
           getClient().track('$ld:ai:duration:total', ldContext, trackData, duration);

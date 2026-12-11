@@ -188,6 +188,24 @@ describe('toClaudeAgents', () => {
     });
   });
 
+  // runNode tracks the node's call under its own run id, so the adapter must not count it again.
+  it('does not track node-level events for a node that runNode already tracked', async () => {
+    const def = makeGraphDef();
+    def.root!.config = {
+      ...def.root!.config,
+      model: { name: 'anthropic.claude-opus-5-5', region: 'us' },
+      provider: { name: 'Bedrock' },
+    };
+    vi.mocked(def.runNode).mockResolvedValue({ response: 'ok', usage: { input: 1, output: 1, total: 2 } } as any);
+    mockTrack.mockClear();
+    await toClaudeAgents(Promise.resolve(def), { context: { kind: 'user', key: 'u' } }).invoke('hi');
+    const nodeEvents = mockTrack.mock.calls
+      .map((call) => call[0] as string)
+      .filter((name) => /^\$ld:ai:(generation|duration|tokens):/.test(name));
+    expect(nodeEvents).toEqual([]);
+    expect(mockTrack).toHaveBeenCalledWith('$ld:ai:graph:invocation_success', expect.anything(), expect.anything(), 1);
+  });
+
   // Each node's max_tokens reaches its CLI as
   // CLAUDE_CODE_MAX_OUTPUT_TOKENS, and thinking is off unless that node's config asks for it.
   it("sets each node's output limit and disables thinking unless the node enables it", async () => {
