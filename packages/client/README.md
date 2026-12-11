@@ -881,25 +881,34 @@ A timeout almost always means LaunchDarkly did not receive some events, not that
 
 ---
 
-### Shadow requests (experimental)
+### Shadow requests
 
-A shadow request runs another variation of an AI Config on the same input as the variation you serve, so you can compare it with the served variation without showing its answer to anyone. You set up shadows on a targeting rule or the fallthrough in LaunchDarkly. The SDK runs them only where you call `shadowConfig()` instead of `config()`.
+A shadow request runs another variation of an AI Config on the same input as the variation you serve, so you can compare it with the served variation without showing its answer to anyone. You set up shadows on a targeting rule or the fallthrough in LaunchDarkly, and `config()` runs them. There is nothing to opt into.
 
 ```ts
-import { shadowConfig } from '@launchdarkly/ai-server/experimental';
+import { config } from '@launchdarkly/ai-server';
 
-const support = shadowConfig({ key: 'support-agent', handler: [openaiHandler, anthropicHandler] });
+const support = config({ key: 'support-agent', handler: [openaiHandler, anthropicHandler] });
 const { response } = await support.invoke(userInput, context);
 ```
 
-`shadowConfig()` takes the same arguments as `config()`, and its `invoke()` and `stream()` return exactly what `config()` would. After the served variation returns, or its stream reaches `done`, the SDK starts each sampled shadow in the background. Shadows never delay the served answer, and none run when the served variation fails. `shutdown()` stops tracking running shadows, but a promise can't be cancelled, so if you call `initClient()` again before a shadow's timeout, that shadow's events go to the new client. A shadow gets the same input, history and variables, but no tools, and it always runs as a plain invoke. Its answer is discarded, and nothing is added to history.
+`invoke()` and `stream()` return the served answer as usual. After the served variation returns, or its stream reaches `done`, the SDK starts each sampled shadow in the background. Shadows never delay the served answer, and none run when the served variation fails. `shutdown()` stops tracking running shadows, but a promise can't be cancelled, so if you call `initClient()` again before a shadow's timeout, that shadow's events go to the new client. A shadow gets the same input, history and variables, but no tools, and it always runs as a plain invoke. Its answer is discarded, and nothing is added to history.
 
-Sampling is sticky per context. A shadow is skipped when it has ended, when no handler you passed matches its provider, or when the context has no key. Each shadow sends the events a normal call would for its own variation, under `$ld:ai-shadow:*` keys instead of `$ld:ai:*`, so nothing that reads AI events counts shadow traffic unless it reads those keys on purpose. `$ld:ai:generation:success` is sent as `$ld:ai-shadow:generation:success`, any other key, such as a custom judge metric key `my-relevance`, is sent as `$ld:ai-shadow:my-relevance`, and a key already under `$ld:ai-shadow:` is sent unchanged. The events carry the served call's `runId`, `isShadow: true`, `primaryVariationKey`, `shadowRequestId`, `ownerKind` and `ownerId`. The served call's events do not change, and the `experimental.shadowConfig` and `experimental.runShadow` usage events stay on `$ld:ai:sdk:usage`.
+Sampling is sticky per context. A shadow is skipped when it has ended, when no handler you passed matches its provider, or when the context has no key. Each shadow sends the events a normal call would for its own variation, under `$ld:ai-shadow:*` keys instead of `$ld:ai:*`, so nothing that reads AI events counts shadow traffic unless it reads those keys on purpose. `$ld:ai:generation:success` is sent as `$ld:ai-shadow:generation:success`, any other key, such as a custom judge metric key `my-relevance`, is sent as `$ld:ai-shadow:my-relevance`, and a key already under `$ld:ai-shadow:` is sent unchanged. The events carry the served call's `runId`, `isShadow: true`, `primaryVariationKey`, `shadowRequestId`, `ownerKind` and `ownerId`. The served call's events do not change, and the `client.runShadow` usage event stays on `$ld:ai:sdk:usage`.
 
 When the shadow variation has judges, they score the shadow's answer once it succeeds, the same way `config()` scores the served one, with each judge's own sampling rate. Each score is sent on the judge's metric key under `$ld:ai-shadow:` and carries the shadow's tracking data, so it lands under the shadow variation with `isShadow: true`. Each judge's own model call sends its generation, duration and token events under `$ld:ai-shadow:` too, with the judge config's tracking data and run id plus the five shadow fields. The judges run inside the shadow, after it, so they never delay the served answer. `skipJudges` applies only to the served variation. No judge runs when the shadow fails or times out. Each judge runs on its own, so a judge that fails is logged without failing the shadow or dropping the other judges' scores. The judges run outside `shadowTimeoutMs`, and they are skipped if `shutdown()` has closed the client by the time they start.
 
 - `shadowTimeoutMs` (default 30000) is how long a shadow may run before it is tracked as an error with `error: 'timeout'`.
-- `onTask` runs shadows yourself, for example on a queue. The SDK then runs nothing, and calls it once per sampled shadow with a `ShadowTask`, which is plain data that survives `structuredClone`. Run the task with `runShadow(task, handlers)`, which never rejects and returns `{ usage, trackData, error?, judgeResults? }`. The worker needs an initialized client, which also evaluates the shadow's judges. Pass `handlers` for the judges' providers as well as the shadow's, or the judges are skipped.
+- `skipShadows: true` runs shadows yourself, for example on a queue. The SDK then runs nothing in the background. `invoke()` returns the sampled shadows as `shadowTasks`, and `stream()` puts them on its `done` event, as `skipJudges` does with `judgeTasks`. A `ShadowTask` is plain data that survives `structuredClone`. Run it with `runShadow(task, handlers)`, which never rejects and returns `{ usage, trackData, error?, judgeResults? }`. The worker needs an initialized client, which also evaluates the shadow's judges. Pass `handlers` for the judges' providers as well as the shadow's, or the judges are skipped.
+
+```ts
+import { config, runShadow } from '@launchdarkly/ai-server';
+
+const { response, shadowTasks } = await config({ key: 'support-agent', handler, skipShadows: true }).invoke(userInput, context);
+for (const task of shadowTasks ?? []) queue.push(task); // later, on a worker: await runShadow(task, handlers)
+```
+
+`shadowConfig()` and `runShadow()` on `@launchdarkly/ai-server/experimental` are deprecated and kept until the next major release. `shadowConfig()` now behaves as `config()`, and its `onTask` callback receives the tasks `skipShadows` would return.
 
 `shutdown()` drops shadows that are still running.
 

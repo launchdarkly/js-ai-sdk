@@ -6,10 +6,10 @@
 
 // Warning: (ae-forgotten-export) The symbol "ProviderHandler" needs to be exported by the entry point experimental.d.ts
 //
-// @public
+// @public @deprecated
 export function runShadow(task: ShadowTask, handlers: ProviderHandler[]): Promise<ShadowResult>;
 
-// @public
+// @public @deprecated
 export function shadowConfig(input: ShadowConfigArgs): {
     invoke: <T = string>(userInput: string | undefined, context: LDContext, variables?: Record<string, unknown>, history?: Message[]) => Promise<ProviderResponse<T>>;
     stream: (userInput: string | undefined, context: LDContext, variables?: Record<string, unknown>, history?: Message[]) => AsyncGenerator<StreamEvent>;
@@ -17,53 +17,27 @@ export function shadowConfig(input: ShadowConfigArgs): {
 
 // Warning: (ae-forgotten-export) The symbol "ConfigArgs" needs to be exported by the entry point experimental.d.ts
 //
-// @public (undocumented)
+// @public @deprecated (undocumented)
 export type ShadowConfigArgs = ConfigArgs & {
-    shadowTimeoutMs?: number;
     onTask?: (task: ShadowTask) => void;
 };
 
-// @public
-export type ShadowResult = {
-    usage: TokenUsage;
-    trackData: TrackData & ShadowTask['trackData'];
-    error?: string;
-    judgeResults?: ProviderResponse['judgeResults'];
-};
+// Warning: (ae-forgotten-export) The symbol "ShadowResult_2" needs to be exported by the entry point experimental.d.ts
+//
+// @public @deprecated (undocumented)
+export type ShadowResult = ShadowResult_2;
 
-// @public
-export type ShadowTask = {
-    configKey: string;
-    shadowRequestId: string;
-    config: AiConfigRep;
-    meta: VariationMeta;
-    userInput: string | undefined;
-    history: Message[] | undefined;
-    variables: Record<string, unknown> | undefined;
-    context: LDContext;
-    timeoutMs: number;
-    trackData: {
-        runId: string;
-        isShadow: true;
-        primaryVariationKey: string;
-        shadowRequestId: string;
-        ownerKind: string;
-        ownerId: string;
-    };
-    spanAttributes: Record<string, string | boolean>;
-    conversationId?: string;
-};
+// Warning: (ae-forgotten-export) The symbol "ShadowTask_2" needs to be exported by the entry point experimental.d.ts
+//
+// @public @deprecated (undocumented)
+export type ShadowTask = ShadowTask_2;
 
 // Warnings were encountered during analysis:
 //
-// temp/dts/shadow-requests.d.ts:10:5 - (ae-forgotten-export) The symbol "AiConfigRep" needs to be exported by the entry point experimental.d.ts
-// temp/dts/shadow-requests.d.ts:11:5 - (ae-forgotten-export) The symbol "VariationMeta" needs to be exported by the entry point experimental.d.ts
-// temp/dts/shadow-requests.d.ts:31:5 - (ae-forgotten-export) The symbol "TokenUsage" needs to be exported by the entry point experimental.d.ts
-// temp/dts/shadow-requests.d.ts:32:5 - (ae-forgotten-export) The symbol "TrackData" needs to be exported by the entry point experimental.d.ts
-// temp/dts/shadow-requests.d.ts:50:5 - (ae-forgotten-export) The symbol "LDContext" needs to be exported by the entry point experimental.d.ts
-// temp/dts/shadow-requests.d.ts:50:5 - (ae-forgotten-export) The symbol "Message" needs to be exported by the entry point experimental.d.ts
-// temp/dts/shadow-requests.d.ts:50:5 - (ae-forgotten-export) The symbol "ProviderResponse" needs to be exported by the entry point experimental.d.ts
-// temp/dts/shadow-requests.d.ts:51:5 - (ae-forgotten-export) The symbol "StreamEvent" needs to be exported by the entry point experimental.d.ts
+// temp/dts/shadow-requests-deprecated.d.ts:23:5 - (ae-forgotten-export) The symbol "LDContext" needs to be exported by the entry point experimental.d.ts
+// temp/dts/shadow-requests-deprecated.d.ts:23:5 - (ae-forgotten-export) The symbol "Message" needs to be exported by the entry point experimental.d.ts
+// temp/dts/shadow-requests-deprecated.d.ts:23:5 - (ae-forgotten-export) The symbol "ProviderResponse" needs to be exported by the entry point experimental.d.ts
+// temp/dts/shadow-requests-deprecated.d.ts:24:5 - (ae-forgotten-export) The symbol "StreamEvent" needs to be exported by the entry point experimental.d.ts
 
 // (No @packageDocumentation comment for this package)
 

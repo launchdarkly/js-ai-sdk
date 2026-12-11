@@ -744,6 +744,20 @@ export function validateMaxRetries(maxRetries: number | undefined): number | und
   return maxRetries;
 }
 
+/** @internal The response `config().invoke()` returns and grades, shared with shadow requests. */
+export function resolveOutputFormatResponse(
+  rawResponse: unknown,
+  outputFormat: Record<string, unknown> | undefined,
+): unknown {
+  if (!outputFormat) return rawResponse ?? '';
+  if (typeof rawResponse !== 'string') return rawResponse;
+  const parsed = parseJSONWithPossibleFences(rawResponse);
+  // Best-effort: if the model returns unparseable output (e.g. an agent's mid-loop text),
+  // return the raw string rather than throwing. Callers cannot guarantee structured output
+  // on every turn.
+  return parsed ?? rawResponse;
+}
+
 /**
  * Parses a JSON string that may be wrapped in markdown code fences (```json or ```).
  * Also handles text with preamble before the fence block.

@@ -23,10 +23,11 @@ vi.mock('@launchdarkly/node-server-sdk', () => ({
 
 import { config } from '../client.js';
 import { currentConversationId, withConversationId } from '../conversation.js';
-import { runShadow, type ShadowTask, shadowConfig } from '../experimental.js';
+import * as experimental from '../experimental.js';
+import * as root from '../index.js';
 import { fetchVariation, initClient, shutdown } from '../lifecycle.js';
-import { inSample, shadowEventKey, waitForShadowsForTesting } from '../shadow-requests.js';
-import type { LDClientInterface, LDContext, Message, ProviderHandler, StreamEvent } from '../types.js';
+import { inSample, runShadow, shadowEventKey, waitForShadowsForTesting } from '../shadow-requests.js';
+import type { LDClientInterface, LDContext, Message, ProviderHandler, ShadowTask, StreamEvent } from '../types.js';
 import { NO_FEATURE_FLAG_EVENT_KEY, SPAN_ATTRIBUTES_KEY, setLdSpanAttributes } from '../utils.js';
 
 const CONTEXT: LDContext = { kind: 'user', key: 'u1' };
@@ -195,15 +196,22 @@ async function invoke(
   await use(client);
   const a = opts.a ?? recorder('TestProvider', 'primary answer');
   const b = opts.b ?? recorder('ShadowProvider', 'shadow answer');
-  const response = await shadowConfig({
-    key: 'flag',
-    handler: [a.handler, b.handler],
-    shadowTimeoutMs: opts.shadowTimeoutMs,
-    onTask: opts.onTask,
-  }).invoke(opts.userInput ?? 'hi', CONTEXT, { topic: 'x' }, opts.history);
+  const args = { key: 'flag', handler: [a.handler, b.handler], shadowTimeoutMs: opts.shadowTimeoutMs };
+  const response = await (opts.onTask
+    ? experimental.shadowConfig({ ...args, onTask: opts.onTask })
+    : config(args)
+  ).invoke(opts.userInput ?? 'hi', CONTEXT, { topic: 'x' }, opts.history);
   await waitForShadowsForTesting();
   return { response, a, b };
 }
+
+/** Adds the `shadowTasks` a `skipShadows` call returned to `tasks`, and passes the response on. */
+const keepTasks =
+  (tasks: ShadowTask[]) =>
+  <R extends { shadowTasks?: ShadowTask[] }>(response: R): R => {
+    tasks.push(...(response.shadowTasks ?? []));
+    return response;
+  };
 
 async function collect(stream: AsyncGenerator<StreamEvent>): Promise<StreamEvent[]> {
   const seen: StreamEvent[] = [];
@@ -214,10 +222,15 @@ async function collect(stream: AsyncGenerator<StreamEvent>): Promise<StreamEvent
 }
 
 async function deferredTask(client: FakeClient, shadowTimeoutMs?: number): Promise<ShadowTask> {
-  const tasks: ShadowTask[] = [];
-  await invoke(client, { shadowTimeoutMs, onTask: (task) => tasks.push(task) });
-  expect(tasks).toHaveLength(1);
-  return tasks[0];
+  await use(client);
+  const handler = [recorder('TestProvider', 'primary answer').handler, recorder('ShadowProvider').handler];
+  const { shadowTasks = [] } = await config({ key: 'flag', handler, shadowTimeoutMs, skipShadows: true }).invoke(
+    'hi',
+    CONTEXT,
+    { topic: 'x' },
+  );
+  expect(shadowTasks).toHaveLength(1);
+  return shadowTasks[0];
 }
 
 const contextManager = new AsyncLocalStorageContextManager();
@@ -240,17 +253,139 @@ afterEach(async () => {
 });
 
 describe('plain config()', () => {
-  it('never calls variationDetail and runs no shadows', async () => {
+  it('runs the sampled shadows of invoke() in the background and returns no shadowTasks', async () => {
     const client = await use(makeClient(variationA()));
     const a = recorder('TestProvider', 'primary answer');
     const b = recorder('ShadowProvider', 'shadow answer');
-    await config({ key: 'flag', handler: [a.handler, b.handler] }).invoke('hi', CONTEXT);
-    await collect(config({ key: 'flag', handler: [a.handler, b.handler] }).stream('hi', CONTEXT));
+    const response = await config({ key: 'flag', handler: [a.handler, b.handler] }).invoke('hi', CONTEXT);
     await waitForShadowsForTesting();
-    expect(client.variation).toHaveBeenCalledTimes(2);
-    expect(client.variationDetail).not.toHaveBeenCalled();
+    expect(response.response).toBe('primary answer');
+    expect(response).not.toHaveProperty('shadowTasks');
+    expect(client.variationDetail).toHaveBeenCalledOnce();
+    expect(b.calls).toHaveLength(1);
+    expect(shadowEvents(client).map((e) => e[0])).toContain('$ld:ai-shadow:generation:success');
+  });
+
+  it('runs the sampled shadows of stream() after done and puts no shadowTasks on done', async () => {
+    const client = await use(makeClient(variationA()));
+    const a = recorder('TestProvider', 'primary answer');
+    const b = recorder('ShadowProvider', 'shadow answer');
+    const seen = await collect(config({ key: 'flag', handler: [a.handler, b.handler] }).stream('hi', CONTEXT));
+    await waitForShadowsForTesting();
+    expect(seen.at(-1)).toMatchObject({ type: 'done', response: 'primary answer' });
+    expect(seen.at(-1)).not.toHaveProperty('shadowTasks');
+    expect(b.calls).toHaveLength(1);
+    expect(shadowEvents(client).length).toBeGreaterThan(0);
+  });
+});
+
+describe('skipShadows', () => {
+  it('returns the sampled shadows from invoke() as shadowTasks and runs none', async () => {
+    const client = await use(makeClient(variationA()));
+    const a = recorder('TestProvider', 'primary answer');
+    const b = recorder('ShadowProvider', 'shadow answer');
+    const response = await config({ key: 'flag', handler: [a.handler, b.handler], skipShadows: true }).invoke(
+      'hi',
+      CONTEXT,
+    );
+    await waitForShadowsForTesting();
+    expect(response.response).toBe('primary answer');
+    expect(response.shadowTasks).toHaveLength(1);
+    expect(response.shadowTasks?.[0]).toMatchObject({
+      configKey: 'flag',
+      shadowRequestId: 'shadow-1',
+      timeoutMs: 30_000,
+    });
     expect(b.calls).toHaveLength(0);
     expect(shadowEvents(client)).toEqual([]);
+  });
+
+  it('puts the sampled shadows from stream() on the done event and runs none', async () => {
+    const client = await use(makeClient(variationA()));
+    const b = recorder('ShadowProvider', 'shadow answer');
+    const seen = await collect(
+      config({
+        key: 'flag',
+        handler: [recorder('TestProvider', 'primary answer').handler, b.handler],
+        skipShadows: true,
+        shadowTimeoutMs: 1234,
+      }).stream('hi', CONTEXT),
+    );
+    await waitForShadowsForTesting();
+    const done = seen.at(-1);
+    expect(done?.type).toBe('done');
+    const tasks = done?.type === 'done' ? (done.shadowTasks ?? []) : [];
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0].timeoutMs).toBe(1234);
+    expect(b.calls).toHaveLength(0);
+    expect(shadowEvents(client)).toEqual([]);
+  });
+
+  it('returns an empty shadowTasks when nothing is sampled', async () => {
+    await use(makeClient(variationA({ fallthrough: [entry({ samplingRate: 0 })] })));
+    const response = await config({
+      key: 'flag',
+      handler: [recorder('TestProvider').handler, recorder('ShadowProvider').handler],
+      skipShadows: true,
+    }).invoke('hi', CONTEXT);
+    expect(response.shadowTasks).toEqual([]);
+  });
+
+  it('runs a returned task with runShadow from the package root', async () => {
+    const client = await use(makeClient(variationA()));
+    const response = await config({
+      key: 'flag',
+      handler: [recorder('TestProvider', 'primary answer').handler, recorder('ShadowProvider').handler],
+      skipShadows: true,
+    }).invoke('hi', CONTEXT);
+    const b = recorder('ShadowProvider', 'shadow answer');
+    const result = await root.runShadow((response.shadowTasks ?? [])[0], [b.handler]);
+    expect(result.error).toBeUndefined();
+    expect(result.trackData).toMatchObject({ isShadow: true, variationKey: 'b', runId: response.trackData.runId });
+    expect(b.calls).toHaveLength(1);
+    expect(shadowEvents(client).map((e) => e[0])).toContain('$ld:ai-shadow:generation:success');
+    expect(usageHelpers(client)).toEqual(['client.config.invoke', 'client.runShadow']);
+  });
+});
+
+describe('deprecated experimental names', () => {
+  it('shadowConfig runs shadows as config() does', async () => {
+    const client = await use(makeClient(variationA()));
+    const b = recorder('ShadowProvider', 'shadow answer');
+    const response = await experimental
+      .shadowConfig({ key: 'flag', handler: [recorder('TestProvider', 'primary answer').handler, b.handler] })
+      .invoke('hi', CONTEXT);
+    await waitForShadowsForTesting();
+    expect(response.response).toBe('primary answer');
+    expect(b.calls).toHaveLength(1);
+    expect(usageHelpers(client)).toEqual(['client.config.invoke']);
+  });
+
+  it('shadowConfig hands tasks to onTask and returns no shadowTasks, on invoke() and stream()', async () => {
+    const client = await use(makeClient(variationA()));
+    const tasks: ShadowTask[] = [];
+    const served = experimental.shadowConfig({
+      key: 'flag',
+      handler: [recorder('TestProvider', 'primary answer').handler, recorder('ShadowProvider').handler],
+      onTask: (task) => tasks.push(task),
+    });
+    const response = await served.invoke('hi', CONTEXT);
+    const seen = await collect(served.stream('hi', CONTEXT));
+    expect(response).not.toHaveProperty('shadowTasks');
+    expect(seen.at(-1)).not.toHaveProperty('shadowTasks');
+    expect(tasks).toHaveLength(2);
+    expect(usageHelpers(client)).toEqual(['client.config.invoke', 'client.config.stream']);
+  });
+
+  it('runShadow runs the task as the root runShadow does and reports client.runShadow', async () => {
+    const task = await deferredTask(makeClient(variationA()));
+    const b = recorder('ShadowProvider', 'shadow answer');
+    await shutdown();
+    const client = await use(makeClient(variationA()));
+    const result = await experimental.runShadow(task, [b.handler]);
+    expect(result.error).toBeUndefined();
+    expect(b.calls).toHaveLength(1);
+    expect(usageHelpers(client)).toEqual(['client.runShadow']);
   });
 });
 
@@ -264,7 +399,7 @@ describe('fetchVariation', () => {
   });
 });
 
-describe('shadowConfig', () => {
+describe('config() with shadows', () => {
   it('evaluates the flag once with variationDetail and runs the fallthrough shadow', async () => {
     const client = makeClient(variationA());
     const { response, a, b } = await invoke(client);
@@ -315,7 +450,7 @@ describe('shadowConfig', () => {
     const client = await use(makeClient(variationA()));
     const a = recorder('TestProvider', 'x', { rejects: true });
     const b = recorder('ShadowProvider', 'shadow answer');
-    await expect(shadowConfig({ key: 'flag', handler: [a.handler, b.handler] }).invoke('hi', CONTEXT)).rejects.toThrow(
+    await expect(config({ key: 'flag', handler: [a.handler, b.handler] }).invoke('hi', CONTEXT)).rejects.toThrow(
       'boom',
     );
     await waitForShadowsForTesting();
@@ -333,11 +468,11 @@ describe('shadowConfig', () => {
   });
 
   it.each([0, -1, Number.POSITIVE_INFINITY, Number.NaN, 2 ** 31])('rejects shadowTimeoutMs %s', (shadowTimeoutMs) => {
-    expect(() => shadowConfig({ key: 'flag', shadowTimeoutMs })).toThrow(RangeError);
+    expect(() => config({ key: 'flag', shadowTimeoutMs })).toThrow(RangeError);
   });
 
   it('accepts the largest shadowTimeoutMs', () => {
-    expect(() => shadowConfig({ key: 'flag', shadowTimeoutMs: 2 ** 31 - 1 })).not.toThrow();
+    expect(() => config({ key: 'flag', shadowTimeoutMs: 2 ** 31 - 1 })).not.toThrow();
   });
 
   it('gives the shadow the same input and a stripped config', async () => {
@@ -378,12 +513,10 @@ describe('shadowConfig', () => {
     expect(names).not.toContain('$ld:ai-shadow:generation:success');
   });
 
-  it('reports experimental.shadowConfig and not client.config', async () => {
+  it('reports client.config.invoke, as config() does', async () => {
     const client = makeClient(variationA());
     await invoke(client);
-    const helpers = usageHelpers(client);
-    expect(helpers).toContain('experimental.shadowConfig');
-    expect(helpers.filter((h) => String(h).startsWith('client.config'))).toEqual([]);
+    expect(usageHelpers(client)).toEqual(['client.config.invoke']);
   });
 });
 
@@ -394,7 +527,7 @@ describe('stream', () => {
     const b = recorder('ShadowProvider', 'shadow answer');
     const streamed = vi.fn();
     b.handler.stream = streamed;
-    const seen = await collect(shadowConfig({ key: 'flag', handler: [a.handler, b.handler] }).stream('hi', CONTEXT));
+    const seen = await collect(config({ key: 'flag', handler: [a.handler, b.handler] }).stream('hi', CONTEXT));
     await waitForShadowsForTesting();
     expect(seen.at(-1)).toMatchObject({ type: 'done', response: 'primary answer' });
     expect(b.calls).toHaveLength(1);
@@ -408,7 +541,7 @@ describe('stream', () => {
     const a = recorder('TestProvider', 'primary answer');
     const b = recorder('ShadowProvider', 'shadow answer');
     const stream = withConversationId('conv-1', () =>
-      shadowConfig({ key: 'flag', handler: [a.handler, b.handler] }).stream('hi', CONTEXT),
+      config({ key: 'flag', handler: [a.handler, b.handler] }).stream('hi', CONTEXT),
     );
     await collect(stream);
     await waitForShadowsForTesting();
@@ -419,11 +552,13 @@ describe('stream', () => {
   it('starts stream shadows after the judges, on the public done', async () => {
     await use(makeClient(variationA()));
     const tasks: ShadowTask[] = [];
-    const stream = shadowConfig({
-      key: 'flag',
-      handler: [recorder('TestProvider', 'primary answer').handler, recorder('ShadowProvider').handler],
-      onTask: (task) => tasks.push(task),
-    }).stream('hi', CONTEXT);
+    const stream = experimental
+      .shadowConfig({
+        key: 'flag',
+        handler: [recorder('TestProvider', 'primary answer').handler, recorder('ShadowProvider').handler],
+        onTask: (task) => tasks.push(task),
+      })
+      .stream('hi', CONTEXT);
     let tasksBeforeDone = -1;
     for await (const event of stream) {
       if (event.type === 'done') {
@@ -437,7 +572,7 @@ describe('stream', () => {
     await use(makeClient(variationA()));
     const a = recorder('TestProvider', 'primary answer');
     const b = recorder('ShadowProvider', 'shadow answer');
-    const stream = shadowConfig({ key: 'flag', handler: [a.handler, b.handler] }).stream('hi', CONTEXT);
+    const stream = config({ key: 'flag', handler: [a.handler, b.handler] }).stream('hi', CONTEXT);
     await stream.next();
     await stream.return(undefined);
     await waitForShadowsForTesting();
@@ -517,7 +652,7 @@ describe('selecting shadows', () => {
   it('skips a shadow with no matching handler', async () => {
     const client = await use(makeClient(variationA()));
     const a = recorder('TestProvider', 'primary answer');
-    const response = await shadowConfig({ key: 'flag', handler: a.handler }).invoke('hi', CONTEXT);
+    const response = await config({ key: 'flag', handler: a.handler }).invoke('hi', CONTEXT);
     await waitForShadowsForTesting();
     expect(response.response).toBe('primary answer');
     expect(shadowEvents(client)).toEqual([]);
@@ -563,7 +698,7 @@ describe('sampling', () => {
   });
 });
 
-describe('onTask', () => {
+describe('deferred shadows', () => {
   it('hands over each sampled shadow and runs nothing itself', async () => {
     const client = makeClient(variationA());
     const tasks: ShadowTask[] = [];
@@ -589,11 +724,13 @@ describe('onTask', () => {
     const client = await use(makeClient(variationA()));
     const context = { kind: 'multi', user: { key: 'u1', name: 'Ann' } } as LDContext;
     const tasks: ShadowTask[] = [];
-    await shadowConfig({
+    await config({
       key: 'flag',
       handler: [recorder('TestProvider', 'a').handler, recorder('ShadowProvider', 'b').handler],
-      onTask: (task) => tasks.push(task),
-    }).invoke('hi', context);
+      skipShadows: true,
+    })
+      .invoke('hi', context)
+      .then(keepTasks(tasks));
     (context as { user: { key: string } }).user.key = 'someone-else';
     expect(tasks).toHaveLength(1);
     expect(tasks[0].context).toEqual({ kind: 'multi', user: { key: 'u1', name: 'Ann' } });
@@ -604,11 +741,13 @@ describe('onTask', () => {
     await use(makeClient(variationA()));
     const context = { kind: 'user', key: 'u1', format: () => 'x' } as unknown as LDContext;
     const tasks: ShadowTask[] = [];
-    const response = await shadowConfig({
+    const response = await config({
       key: 'flag',
       handler: [recorder('TestProvider', 'primary answer').handler, recorder('ShadowProvider', 'b').handler],
-      onTask: (task) => tasks.push(task),
-    }).invoke('hi', context);
+      skipShadows: true,
+    })
+      .invoke('hi', context)
+      .then(keepTasks(tasks));
     expect(response.response).toBe('primary answer');
     expect(tasks).toEqual([]);
     expect(warn).toHaveBeenCalled();
@@ -686,11 +825,11 @@ describe('onTask', () => {
     expect(b.calls[0].conversationId).toBeUndefined();
   });
 
-  it('runShadow reports experimental.runShadow', async () => {
+  it('runShadow reports client.runShadow', async () => {
     const client = makeClient(variationA());
     const task = await deferredTask(client);
     await runShadow(task, [recorder('ShadowProvider').handler]);
-    expect(usageHelpers(client)).toContain('experimental.runShadow');
+    expect(usageHelpers(client)).toContain('client.runShadow');
   });
 });
 
@@ -700,7 +839,7 @@ describe('shutdown', () => {
     const a = recorder('TestProvider', 'primary answer');
     const hang = (() => new Promise(() => {})) as unknown as ProviderHandler;
     hang.providesFor = ['ShadowProvider', 'messages'];
-    await shadowConfig({ key: 'flag', handler: [a.handler, hang] }).invoke('hi', CONTEXT);
+    await config({ key: 'flag', handler: [a.handler, hang] }).invoke('hi', CONTEXT);
     await shutdown();
     await waitForShadowsForTesting();
   });
@@ -881,10 +1020,7 @@ describe('failure edges', () => {
     };
     const caller = new BasicTracerProvider().getTracer('test').startSpan('caller');
     await otelContext.with(trace.setSpan(otelContext.active(), caller), () =>
-      shadowConfig({ key: 'flag', handler: [tracing('TestProvider'), tracing('ShadowProvider')] }).invoke(
-        'hi',
-        CONTEXT,
-      ),
+      config({ key: 'flag', handler: [tracing('TestProvider'), tracing('ShadowProvider')] }).invoke('hi', CONTEXT),
     );
     await waitForShadowsForTesting();
     caller.end();
@@ -895,11 +1031,13 @@ describe('failure edges', () => {
     await use(makeClient(variationA()));
     const tasks: ShadowTask[] = [];
     await expect(
-      shadowConfig({
+      config({
         key: 'flag',
         handler: [recorder('TestProvider', 'x', { rejects: true }).handler, recorder('ShadowProvider').handler],
-        onTask: (task) => tasks.push(task),
-      }).invoke('hi', CONTEXT),
+        skipShadows: true,
+      })
+        .invoke('hi', CONTEXT)
+        .then(keepTasks(tasks)),
     ).rejects.toThrow();
     expect(tasks).toEqual([]);
   });
@@ -975,11 +1113,13 @@ function twoJudgeClient(): FakeClient {
 async function judgedTask(client: FakeClient): Promise<ShadowTask> {
   const tasks: ShadowTask[] = [];
   await use(client);
-  await shadowConfig({
+  await config({
     key: 'flag',
     handler: [recorder('TestProvider').handler, recorder('ShadowProvider').handler],
-    onTask: (task) => tasks.push(task),
-  }).invoke('question', CONTEXT);
+    skipShadows: true,
+  })
+    .invoke('question', CONTEXT)
+    .then(keepTasks(tasks));
   return tasks[0];
 }
 
@@ -995,7 +1135,7 @@ async function invokeJudged(
   const a = recorder('TestProvider', 'primary answer');
   const b = opts.b ?? recorder('ShadowProvider', 'shadow answer');
   const judge = opts.judge ?? judgeRecorder();
-  const response = await shadowConfig({
+  const response = await config({
     key: 'flag',
     handler: [a.handler, b.handler, judge.handler],
     skipJudges: opts.skipJudges,
@@ -1024,7 +1164,7 @@ describe('judges on a shadow', () => {
     const client = judgingClient(variationA(undefined, { b: withJudge(variationB()) }));
     await use(client);
     const judge = judgeRecorder();
-    const response = await shadowConfig({
+    const response = await config({
       key: 'flag',
       handler: [recorder('TestProvider', 'primary answer').handler, recorder('ShadowProvider').handler, judge.handler],
     }).invoke('question', CONTEXT);
@@ -1072,11 +1212,13 @@ describe('judges on a shadow', () => {
     const client = judgingClient(variationA(undefined, { b: withJudge(variationB()) }));
     await use(client);
     const judge = judgeRecorder();
-    await shadowConfig({
+    await config({
       key: 'flag',
       handler: [recorder('TestProvider').handler, recorder('ShadowProvider').handler, judge.handler],
-      onTask: (task) => tasks.push(task),
-    }).invoke('question', CONTEXT);
+      skipShadows: true,
+    })
+      .invoke('question', CONTEXT)
+      .then(keepTasks(tasks));
     const handlers = [recorder('ShadowProvider', 'shadow answer').handler, judge.handler];
     const result = await runShadow(tasks[0], handlers);
     expect(result.judgeResults?.[JUDGE_KEY]).toMatchObject({ score: 0.8, response: 'fine' });
@@ -1100,12 +1242,14 @@ describe('judges on a shadow', () => {
     const slow = judgingClient(variationA(undefined, { b: withJudge(variationB()) }));
     await use(slow);
     const slowJudge = judgeRecorder();
-    await shadowConfig({
+    await config({
       key: 'flag',
       handler: [recorder('TestProvider').handler, recorder('ShadowProvider').handler],
       shadowTimeoutMs: 5,
-      onTask: (task) => tasks.push(task),
-    }).invoke('question', CONTEXT);
+      skipShadows: true,
+    })
+      .invoke('question', CONTEXT)
+      .then(keepTasks(tasks));
     const result = await runShadow(tasks[0], [
       recorder('ShadowProvider', 'late', { sleepMs: 50 }).handler,
       slowJudge.handler,
@@ -1124,11 +1268,13 @@ describe('judges on a shadow', () => {
       const tasks: ShadowTask[] = [];
       const client = judgingClient(variationA(undefined, { b: withJudge(variationB()) }));
       await use(client);
-      await shadowConfig({
+      await config({
         key: 'flag',
         handler: [recorder('TestProvider').handler, recorder('ShadowProvider').handler],
-        onTask: (task) => tasks.push(task),
-      }).invoke('question', CONTEXT);
+        skipShadows: true,
+      })
+        .invoke('question', CONTEXT)
+        .then(keepTasks(tasks));
       const result = await runShadow(tasks[0], [recorder('ShadowProvider', 'shadow answer').handler, judge.handler]);
       expect(result.error).toBeUndefined();
       expect(result.usage.total).toBe(5);
@@ -1169,12 +1315,14 @@ describe('judges on a shadow', () => {
     const tasks: ShadowTask[] = [];
     const client = judgingClient(variationA(undefined, { b: withJudge(variationB()) }));
     await use(client);
-    await shadowConfig({
+    await config({
       key: 'flag',
       handler: [recorder('TestProvider').handler, recorder('ShadowProvider').handler],
       shadowTimeoutMs: 20,
-      onTask: (task) => tasks.push(task),
-    }).invoke('question', CONTEXT);
+      skipShadows: true,
+    })
+      .invoke('question', CONTEXT)
+      .then(keepTasks(tasks));
     const slowJudge = judgeRecorder(undefined, { sleepMs: 60 });
     const result = await runShadow(tasks[0], [recorder('ShadowProvider', 'shadow answer').handler, slowJudge.handler]);
     expect(result.error).toBeUndefined();
@@ -1234,7 +1382,7 @@ describe('judges on a shadow', () => {
     const client = judgingClient(variationA(undefined, { b: withJudge(variationB()) }));
     await use(client);
     const judge = judgeRecorder();
-    await shadowConfig({
+    await config({
       key: 'flag',
       handler: [recorder('TestProvider', 'primary answer').handler, judge.handler],
     }).invoke('question', CONTEXT);
@@ -1263,11 +1411,13 @@ describe('judges on a shadow', () => {
     const tasks: ShadowTask[] = [];
     const deferredClient = judgingClient(variationA(undefined, { b: withJudge(variationB()) }));
     await use(deferredClient);
-    await shadowConfig({
+    await config({
       key: 'flag',
       handler: [recorder('TestProvider', 'primary answer').handler, recorder('ShadowProvider').handler],
-      onTask: (task) => tasks.push(task),
-    }).invoke('question', CONTEXT);
+      skipShadows: true,
+    })
+      .invoke('question', CONTEXT)
+      .then(keepTasks(tasks));
     expect(structuredClone(tasks[0])).toEqual(tasks[0]);
     await runShadow(tasks[0], [recorder('ShadowProvider', 'shadow answer').handler, judgeRecorder().handler]);
     expect(comparable(shadowEvents(deferredClient))).toEqual(background);
@@ -1318,12 +1468,14 @@ describe('shadow event keys', () => {
     const b = shadowHandler(outcome);
     const judge = judgeRecorder();
     const tasks: ShadowTask[] = [];
-    const response = await shadowConfig({
+    const response = await config({
       key: 'flag',
       handler: [a.handler, b.handler, judge.handler],
       shadowTimeoutMs: outcome === 'timeout' ? 20 : undefined,
-      ...(mode === 'deferred' && { onTask: (task: ShadowTask) => tasks.push(task) }),
-    }).invoke('question', CONTEXT);
+      skipShadows: mode === 'deferred',
+    })
+      .invoke('question', CONTEXT)
+      .then(keepTasks(tasks));
     await waitForShadowsForTesting();
     const before = client.track.mock.calls.length;
     if (mode === 'deferred') {
@@ -1368,13 +1520,13 @@ describe('shadow event keys', () => {
         // runShadow's own usage event stays on $ld:ai:sdk:usage; everything else it sends is shadow traffic.
         for (const [name, , data] of deferredCalls) {
           if (name === '$ld:ai:sdk:usage') {
-            expect(data?.helper).toBe('experimental.runShadow');
+            expect(data?.helper).toBe('client.runShadow');
           } else {
             expect(name.startsWith(SHADOW_PREFIX)).toBe(true);
           }
         }
       }
-      expect(usageHelpers(client)).toContain('experimental.shadowConfig');
+      expect(usageHelpers(client)).toContain('client.config.invoke');
     });
   });
 

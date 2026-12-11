@@ -70,6 +70,7 @@ export { compose, globalRegistry, Registry } from './registry.js';
 export { registerAiSdkPackage } from './sdk-info.js';
 export { configure, effectiveCaptureContent, noteAiInvocation } from './sdk-options.js';
 export { reportUsage } from './sdk-usage.js';
+export { runShadow } from './shadow-requests.js';
 export {
   allSkills,
   getSkill,
@@ -135,6 +136,8 @@ export type {
   RouteResult,
   RunNodeOptions,
   SDKOptions,
+  ShadowResult,
+  ShadowTask,
   Skill,
   SkillOutcome,
   SkillOutcomeReason,

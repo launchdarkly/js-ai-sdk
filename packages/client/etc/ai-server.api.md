@@ -96,6 +96,8 @@ export type ConfigArgs = {
     toolHandlers?: Record<string, ToolHandlerFn | NativeTool>;
     registry?: RegistryInput;
     skipJudges?: boolean;
+    skipShadows?: boolean;
+    shadowTimeoutMs?: number;
 };
 
 // Warning: (ae-internal-missing-underscore) The name "configInternal" should be prefixed with an underscore because the declaration is marked as @internal
@@ -759,6 +761,7 @@ export type ProviderResponse<T = string> = {
     usage: TokenUsage;
     judgeResults?: Record<string, JudgeCallResult>;
     judgeTasks?: JudgeTask[];
+    shadowTasks?: ShadowTask[];
     trackData: TrackData;
 };
 
@@ -867,6 +870,9 @@ export type RunOptions = {
 });
 
 // @public
+export function runShadow(task: ShadowTask, handlers: ProviderHandler[]): Promise<ShadowResult>;
+
+// @public
 export type RunSummary = {
     totalRows: number;
     passedRows: number;
@@ -938,6 +944,37 @@ export function setToolDefinitionAttributes(span: Span, capture: boolean, tools:
 
 // @public
 export function setUsageSpanAttributes(span: Span, usage: SpanUsage): void;
+
+// @public
+export type ShadowResult = {
+    usage: TokenUsage;
+    trackData: TrackData & ShadowTask['trackData'];
+    error?: string;
+    judgeResults?: ProviderResponse['judgeResults'];
+};
+
+// @public
+export type ShadowTask = {
+    configKey: string;
+    shadowRequestId: string;
+    config: AiConfigRep;
+    meta: LDVariationMeta;
+    userInput: string | undefined;
+    history: Message[] | undefined;
+    variables: Record<string, unknown> | undefined;
+    context: LDContext;
+    timeoutMs: number;
+    trackData: {
+        runId: string;
+        isShadow: true;
+        primaryVariationKey: string;
+        shadowRequestId: string;
+        ownerKind: string;
+        ownerId: string;
+    };
+    spanAttributes: Record<string, string | boolean>;
+    conversationId?: string;
+};
 
 // @public
 export function shutdown(): Promise<void>;
@@ -1069,6 +1106,7 @@ export type StreamEvent = {
     response: string;
     usage: TokenUsage;
     judgeResults?: ProviderResponse['judgeResults'];
+    shadowTasks?: ShadowTask[];
 };
 
 // @public

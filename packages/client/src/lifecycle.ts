@@ -760,13 +760,28 @@ export async function inspectConfigInternal(key: string, context: LDContext): Pr
   }
 }
 
+/**
+ * @internal Evaluates and parses an AI Config variation. With `withShadows`, it also reads the
+ * evaluation reason and returns the variation's `shadowConfiguration` apart, so the served config
+ * and value never carry it.
+ */
 export const extractVariation = async (
   key: string,
   userContext: LDContext,
-  { existingClientOnly = false }: { existingClientOnly?: boolean } = {},
-): Promise<{ config: AiConfigRep; meta: VariationMeta; value: unknown }> => {
-  const { value } = await fetchVariation(key, userContext, { existingClientOnly });
-  return parseVariation(key, value);
+  { existingClientOnly = false, withShadows = false }: { existingClientOnly?: boolean; withShadows?: boolean } = {},
+): Promise<{
+  config: AiConfigRep;
+  meta: VariationMeta;
+  value: unknown;
+  shadowConfiguration?: unknown;
+  reason?: unknown;
+}> => {
+  const { value, reason } = await fetchVariation(key, userContext, { existingClientOnly, withReason: withShadows });
+  if (!withShadows || !value || typeof value !== 'object' || Array.isArray(value)) {
+    return parseVariation(key, value);
+  }
+  const { shadowConfiguration, ...variation } = value as Record<string, unknown>;
+  return { ...parseVariation(key, variation), shadowConfiguration, reason };
 };
 
 /** @internal The live client, or `undefined` when none is set. Never starts one. */
