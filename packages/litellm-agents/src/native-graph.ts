@@ -168,6 +168,9 @@ export const toLiteLLMAgents = (
         if (!rootModel) throw new Error(`Root model "${root.key}" was not built`);
         const runner = new Runner({ modelProvider: { getModel: async () => rootModel }, tracingDisabled: true });
 
+        // Each node is its own model call and is counted as its own run: every entry into a
+        // node gets a fresh run id, which its node-level events carry instead of the graph's.
+        const nodeRunIds = new Map<string, string>();
         const enterNode = (agentName: string) => {
           const nodeKey = agentNameToKey.get(agentName);
           if (!nodeKey || path.includes(nodeKey)) return;
@@ -182,13 +185,18 @@ export const toLiteLLMAgents = (
             1,
           );
         };
-        runner.on('agent_start', (_runCtx: unknown, agent: { name: string }) => enterNode(agent.name));
+        runner.on('agent_start', (_runCtx: unknown, agent: { name: string }) => {
+          const nodeKey = agentNameToKey.get(agent.name);
+          if (nodeKey) nodeRunIds.set(nodeKey, crypto.randomUUID());
+          enterNode(agent.name);
+        });
         runner.on('agent_end', (_runCtx: unknown, agent: { name: string }) => {
           if (!ldContext) return;
           const nodeKey = agentNameToKey.get(agent.name);
           const node = nodeKey ? graph.getNode(nodeKey) : undefined;
-          if (node)
-            getClient().track('$ld:ai:generation:success', ldContext, makeNodeTrackData(node, graph.key, runId), 1);
+          if (!nodeKey || !node) return;
+          const nodeRunId = nodeRunIds.get(nodeKey) ?? crypto.randomUUID();
+          getClient().track('$ld:ai:generation:success', ldContext, makeNodeTrackData(node, graph.key, nodeRunId), 1);
         });
         runner.on('agent_handoff', (_runCtx: unknown, fromAgent: { name: string }, toAgent: { name: string }) => {
           enterNode(toAgent.name);

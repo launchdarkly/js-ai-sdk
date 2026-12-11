@@ -187,10 +187,15 @@ export const toOpenAIAgents = (
 
         // Attach run-level lifecycle hooks for LD tracking
         const runner = new Runner();
+        // Each node is its own model call and is counted as its own run: every entry into a
+        // node gets a fresh run id, which its node-level events carry instead of the graph's.
+        const nodeRunIds = new Map<string, string>();
 
         runner.on('agent_start', (_runCtx: unknown, agent: { name: string }) => {
           const nodeKey = agentNameToKey.get(agent.name);
-          if (!nodeKey || path.includes(nodeKey)) return;
+          if (!nodeKey) return;
+          nodeRunIds.set(nodeKey, crypto.randomUUID());
+          if (path.includes(nodeKey)) return;
           const index = path.length;
           path.push(nodeKey);
           if (!ldContext) return;
@@ -206,7 +211,8 @@ export const toOpenAIAgents = (
           if (ldContext) {
             const node = def.getNode(nodeKey);
             if (node) {
-              const trackData = makeNodeTrackData(node, def.key, runId);
+              const nodeRunId = nodeRunIds.get(nodeKey) ?? crypto.randomUUID();
+              const trackData = makeNodeTrackData(node, def.key, nodeRunId);
               getClient().track('$ld:ai:generation:success', ldContext, trackData, 1);
             }
           }

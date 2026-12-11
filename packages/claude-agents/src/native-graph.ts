@@ -221,8 +221,11 @@ export const toClaudeAgents = (
 
         // Runs a single node either via Claude query() (Anthropic nodes) or via
         // def.runNode() (any other provider, using the registry/handlers).
+        // Each node is its own model call and is counted as its own run, so each entry into a
+        // node passes a fresh `nodeRunId` for its node-level events (tool calls included).
         const runForNode = async (
           node: GraphNode,
+          nodeRunId: string,
           nodeInput: string,
           childSubAgentTools: ReturnType<typeof tool>[],
           // Root-only: applied to the entry node via the Anthropic-native streamed path (or
@@ -238,7 +241,7 @@ export const toClaudeAgents = (
               rawHandlers,
               ldContext,
               def.key,
-              runId,
+              nodeRunId,
               childSubAgentTools,
               hostOptions,
               nodeHistory,
@@ -297,16 +300,17 @@ export const toClaudeAgents = (
                   getClient().track('$ld:ai:graph:node', ldContext, { ...nodeTrackData, nodeKey: node.key, index }, 1);
                 }
               }
+              const nodeRunId = crypto.randomUUID();
               const nodeStartTime = Date.now();
 
-              const { output, usage } = await runForNode(node, subInput, childSubAgentTools);
+              const { output, usage } = await runForNode(node, nodeRunId, subInput, childSubAgentTools);
 
               totalUsage.input += usage.input;
               totalUsage.output += usage.output;
               totalUsage.total += usage.total;
 
               if (ldContext) {
-                const trackData = makeNodeTrackData(node, def.key, runId);
+                const trackData = makeNodeTrackData(node, def.key, nodeRunId);
                 const duration = Date.now() - nodeStartTime;
                 getClient().track('$ld:ai:duration:total', ldContext, trackData, duration);
                 getClient().track('$ld:ai:generation:success', ldContext, trackData, 1);
@@ -336,10 +340,12 @@ export const toClaudeAgents = (
             getClient().track('$ld:ai:graph:node', ldContext, { ...nodeTrackData, nodeKey: root.key, index }, 1);
           }
         }
+        const rootRunId = crypto.randomUUID();
         const rootStartTime = Date.now();
 
         const { output: finalOutput, usage: rootUsage } = await runForNode(
           root,
+          rootRunId,
           input,
           rootChildSubAgentTools,
           history,
@@ -350,7 +356,7 @@ export const toClaudeAgents = (
         totalUsage.total += rootUsage.total;
 
         if (ldContext) {
-          const trackData = makeNodeTrackData(root, def.key, runId);
+          const trackData = makeNodeTrackData(root, def.key, rootRunId);
           const duration = Date.now() - rootStartTime;
           getClient().track('$ld:ai:duration:total', ldContext, trackData, duration);
           getClient().track('$ld:ai:generation:success', ldContext, trackData, 1);

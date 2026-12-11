@@ -113,6 +113,9 @@ function makeResultMessage(result = 'done', usage = { input_tokens: 1, output_to
   };
 }
 
+/** The node-level events, each of which must carry its node entry's own run id. */
+const NODE_EVENT = /^\$ld:ai:(generation:|duration:total$|tokens:|tool_call)/;
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 describe('toClaudeAgents', () => {
@@ -748,6 +751,82 @@ describe('toClaudeAgents', () => {
   });
 
   // ── Per-node token/duration tracking ─────────────────────────────────────────
+
+  it('tracks each node entry under its own run id and the graph-level events under the graph run id', async () => {
+    const ctx = { kind: 'user' as const, key: 'u3' };
+    const webSearch = { 'web-search': { name: 'web-search', type: 'function' as const, parameters: {} } };
+    const leaf = makeNode('leaf');
+    leaf.config.tools = webSearch;
+    const root = makeNode('root', [makeEdge('root', 'leaf')]);
+    root.config.tools = webSearch;
+    const def = makeGraphDef({
+      root,
+      getNode: (key: string) => (key === 'root' ? root : key === 'leaf' ? leaf : undefined),
+    });
+    const reverseTraverse: GraphDefinition['reverseTraverse'] = async (fn, c = {}) => {
+      await fn(leaf, c);
+      await fn(root, c);
+      return undefined;
+    };
+    def.reverseTraverse = reverseTraverse;
+
+    // Each node calls its native tool; the root hands off to the leaf mid-run.
+    mockQuery.mockImplementation(async function* (queryArgs: { options: any }) {
+      await queryArgs.options.hooks?.PreToolUse?.[0].hooks[0]({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'WebSearch',
+      });
+      if (queryArgs.options.systemPrompt === 'Instructions for root') {
+        const leafExecutor = mockTool.mock.calls[0][3] as (args: { input: string }) => Promise<unknown>;
+        await leafExecutor({ input: 'subtask' });
+      }
+      yield { type: 'result', subtype: 'success', result: 'ok', usage: { input_tokens: 1, output_tokens: 2 } };
+    });
+
+    const runner = toClaudeAgents(Promise.resolve(def), {
+      context: ctx,
+      toolHandlers: { 'web-search': new NativeTool(Symbol('ws'), 'WebSearch') },
+    });
+    await runner.invoke('hello');
+
+    const graphRunId = mockGraphSpan.setAttribute.mock.calls.find(
+      (c: unknown[]) => c[0] === 'launchdarkly.run.id',
+    )?.[1];
+    expect(graphRunId).toEqual(expect.any(String));
+    const nodeCalls = mockTrack.mock.calls.filter((c: unknown[]) => NODE_EVENT.test(c[0] as string));
+    expect(nodeCalls.filter((c: unknown[]) => c[0] === '$ld:ai:tool_call')).toHaveLength(2);
+    const runIdsByNode = new Map<string, Set<string>>();
+    for (const [, , data] of nodeCalls) {
+      expect(data.graphKey).toBe('test-graph');
+      expect(data.runId).not.toBe(graphRunId);
+      runIdsByNode.set(data.configKey, (runIdsByNode.get(data.configKey) ?? new Set()).add(data.runId));
+    }
+    expect([...runIdsByNode.keys()].sort()).toEqual(['leaf', 'root']);
+    expect(runIdsByNode.get('root')?.size).toBe(1);
+    expect(runIdsByNode.get('leaf')?.size).toBe(1);
+    expect(new Set(nodeCalls.map((c: any[]) => c[2].runId)).size).toBe(2);
+
+    const graphCalls = mockTrack.mock.calls.filter((c: unknown[]) => (c[0] as string).startsWith('$ld:ai:graph:'));
+    expect(graphCalls.map((c: unknown[]) => c[0])).toEqual(
+      expect.arrayContaining(['$ld:ai:graph:node', '$ld:ai:graph:handoff_success', '$ld:ai:graph:invocation_success']),
+    );
+    for (const call of graphCalls) expect(call[2].runId).toBe(graphRunId);
+
+    // A second invocation mints two new node run ids and a new graph run id.
+    mockTool.mockClear();
+    await runner.invoke('again');
+    const allNodeRunIds = new Set(
+      mockTrack.mock.calls.filter((c: unknown[]) => NODE_EVENT.test(c[0] as string)).map((c: any[]) => c[2].runId),
+    );
+    const allGraphRunIds = new Set(
+      mockTrack.mock.calls
+        .filter((c: unknown[]) => (c[0] as string).startsWith('$ld:ai:graph:'))
+        .map((c: any[]) => c[2].runId),
+    );
+    expect(allNodeRunIds.size).toBe(4);
+    expect(allGraphRunIds.size).toBe(2);
+    for (const id of allGraphRunIds) expect(allNodeRunIds.has(id)).toBe(false);
+  });
 
   it('emits per-node $ld:ai:generation:success and $ld:ai:duration:total after root runs', async () => {
     const ctx = { kind: 'user' as const, key: 'u2' };

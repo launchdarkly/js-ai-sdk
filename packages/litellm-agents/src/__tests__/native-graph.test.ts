@@ -1,3 +1,4 @@
+import { trace } from '@opentelemetry/api';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { agentArgs, clientArgs, handoffs, modelArgs, mockRun, mockTool, mockTrack, runnerArgs, runnerListeners } =
@@ -384,6 +385,60 @@ describe('toLiteLLMAgents', () => {
       expect(nodes.map(([, , data]) => (data as { index: number }).index)).toEqual([0, 1]);
       const totalTokens = mockTrack.mock.calls.find(([name]) => name === '$ld:ai:graph:total_tokens');
       expect(totalTokens?.[3]).toBe(13);
+    });
+
+    it('tracks each node entry under its own run id and the graph-level events under the graph run id', async () => {
+      mockRun.mockImplementation(async () => {
+        runnerListeners.agent_start?.({}, { name: 'root' });
+        runnerListeners.agent_end?.({}, { name: 'root' }, 'routing');
+        runnerListeners.agent_handoff?.({}, { name: 'root' }, { name: 'leaf' });
+        runnerListeners.agent_start?.({}, { name: 'leaf' });
+        runnerListeners.agent_end?.({}, { name: 'leaf' }, 'graph answer');
+        return { finalOutput: 'graph answer', state: { usage: { inputTokens: 9, outputTokens: 4, totalTokens: 13 } } };
+      });
+      type Data = { runId: string; configKey: string; graphKey: string };
+      const nodeEvent = /^\$ld:ai:(generation:|duration:total$|tokens:|tool_call)/;
+      const nodeCalls = () => mockTrack.mock.calls.filter(([name]) => nodeEvent.test(name as string));
+      const graphCalls = () => mockTrack.mock.calls.filter(([name]) => (name as string).startsWith('$ld:ai:graph:'));
+      const span = {
+        setAttribute: vi.fn(),
+        addEvent: vi.fn(),
+        setStatus: vi.fn(),
+        recordException: vi.fn(),
+        end: vi.fn(),
+      };
+      const getTracer = vi.spyOn(trace, 'getTracer').mockReturnValue({
+        startActiveSpan: (_name: string, fn: (s: unknown) => unknown) => fn(span),
+      } as never);
+      const runner = toLiteLLMAgents(Promise.resolve(graphDefinition()), { client: {} as never, context });
+      try {
+        await runner.invoke('q');
+      } finally {
+        getTracer.mockRestore();
+      }
+
+      const graphRunId = span.setAttribute.mock.calls.find(([name]) => name === 'launchdarkly.run.id')?.[1];
+      expect(graphRunId).toEqual(expect.any(String));
+      expect(new Set(graphCalls().map(([, , data]) => (data as Data).runId))).toEqual(new Set([graphRunId]));
+      const runIdsByNode = new Map<string, Set<string>>();
+      for (const [, , raw] of nodeCalls()) {
+        const data = raw as Data;
+        expect(data.graphKey).toBe('litellm-graph');
+        expect(data.runId).not.toBe(graphRunId);
+        runIdsByNode.set(data.configKey, (runIdsByNode.get(data.configKey) ?? new Set()).add(data.runId));
+      }
+      expect([...runIdsByNode.keys()].sort()).toEqual(['leaf', 'root']);
+      expect(runIdsByNode.get('root')?.size).toBe(1);
+      expect(runIdsByNode.get('leaf')?.size).toBe(1);
+      expect(new Set(nodeCalls().map(([, , data]) => (data as Data).runId)).size).toBe(2);
+
+      // A second invocation mints two new node run ids and a new graph run id.
+      await runner.invoke('again');
+      const allNodeRunIds = new Set(nodeCalls().map(([, , data]) => (data as Data).runId));
+      const allGraphRunIds = new Set(graphCalls().map(([, , data]) => (data as Data).runId));
+      expect(allNodeRunIds.size).toBe(4);
+      expect(allGraphRunIds.size).toBe(2);
+      for (const id of allGraphRunIds) expect(allNodeRunIds.has(id)).toBe(false);
     });
 
     it('tracks an invocation failure when setup fails before the run', async () => {

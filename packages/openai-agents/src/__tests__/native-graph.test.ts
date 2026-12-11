@@ -125,6 +125,9 @@ function makeRunResult(finalOutput = 'final response', inputTokens = 5, outputTo
 
 const ldContext = { kind: 'user' as const, key: 'u1' };
 
+/** The node-level events, each of which must carry its node entry's own run id. */
+const NODE_EVENT = /^\$ld:ai:(generation:|duration:total$|tokens:|tool_call)/;
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 describe('toOpenAIAgents', () => {
@@ -461,6 +464,53 @@ describe('toOpenAIAgents', () => {
     for (const call of mockTrack.mock.calls) {
       expect(call[2]).toEqual(expect.objectContaining({ environmentId: 'env-123' }));
     }
+  });
+
+  it('tracks each node entry under its own run id and the graph-level events under the graph run id', async () => {
+    mockRunnerRun.mockImplementation(async () => {
+      capturedEventHandlers.agent_start?.({}, { name: 'root-agent' });
+      capturedEventHandlers.agent_end?.({}, { name: 'root-agent' }, 'routing');
+      capturedEventHandlers.agent_handoff?.({}, { name: 'root-agent' }, { name: 'leaf-agent' });
+      capturedEventHandlers.agent_start?.({}, { name: 'leaf-agent' });
+      capturedEventHandlers.agent_end?.({}, { name: 'leaf-agent' }, 'output');
+      return makeRunResult();
+    });
+    const runner = toOpenAIAgents(Promise.resolve(makeTwoNodeGraph()), { context: ldContext });
+    await runner.invoke('hi');
+
+    const graphRunId = mockSpan.setAttribute.mock.calls.find((c: unknown[]) => c[0] === 'launchdarkly.run.id')?.[1];
+    expect(graphRunId).toEqual(expect.any(String));
+    const nodeCalls = mockTrack.mock.calls.filter((c: unknown[]) => NODE_EVENT.test(c[0] as string));
+    const runIdsByNode = new Map<string, Set<string>>();
+    for (const [, , data] of nodeCalls) {
+      expect(data.graphKey).toBe('test-graph');
+      expect(data.runId).not.toBe(graphRunId);
+      runIdsByNode.set(data.configKey, (runIdsByNode.get(data.configKey) ?? new Set()).add(data.runId));
+    }
+    expect([...runIdsByNode.keys()].sort()).toEqual(['leaf-agent', 'root-agent']);
+    expect(runIdsByNode.get('root-agent')?.size).toBe(1);
+    expect(runIdsByNode.get('leaf-agent')?.size).toBe(1);
+    expect(new Set(nodeCalls.map((c: any[]) => c[2].runId)).size).toBe(2);
+
+    const graphCalls = mockTrack.mock.calls.filter((c: unknown[]) => (c[0] as string).startsWith('$ld:ai:graph:'));
+    expect(graphCalls.map((c: unknown[]) => c[0])).toEqual(
+      expect.arrayContaining(['$ld:ai:graph:node', '$ld:ai:graph:handoff_success', '$ld:ai:graph:invocation_success']),
+    );
+    for (const call of graphCalls) expect(call[2].runId).toBe(graphRunId);
+
+    // A second invocation mints two new node run ids and a new graph run id.
+    await runner.invoke('again');
+    const allNodeRunIds = new Set(
+      mockTrack.mock.calls.filter((c: unknown[]) => NODE_EVENT.test(c[0] as string)).map((c: any[]) => c[2].runId),
+    );
+    const allGraphRunIds = new Set(
+      mockTrack.mock.calls
+        .filter((c: unknown[]) => (c[0] as string).startsWith('$ld:ai:graph:'))
+        .map((c: any[]) => c[2].runId),
+    );
+    expect(allNodeRunIds.size).toBe(4);
+    expect(allGraphRunIds.size).toBe(2);
+    for (const id of allGraphRunIds) expect(allNodeRunIds.has(id)).toBe(false);
   });
 
   it('does not call track when no context is provided', async () => {

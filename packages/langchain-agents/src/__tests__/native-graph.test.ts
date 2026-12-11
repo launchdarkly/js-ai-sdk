@@ -1,4 +1,4 @@
-import { AIMessage, SystemMessage } from '@langchain/core/messages';
+import { AIMessage, HumanMessage, SystemMessage, ToolMessage } from '@langchain/core/messages';
 import { SpanStatusCode } from '@opentelemetry/api';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -156,6 +156,9 @@ function defaultMockResult() {
     ],
   };
 }
+
+/** The node-level events, each of which must carry its node entry's own run id. */
+const NODE_EVENT = /^\$ld:ai:(generation:|duration:total$|tokens:|tool_call)/;
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
@@ -681,6 +684,96 @@ describe('toLangGraph', () => {
     expect(eventNames).toContain('$ld:ai:tokens:total');
     expect(eventNames).toContain('$ld:ai:tokens:input');
     expect(eventNames).toContain('$ld:ai:tokens:output');
+  });
+
+  it('tracks each node entry under its own run id and the graph-level events under the graph run id', async () => {
+    const { tool } = await import('@langchain/core/tools');
+    const ctx = { kind: 'user' as const, key: 'u1' };
+    const usage_metadata = { input_tokens: 3, output_tokens: 2, total_tokens: 5 };
+    // The root calls a tool, then (same entry, tool loop) hands off; the leaf answers.
+    const rootModel = {
+      invoke: vi
+        .fn()
+        .mockResolvedValueOnce(
+          new AIMessage({ content: '', usage_metadata, tool_calls: [{ id: 't1', name: 'lookup', args: {} }] }),
+        )
+        .mockResolvedValueOnce(
+          new AIMessage({
+            content: '',
+            usage_metadata,
+            tool_calls: [{ id: 'h1', name: 'transfer_to_leaf', args: {} }],
+          }),
+        ),
+      bindTools: vi.fn().mockReturnThis(),
+    };
+    const leafModel = {
+      invoke: vi.fn().mockResolvedValue(new AIMessage({ content: 'done', usage_metadata })),
+      bindTools: vi.fn().mockReturnThis(),
+    };
+    const modelFactory = vi.fn((node: any) => (node.key === 'root' ? rootModel : leafModel));
+    const root = makeNode('root', '', ['leaf']);
+    const leaf = makeNode('leaf', '', []);
+    const def = makeGraphDef([root, leaf], { root: [makeEdge('root', 'leaf')] }, 'root');
+
+    mockCompiledInvoke.mockImplementation(async () => {
+      const nodeFn = (key: string) => mockAddNode.mock.calls.find((c: any[]) => c[0] === key)?.[1];
+      const handoffFn = (tool as ReturnType<typeof vi.fn>).mock.calls.find(
+        (c: any[]) => c[1]?.name === 'transfer_to_leaf',
+      )?.[0];
+      const human = new HumanMessage('hi');
+      const first = (await nodeFn('root')({ messages: [human] })).messages[0];
+      const toolResult = new ToolMessage({ content: 'x', tool_call_id: 't1' });
+      await nodeFn('root')({ messages: [human, first, toolResult] });
+      await handoffFn({}, { toolCall: { id: 'h1' } });
+      await nodeFn('leaf')({ messages: [human] });
+      return defaultMockResult();
+    });
+
+    const runner = toLangGraph(Promise.resolve(def), { context: ctx, modelFactory });
+    await runner.invoke('hi');
+
+    const graphRunId = mockSpan.setAttribute.mock.calls.find((c: unknown[]) => c[0] === 'launchdarkly.run.id')?.[1];
+    expect(graphRunId).toEqual(expect.any(String));
+    const nodeCalls = mockTrack.mock.calls.filter((c: unknown[]) => NODE_EVENT.test(c[0] as string));
+    const runIdsByNode = new Map<string, Set<string>>();
+    for (const [, , data] of nodeCalls) {
+      expect(data.graphKey).toBe('test-graph');
+      expect(data.runId).not.toBe(graphRunId);
+      runIdsByNode.set(data.configKey, (runIdsByNode.get(data.configKey) ?? new Set()).add(data.runId));
+    }
+    expect([...runIdsByNode.keys()].sort()).toEqual(['leaf', 'root']);
+    expect(runIdsByNode.get('root')?.size).toBe(1);
+    expect(runIdsByNode.get('leaf')?.size).toBe(1);
+    expect(new Set(nodeCalls.map((c: any[]) => c[2].runId)).size).toBe(2);
+
+    const graphCalls = mockTrack.mock.calls.filter((c: unknown[]) => (c[0] as string).startsWith('$ld:ai:graph:'));
+    expect(graphCalls.map((c: unknown[]) => c[0])).toEqual(
+      expect.arrayContaining(['$ld:ai:graph:node', '$ld:ai:graph:handoff_success', '$ld:ai:graph:invocation_success']),
+    );
+    for (const call of graphCalls) expect(call[2].runId).toBe(graphRunId);
+
+    // A second invocation mints two new node run ids and a new graph run id.
+    rootModel.invoke
+      .mockResolvedValueOnce(
+        new AIMessage({ content: '', usage_metadata, tool_calls: [{ id: 't1', name: 'lookup', args: {} }] }),
+      )
+      .mockResolvedValueOnce(
+        new AIMessage({ content: '', usage_metadata, tool_calls: [{ id: 'h1', name: 'transfer_to_leaf', args: {} }] }),
+      );
+    mockAddNode.mockClear();
+    (tool as ReturnType<typeof vi.fn>).mockClear();
+    await runner.invoke('again');
+    const allNodeRunIds = new Set(
+      mockTrack.mock.calls.filter((c: unknown[]) => NODE_EVENT.test(c[0] as string)).map((c: any[]) => c[2].runId),
+    );
+    const allGraphRunIds = new Set(
+      mockTrack.mock.calls
+        .filter((c: unknown[]) => (c[0] as string).startsWith('$ld:ai:graph:'))
+        .map((c: any[]) => c[2].runId),
+    );
+    expect(allNodeRunIds.size).toBe(4);
+    expect(allGraphRunIds.size).toBe(2);
+    for (const id of allGraphRunIds) expect(allNodeRunIds.has(id)).toBe(false);
   });
 
   it('does not emit trackNode events when no context is provided', async () => {
