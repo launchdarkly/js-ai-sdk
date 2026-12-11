@@ -374,6 +374,7 @@ describe('toLiteLLMAgents', () => {
       await toLiteLLMAgents(Promise.resolve(graphDefinition()), { client: {} as never, context }).invoke('q');
       expect(events()).toEqual([
         ['$ld:ai:graph:node', 'root'],
+        ['$ld:ai:generation:success', 'root'],
         ['$ld:ai:graph:node', 'leaf'],
         ['$ld:ai:graph:handoff_success', 'root'],
         ['$ld:ai:generation:success', 'leaf'],
@@ -389,8 +390,8 @@ describe('toLiteLLMAgents', () => {
 
     it('tracks each node entry under its own run id and the graph-level events under the graph run id', async () => {
       mockRun.mockImplementation(async () => {
+        // The SDK's real order: agent_end fires only for the agent that gives the final output.
         runnerListeners.agent_start?.({}, { name: 'root' });
-        runnerListeners.agent_end?.({}, { name: 'root' }, 'routing');
         runnerListeners.agent_handoff?.({}, { name: 'root' }, { name: 'leaf' });
         runnerListeners.agent_start?.({}, { name: 'leaf' });
         runnerListeners.agent_end?.({}, { name: 'leaf' }, 'graph answer');
@@ -443,11 +444,10 @@ describe('toLiteLLMAgents', () => {
 
     it('gives root → leaf → root three distinct node run ids, the re-entry minted at the handoff without a start hook', async () => {
       mockRun.mockImplementation(async () => {
+        // Each handoff ends the node it leaves; agent_end fires only for the final agent.
+        // The leaf and the root's second entry come through handoffs with no start hook.
         runnerListeners.agent_start?.({}, { name: 'root' });
-        runnerListeners.agent_end?.({}, { name: 'root' }, 'routing');
         runnerListeners.agent_handoff?.({}, { name: 'root' }, { name: 'leaf' });
-        runnerListeners.agent_end?.({}, { name: 'leaf' }, 'partial');
-        // The root is entered a second time through a handoff, with no start hook.
         runnerListeners.agent_handoff?.({}, { name: 'leaf' }, { name: 'root' });
         runnerListeners.agent_end?.({}, { name: 'root' }, 'graph answer');
         return { finalOutput: 'graph answer', state: { usage: { inputTokens: 9, outputTokens: 4, totalTokens: 13 } } };

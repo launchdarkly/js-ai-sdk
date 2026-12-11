@@ -193,6 +193,17 @@ export const toOpenAIAgents = (
         // whichever comes first) and cleared when the entry ends (at its agent_end or a handoff
         // out), so a re-entered node gets a new one.
         const nodeRunIds = new Map<string, string>();
+        // Ends a node's open entry and tracks its generation under the entry's run id. The SDK
+        // fires agent_end only for the agent that gives the final output, so a node that hands
+        // off ends its entry here from agent_handoff.
+        const endEntry = (nodeKey: string) => {
+          const nodeRunId = nodeRunIds.get(nodeKey);
+          if (!nodeRunId) return;
+          nodeRunIds.delete(nodeKey);
+          const node = ldContext ? def.getNode(nodeKey) : undefined;
+          if (!ldContext || !node) return;
+          getClient().track('$ld:ai:generation:success', ldContext, makeNodeTrackData(node, def.key, nodeRunId), 1);
+        };
 
         runner.on('agent_start', (_runCtx: unknown, agent: { name: string }) => {
           const nodeKey = agentNameToKey.get(agent.name);
@@ -210,21 +221,12 @@ export const toOpenAIAgents = (
 
         runner.on('agent_end', (_runCtx: unknown, agent: { name: string }, _output: string) => {
           const nodeKey = agentNameToKey.get(agent.name);
-          if (!nodeKey) return;
-          if (ldContext) {
-            const node = def.getNode(nodeKey);
-            if (node) {
-              const nodeRunId = nodeRunIds.get(nodeKey) ?? crypto.randomUUID();
-              const trackData = makeNodeTrackData(node, def.key, nodeRunId);
-              getClient().track('$ld:ai:generation:success', ldContext, trackData, 1);
-            }
-          }
-          nodeRunIds.delete(nodeKey);
+          if (nodeKey) endEntry(nodeKey);
         });
 
         runner.on('agent_handoff', (_runCtx: unknown, fromAgent: { name: string }, toAgent: { name: string }) => {
           const fromKey = agentNameToKey.get(fromAgent.name);
-          if (fromKey) nodeRunIds.delete(fromKey);
+          if (fromKey) endEntry(fromKey);
           const toKey = agentNameToKey.get(toAgent.name);
           if (toKey && !nodeRunIds.has(toKey)) nodeRunIds.set(toKey, crypto.randomUUID());
           if (!ldContext) return;

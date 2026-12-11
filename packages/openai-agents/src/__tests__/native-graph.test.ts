@@ -344,6 +344,7 @@ describe('toOpenAIAgents', () => {
 
   it('agent_end callback emits $ld:ai:generation:success', async () => {
     mockRunnerRun.mockImplementation(async () => {
+      capturedEventHandlers.agent_start?.({}, { name: 'root-agent' });
       capturedEventHandlers.agent_end?.({}, { name: 'root-agent' }, 'output');
       return makeRunResult();
     });
@@ -468,8 +469,8 @@ describe('toOpenAIAgents', () => {
 
   it('tracks each node entry under its own run id and the graph-level events under the graph run id', async () => {
     mockRunnerRun.mockImplementation(async () => {
+      // The SDK's real order: agent_end fires only for the agent that gives the final output.
       capturedEventHandlers.agent_start?.({}, { name: 'root-agent' });
-      capturedEventHandlers.agent_end?.({}, { name: 'root-agent' }, 'routing');
       capturedEventHandlers.agent_handoff?.({}, { name: 'root-agent' }, { name: 'leaf-agent' });
       capturedEventHandlers.agent_start?.({}, { name: 'leaf-agent' });
       capturedEventHandlers.agent_end?.({}, { name: 'leaf-agent' }, 'output');
@@ -515,11 +516,10 @@ describe('toOpenAIAgents', () => {
 
   it('gives root → leaf → root three distinct node run ids, the re-entry minted at the handoff without a start hook', async () => {
     mockRunnerRun.mockImplementation(async () => {
+      // Each handoff ends the node it leaves; agent_end fires only for the final agent.
       capturedEventHandlers.agent_start?.({}, { name: 'root-agent' });
-      capturedEventHandlers.agent_end?.({}, { name: 'root-agent' }, 'routing');
       capturedEventHandlers.agent_handoff?.({}, { name: 'root-agent' }, { name: 'leaf-agent' });
       capturedEventHandlers.agent_start?.({}, { name: 'leaf-agent' });
-      capturedEventHandlers.agent_end?.({}, { name: 'leaf-agent' }, 'partial');
       // The root is entered a second time through a handoff, with no start hook.
       capturedEventHandlers.agent_handoff?.({}, { name: 'leaf-agent' }, { name: 'root-agent' });
       capturedEventHandlers.agent_end?.({}, { name: 'root-agent' }, 'output');
