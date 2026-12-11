@@ -441,6 +441,25 @@ describe('toLiteLLMAgents', () => {
       for (const id of allGraphRunIds) expect(allNodeRunIds.has(id)).toBe(false);
     });
 
+    it('gives root → leaf → root three distinct node run ids, the re-entry minted at the handoff without a start hook', async () => {
+      mockRun.mockImplementation(async () => {
+        runnerListeners.agent_start?.({}, { name: 'root' });
+        runnerListeners.agent_end?.({}, { name: 'root' }, 'routing');
+        runnerListeners.agent_handoff?.({}, { name: 'root' }, { name: 'leaf' });
+        runnerListeners.agent_end?.({}, { name: 'leaf' }, 'partial');
+        // The root is entered a second time through a handoff, with no start hook.
+        runnerListeners.agent_handoff?.({}, { name: 'leaf' }, { name: 'root' });
+        runnerListeners.agent_end?.({}, { name: 'root' }, 'graph answer');
+        return { finalOutput: 'graph answer', state: { usage: { inputTokens: 9, outputTokens: 4, totalTokens: 13 } } };
+      });
+      await toLiteLLMAgents(Promise.resolve(graphDefinition()), { client: {} as never, context }).invoke('q');
+
+      type Data = { runId: string; configKey: string };
+      const successes = mockTrack.mock.calls.filter(([name]) => name === '$ld:ai:generation:success');
+      expect(successes.map(([, , data]) => (data as Data).configKey)).toEqual(['root', 'leaf', 'root']);
+      expect(new Set(successes.map(([, , data]) => (data as Data).runId)).size).toBe(3);
+    });
+
     it('tracks an invocation failure when setup fails before the run', async () => {
       const saved = process.env.LITELLM_BASE_URL;
       delete process.env.LITELLM_BASE_URL;

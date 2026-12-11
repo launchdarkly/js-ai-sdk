@@ -513,6 +513,25 @@ describe('toOpenAIAgents', () => {
     for (const id of allGraphRunIds) expect(allNodeRunIds.has(id)).toBe(false);
   });
 
+  it('gives root → leaf → root three distinct node run ids, the re-entry minted at the handoff without a start hook', async () => {
+    mockRunnerRun.mockImplementation(async () => {
+      capturedEventHandlers.agent_start?.({}, { name: 'root-agent' });
+      capturedEventHandlers.agent_end?.({}, { name: 'root-agent' }, 'routing');
+      capturedEventHandlers.agent_handoff?.({}, { name: 'root-agent' }, { name: 'leaf-agent' });
+      capturedEventHandlers.agent_start?.({}, { name: 'leaf-agent' });
+      capturedEventHandlers.agent_end?.({}, { name: 'leaf-agent' }, 'partial');
+      // The root is entered a second time through a handoff, with no start hook.
+      capturedEventHandlers.agent_handoff?.({}, { name: 'leaf-agent' }, { name: 'root-agent' });
+      capturedEventHandlers.agent_end?.({}, { name: 'root-agent' }, 'output');
+      return makeRunResult();
+    });
+    await toOpenAIAgents(Promise.resolve(makeTwoNodeGraph()), { context: ldContext }).invoke('hi');
+
+    const successes = mockTrack.mock.calls.filter((c: unknown[]) => c[0] === '$ld:ai:generation:success');
+    expect(successes.map((c: any[]) => c[2].configKey)).toEqual(['root-agent', 'leaf-agent', 'root-agent']);
+    expect(new Set(successes.map((c: any[]) => c[2].runId)).size).toBe(3);
+  });
+
   it('does not call track when no context is provided', async () => {
     await toOpenAIAgents(Promise.resolve(makeTwoNodeGraph())).invoke('hi');
     expect(mockTrack).not.toHaveBeenCalled();

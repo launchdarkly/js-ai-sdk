@@ -776,6 +776,73 @@ describe('toLangGraph', () => {
     for (const id of allGraphRunIds) expect(allNodeRunIds.has(id)).toBe(false);
   });
 
+  it('gives root → leaf → root three distinct node run ids and keeps one across a tool loop', async () => {
+    const { tool } = await import('@langchain/core/tools');
+    const ctx = { kind: 'user' as const, key: 'u1' };
+    const usage_metadata = { input_tokens: 3, output_tokens: 2, total_tokens: 5 };
+    // The root calls a tool, then (same entry, tool loop) hands off; the leaf hands back,
+    // and the root, entered a second time, answers.
+    const rootModel = {
+      invoke: vi
+        .fn()
+        .mockResolvedValueOnce(
+          new AIMessage({ content: '', usage_metadata, tool_calls: [{ id: 't1', name: 'lookup', args: {} }] }),
+        )
+        .mockResolvedValueOnce(
+          new AIMessage({
+            content: '',
+            usage_metadata,
+            tool_calls: [{ id: 'h1', name: 'transfer_to_leaf', args: {} }],
+          }),
+        )
+        .mockResolvedValueOnce(new AIMessage({ content: 'done', usage_metadata })),
+      bindTools: vi.fn().mockReturnThis(),
+    };
+    const leafModel = {
+      invoke: vi.fn().mockResolvedValue(
+        new AIMessage({
+          content: '',
+          usage_metadata,
+          tool_calls: [{ id: 'h2', name: 'transfer_to_root', args: {} }],
+        }),
+      ),
+      bindTools: vi.fn().mockReturnThis(),
+    };
+    const modelFactory = vi.fn((node: any) => (node.key === 'root' ? rootModel : leafModel));
+    const root = makeNode('root', '', ['leaf']);
+    const leaf = makeNode('leaf', '', ['root']);
+    const def = makeGraphDef(
+      [root, leaf],
+      { root: [makeEdge('root', 'leaf')], leaf: [makeEdge('leaf', 'root')] },
+      'root',
+    );
+
+    mockCompiledInvoke.mockImplementation(async () => {
+      const nodeFn = (key: string) => mockAddNode.mock.calls.find((c: any[]) => c[0] === key)?.[1];
+      const handoffFn = (name: string) =>
+        (tool as ReturnType<typeof vi.fn>).mock.calls.find((c: any[]) => c[1]?.name === name)?.[0];
+      const messages: any[] = [new HumanMessage('hi')];
+      messages.push((await nodeFn('root')({ messages })).messages[0]);
+      messages.push(new ToolMessage({ content: 'x', tool_call_id: 't1' }));
+      messages.push((await nodeFn('root')({ messages })).messages[0]);
+      await handoffFn('transfer_to_leaf')({}, { toolCall: { id: 'h1' } });
+      messages.push(new ToolMessage({ content: 'Handed off to leaf.', tool_call_id: 'h1' }));
+      messages.push((await nodeFn('leaf')({ messages })).messages[0]);
+      await handoffFn('transfer_to_root')({}, { toolCall: { id: 'h2' } });
+      messages.push(new ToolMessage({ content: 'Handed off to root.', tool_call_id: 'h2' }));
+      await nodeFn('root')({ messages });
+      return defaultMockResult();
+    });
+
+    await toLangGraph(Promise.resolve(def), { context: ctx, modelFactory }).invoke('hi');
+
+    const successes = mockTrack.mock.calls.filter((c: unknown[]) => c[0] === '$ld:ai:generation:success');
+    expect(successes.map((c: any[]) => c[2].configKey)).toEqual(['root', 'root', 'leaf', 'root']);
+    const [first, loop, leafEntry, reentry] = successes.map((c: any[]) => c[2].runId);
+    expect(loop).toBe(first);
+    expect(new Set([first, leafEntry, reentry]).size).toBe(3);
+  });
+
   it('does not emit trackNode events when no context is provided', async () => {
     const mockModelInvoke = vi
       .fn()

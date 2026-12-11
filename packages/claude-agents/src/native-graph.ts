@@ -247,6 +247,8 @@ export const toClaudeAgents = (
               nodeHistory,
             );
           }
+          // `nodeRunId` (the root's `rootRunId` too) is unused here: runNode mints its own run id
+          // and tracks the call under it.
           const res = await def.runNode(node, nodeInput, {
             toolHandlers: rawHandlers,
             variables,

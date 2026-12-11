@@ -170,6 +170,9 @@ export const toLiteLLMAgents = (
 
         // Each node is its own model call and is counted as its own run: every entry into a
         // node gets a fresh run id, which its node-level events carry instead of the graph's.
+        // The id is minted when the node is entered (at the handoff to it or its start hook,
+        // whichever comes first) and cleared when the entry ends (at its agent_end or a handoff
+        // out), so a re-entered node gets a new one.
         const nodeRunIds = new Map<string, string>();
         const enterNode = (agentName: string) => {
           const nodeKey = agentNameToKey.get(agentName);
@@ -187,21 +190,25 @@ export const toLiteLLMAgents = (
         };
         runner.on('agent_start', (_runCtx: unknown, agent: { name: string }) => {
           const nodeKey = agentNameToKey.get(agent.name);
-          if (nodeKey) nodeRunIds.set(nodeKey, crypto.randomUUID());
+          if (nodeKey && !nodeRunIds.has(nodeKey)) nodeRunIds.set(nodeKey, crypto.randomUUID());
           enterNode(agent.name);
         });
         runner.on('agent_end', (_runCtx: unknown, agent: { name: string }) => {
-          if (!ldContext) return;
           const nodeKey = agentNameToKey.get(agent.name);
-          const node = nodeKey ? graph.getNode(nodeKey) : undefined;
-          if (!nodeKey || !node) return;
+          if (!nodeKey) return;
           const nodeRunId = nodeRunIds.get(nodeKey) ?? crypto.randomUUID();
+          nodeRunIds.delete(nodeKey);
+          const node = ldContext ? graph.getNode(nodeKey) : undefined;
+          if (!ldContext || !node) return;
           getClient().track('$ld:ai:generation:success', ldContext, makeNodeTrackData(node, graph.key, nodeRunId), 1);
         });
         runner.on('agent_handoff', (_runCtx: unknown, fromAgent: { name: string }, toAgent: { name: string }) => {
+          const fromKey = agentNameToKey.get(fromAgent.name);
+          if (fromKey) nodeRunIds.delete(fromKey);
+          const toKey = agentNameToKey.get(toAgent.name);
+          if (toKey && !nodeRunIds.has(toKey)) nodeRunIds.set(toKey, crypto.randomUUID());
           enterNode(toAgent.name);
           if (!ldContext) return;
-          const fromKey = agentNameToKey.get(fromAgent.name);
           const fromNode = fromKey ? graph.getNode(fromKey) : undefined;
           if (fromNode)
             getClient().track(

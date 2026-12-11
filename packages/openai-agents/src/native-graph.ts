@@ -189,12 +189,15 @@ export const toOpenAIAgents = (
         const runner = new Runner();
         // Each node is its own model call and is counted as its own run: every entry into a
         // node gets a fresh run id, which its node-level events carry instead of the graph's.
+        // The id is minted when the node is entered (at the handoff to it or its start hook,
+        // whichever comes first) and cleared when the entry ends (at its agent_end or a handoff
+        // out), so a re-entered node gets a new one.
         const nodeRunIds = new Map<string, string>();
 
         runner.on('agent_start', (_runCtx: unknown, agent: { name: string }) => {
           const nodeKey = agentNameToKey.get(agent.name);
           if (!nodeKey) return;
-          nodeRunIds.set(nodeKey, crypto.randomUUID());
+          if (!nodeRunIds.has(nodeKey)) nodeRunIds.set(nodeKey, crypto.randomUUID());
           if (path.includes(nodeKey)) return;
           const index = path.length;
           path.push(nodeKey);
@@ -216,11 +219,15 @@ export const toOpenAIAgents = (
               getClient().track('$ld:ai:generation:success', ldContext, trackData, 1);
             }
           }
+          nodeRunIds.delete(nodeKey);
         });
 
-        runner.on('agent_handoff', (_runCtx: unknown, fromAgent: { name: string }, _toAgent: { name: string }) => {
-          if (!ldContext) return;
+        runner.on('agent_handoff', (_runCtx: unknown, fromAgent: { name: string }, toAgent: { name: string }) => {
           const fromKey = agentNameToKey.get(fromAgent.name);
+          if (fromKey) nodeRunIds.delete(fromKey);
+          const toKey = agentNameToKey.get(toAgent.name);
+          if (toKey && !nodeRunIds.has(toKey)) nodeRunIds.set(toKey, crypto.randomUUID());
+          if (!ldContext) return;
           if (fromKey) {
             const fromNode = def.getNode(fromKey);
             if (fromNode) {
