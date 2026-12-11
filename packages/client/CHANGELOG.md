@@ -1,11 +1,7 @@
 # Changelog
 
-## [2.0.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-server-1.2.0...@launchdarkly/ai-server-2.0.0) (2026-12-11)
+## [1.3.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-server-1.2.0...@launchdarkly/ai-server-1.3.0) (2026-12-11)
 
-
-### ⚠ BREAKING CHANGES
-
-* warn when the OTel globals are unreadable and make @opentelemetry/api a peer dependency (breaking for Yarn and npm 6 installs) ([#260](https://github.com/launchdarkly/js-ai-sdk/issues/260))
 
 ### Features
 

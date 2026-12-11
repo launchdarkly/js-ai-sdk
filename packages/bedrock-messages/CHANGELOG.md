@@ -12,7 +12,7 @@
 
 * The following workspace dependencies were updated
   * dependencies
-    * @launchdarkly/ai-server bumped from ^1.2.0 to ^2.0.0
+    * @launchdarkly/ai-server bumped from ^1.2.0 to ^1.3.0
 
 ## 0.1.0
 
