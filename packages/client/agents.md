@@ -49,7 +49,8 @@ No other `@launchdarkly/ai-*` package may define or duplicate these. They import
 | `src/trajectory.ts` | Tool-call trajectory capture and rendering — `TrajectoryRecorder` (one per online invocation in `tracking.ts`, one per evaluation row offline), `exposedToolKeys`, and `renderTrajectory`, the text a judge reads in `message_history`. `HANDOFF_TOOL_PREFIX` is defined here once and used by `tracking.ts` and `graph.ts` |
 | `src/safe-fs.ts` | Symlink-refusing filesystem primitives. Knows nothing about skills; owns the single interceptable rename and unlink call sites |
 | `src/index.ts` | Public barrel — the package root, and the only surface handler packages import from |
-| `src/experimental.ts` | Experimental barrel — `@launchdarkly/ai-server/experimental`. No feature is experimental now, so it exports no name |
+| `src/shadow-requests.ts` | Shadow requests (experimental) — `shadowConfig`, `runShadow`, the `$ld:ai-shadow:*` key mapping, sampling, timeouts, and judges on the shadow |
+| `src/experimental.ts` | Experimental barrel — `@launchdarkly/ai-server/experimental`. Exports shadow requests (`shadowConfig`, `runShadow`) |
 
 The Agent Skills module dependencies run **one way only**:
 
@@ -342,14 +343,30 @@ export {
 
 Published as `@launchdarkly/ai-server/experimental` (a subpath in `package.json` `exports`, built
 alongside the root by `tsup.config.ts`). Names here may change in a minor release and are **absent
-from the package root**. No feature is experimental now. Agent Skills and Evaluations from Code
-were promoted to core and are exported from the root only.
+from the package root**. Shadow requests (`shadowConfig`, `runShadow`) are experimental. Agent Skills
+and Evaluations from Code were promoted to core and are exported from the root only.
 `@launchdarkly/ai-node/experimental` re-exports this entry point. Generated from
 `src/experimental.ts` the same way as the block above.
 
 ```ts
-export {};
+export {
+  runShadow,
+  type ShadowConfigArgs,
+  type ShadowResult,
+  type ShadowTask,
+  shadowConfig,
+} from './shadow-requests.js';
 ```
+
+### Shadow requests (`src/shadow-requests.ts`)
+
+`shadowConfig()` takes the same arguments as `config()` and returns what `config()` would. After the
+served variation succeeds, it runs each sampled shadow variation in the background on the same input.
+A shadow's events use the `$ld:ai-shadow:*` keys instead of `$ld:ai:*` (a key already under
+`$ld:ai-shadow:` is unchanged), and they carry `isShadow: true` plus the served call's `runId`. The
+shadow variation's judges score the shadow's answer, and their scores and judge model calls are also
+sent under `$ld:ai-shadow:*`. `runShadow()` runs a `ShadowTask` from `onTask` on a worker. User docs:
+[Shadow requests](README.md#shadow-requests-experimental).
 
 The stage rules, which every change here must keep:
 
@@ -359,8 +376,9 @@ The stage rules, which every change here must keep:
 - **Core reaches feature state only through an internal hook**, and a failure there is caught and
   logged, never thrown into the core call. `lifecycle.ts` never imports a feature module: the module
   registers its cleanup with `registerShutdownHook` (`src/shutdown-hooks.ts`) when it loads, and
-  `shutdown()` runs whatever is registered. Today the one hook is Agent Skills', registered by
-  `skills-core.ts` under the name `Agent Skills`; the root loads it, and a test asserts so.
+  `shutdown()` runs whatever is registered. Agent Skills registers one from `skills-core.ts` under the
+  name `Agent Skills` (the root loads it, and a test asserts so), and shadow requests register
+  `Shadow requests` from `shadow-requests.ts` when the experimental entry point loads.
 - **Both entry points are in the API report.** `etc/ai-server.api.md` (root) and
   `etc/ai-server-experimental.api.md` are checked in; CI runs
   `yarn api:check` for every package. After an intended surface change run
@@ -482,7 +500,7 @@ This is an OTel context value, not W3C baggage, so the id does not leak onto out
 
 The core client owns all OTel initialization. `initClient()` sets up a `NodeTracerProvider` with `ConversationIdSpanProcessor` and a `BatchSpanProcessor` plus an OTLP HTTP exporter when the optional OTel peer deps are installed.
 
-It registers the provider, an `AsyncLocalStorageContextManager` and the W3C propagators as OTel's process globals, and records which of the three it actually took: each global is one-shot, so one another library registered first stays theirs (a refused tracer provider logs a `console.warn`, since the telemetry options then have no effect). `shutdownTelemetry()` — and so `shutdown()` — releases only the globals it took, which lets a later `initClient()` register afresh without tearing down a host application's own provider. An init that fails after building its provider tears it down, so the retry builds its own with the retry's options.
+It registers the provider, an `AsyncLocalStorageContextManager` and the W3C propagators as OTel's process globals, and records which of the three it actually took: each global is one-shot, so one another library registered first stays theirs (a refused tracer provider logs a `console.warn`, since the telemetry options then have no effect). When the globals were registered by a copy of `@opentelemetry/api` this SDK's copy cannot use, every span is a no-op, and `initClient()` warns about that instead, naming the registering version and `npm ls @opentelemetry/api`. A copy reads the globals only when they were registered by the same minor version or newer, and registers into them only when the versions match exactly, patch included. Each config evaluation checks again until it has warned, so a library that registers its tracing after `initClient()` is reported too. `shutdownTelemetry()` — and so `shutdown()` — releases only the globals it took, which lets a later `initClient()` register afresh without tearing down a host application's own provider. An init that fails after building its provider tears it down, so the retry builds its own with the retry's options.
 
 **Required packages (via `@launchdarkly/ai-otel` or installed manually):**
 
@@ -504,7 +522,7 @@ npm install @opentelemetry/sdk-trace-node @opentelemetry/sdk-trace-base \
 - `LD_ENVIRONMENT` / `options.environment` — sets `deployment.environment` resource attribute
 - Not configurable: the `launchdarkly.project_id` resource attribute is always set to the resolved SDK key, not the project's ID
 
-**Graceful degradation:** if any OTel package cannot be imported, telemetry is silently skipped and a `console.warn` is emitted with the install command. The LD client still initializes and all AI API calls work normally.
+**Graceful degradation:** if any OTel package cannot be imported, telemetry is silently skipped and a `console.warn` is emitted with the install command. The LD client still initializes and all AI API calls work normally. The exception is OTel globals this SDK's copy of the API cannot use: installing the packages would not help (under API 1.10 they cannot install, since OTel SDK 2.x peers on `@opentelemetry/api <1.10.0`), so the version warning is emitted in place of the install command.
 
 **Handler spans:** handler packages (e.g. `@launchdarkly/ai-claude-agents`) create spans using `@opentelemetry/api`. Those spans are picked up by the tracer provider registered here — no additional setup is required in the handler packages themselves.
 
@@ -565,13 +583,13 @@ When `enabled` is `false`, `config` is always `null`. When `enabled` is `true` b
 
 ## Dependencies
 
-Tier 0, so the runtime surface is deliberately tiny: one hard dependency, and everything else either optional or dev-only. Nothing here may grow without a reason recorded in this table.
+Tier 0, so the runtime surface is deliberately tiny: no hard dependencies, one required peer, and everything else either optional or dev-only. Nothing here may grow without a reason recorded in this table.
 
-### Runtime (`dependencies`)
+### Required peer (`peerDependencies`)
 
 | Package | Why |
 |---|---|
-| `@opentelemetry/api` | The tracer/span API used on every instrumented path (`tracking.ts`, `graph.ts`, `content.ts`, `utils.ts`). API-only — the *SDK* half is an optional peer, so a consumer that never configures OTel still gets no-op spans rather than a crash. |
+| `@opentelemetry/api` | The tracer/span API used on every instrumented path (`tracking.ts`, `graph.ts`, `content.ts`, `utils.ts`). API-only — the *SDK* half is an optional peer, so a consumer that never configures OTel still gets no-op spans rather than a crash. A peer, never a `dependency`, in every package that imports it, so the application's copy is the only one: a copy reads the OTel globals only when the copy that registered them is the same minor version or newer, and otherwise every span is silently a no-op. `scripts/check-packaging.test.mjs` enforces this, and `initClient()` warns when it finds the globals unreadable anyway (`src/__tests__/otel-api-version-skew.test.ts`). |
 
 There is deliberately no `dotenv` here: `lifecycle.ts` reads `process.env` directly, so loading a `.env` file is the application's job rather than the SDK's. Do not add `import 'dotenv/config'` to any module under `src/`; `src/__tests__/no-dotenv.test.ts` fails if either package entry pulls it in. `dotenv` stays a root devDependency for `main.ts` and `examples/` only.
 

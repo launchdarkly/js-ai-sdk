@@ -632,6 +632,10 @@ export const NO_FEATURE_FLAG_EVENT_KEY = Symbol.for('@launchdarkly/ai-server:no-
  *   launchdarkly.variation.key   = variationKey
  *   launchdarkly.run.id          = runId
  *   launchdarkly.graph.key       = graphKey    (only when present)
+ *   launchdarkly.environment.id  = environmentId (only when present; the same value as the
+ *                                  event's feature_flag.set.id, and written even when the event
+ *                                  is left off, as on a shadow's root, so Monitoring can still
+ *                                  scope the trace to an environment)
  *   variables[SPAN_ATTRIBUTES_KEY] entries     (only when present)
  *   context.contextKeys.<kind>   = raw per-kind key (when ldContext has identity)
  *
@@ -662,6 +666,7 @@ export function setLdSpanAttributes(span: Span, variables: Record<string, unknow
   span.setAttribute('launchdarkly.variation.key', ld.variationKey);
   span.setAttribute('launchdarkly.run.id', ld.runId);
   if (ld.graphKey) span.setAttribute('launchdarkly.graph.key', ld.graphKey);
+  if (ld.environmentId) span.setAttribute('launchdarkly.environment.id', ld.environmentId);
   const extra = (variables as Record<symbol, Record<string, string | boolean> | undefined>)[SPAN_ATTRIBUTES_KEY];
   for (const [name, value] of Object.entries(extra ?? {})) span.setAttribute(name, value);
 
