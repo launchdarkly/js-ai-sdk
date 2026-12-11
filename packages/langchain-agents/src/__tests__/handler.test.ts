@@ -276,6 +276,59 @@ describe('createLangChainAgentsHandler', () => {
     expect(agentArgs.tools).toHaveLength(0);
   });
 
+  it.each(['invoke', 'stream'] as const)('uses Nova tool aliases only at the provider boundary (%s)', async (mode) => {
+    const key = 'get-slots';
+    const alias = 'get_slots_2';
+    const definition = { type: 'function' as const, parameters: { type: 'object' } };
+    const config = {
+      ...baseConfig,
+      provider: { name: 'Bedrock' },
+      model: { name: 'us.amazon.nova-pro-v1:0' },
+      tools: { [key]: { ...definition, name: key }, get_slots: { ...definition, name: 'get_slots' } },
+    };
+    const original = vi.fn().mockResolvedValue('slots');
+    const unchanged = vi.fn();
+    const call = new AIMessage({ content: '', tool_calls: [{ name: alias, args: {}, id: 'call-1' }] });
+    const answer = new AIMessage('done');
+    const run = async (_input: unknown, { callbacks: [cb] }: any) => {
+      const execute = mockLangchainTool.mock.calls.find(([, options]) => options.name === alias)?.[0];
+      expect(execute).toBeDefined();
+      cb.handleChatModelStart({}, [], 'model');
+      cb.handleLLMEnd({ generations: [[{ message: call }]] }, 'model');
+      cb.handleToolStart({ name: alias }, '{}', 'tool');
+      cb.handleToolEnd(await execute({}), 'tool');
+      return { messages: [answer] };
+    };
+    mockCreateAgent.mockReturnValue({
+      invoke: run,
+      stream: async function* (input: unknown, options: unknown) {
+        yield { agent: await run(input, options) };
+      },
+    });
+    const handler = createLangChainAgentsHandler({} as any, { captureContent: true });
+    const handlers = { [key]: original, get_slots: unchanged };
+    if (mode === 'stream') {
+      const events = await collectStream(handler.stream?.(config, 'q', handlers, {}));
+      expect(events).toContainEqual({ type: 'chunk', text: 'done' });
+    } else {
+      expect((await handler(config, 'q', handlers)).output).toBe('done');
+    }
+
+    expect(mockCreateAgent.mock.calls[0][0].tools.map(({ name }: { name: string }) => name)).toEqual([
+      alias,
+      'get_slots',
+    ]);
+    expect(original).toHaveBeenCalledExactlyOnceWith({});
+    expect(unchanged).not.toHaveBeenCalled();
+    const toolSpan = mockChildSpans.find(({ name }) => name === `execute_tool ${key}`)?.span;
+    expect(toolSpan?.setAttribute).toHaveBeenCalledWith('gen_ai.tool.name', key);
+    const output = modelSpans()[0].span.setAttribute.mock.calls.find(
+      ([name]) => name === 'gen_ai.output.messages',
+    )?.[1];
+    expect(output).toContain(`"name":"${key}"`);
+    expect(output).not.toContain(alias);
+  });
+
   it('filters out config.tools entries that have no matching toolHandlers entry', async () => {
     const agent = makeMockAgent();
     mockCreateAgent.mockReturnValue(agent);
