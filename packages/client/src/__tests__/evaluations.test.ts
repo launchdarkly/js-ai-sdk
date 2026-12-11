@@ -11,6 +11,7 @@ import {
   FakeApi,
   makeModule,
   PROJECT,
+  RUN_PATH,
   routeHostedRun,
   servedJudge,
   stubClient,
@@ -138,6 +139,8 @@ describe('initEvaluations', () => {
         generation: completion(),
         pollIntervalSeconds: 0,
       });
+      // Exact, so a GITHUB_* variable leaking past the beforeEach above fails every hosts test.
+      expect(api.calls.find((call) => call.path === RUN_PATH)?.body).toEqual({ source: 'api', datasetId: 'ds-id' });
       return { apiUrls: api.calls.map((call) => call.url), runUrl: result.url, evals };
     }
 
