@@ -75,6 +75,16 @@ import {
   toolHandlerMap,
   validateTools,
 } from './evaluations-tools.js';
+import {
+  detectGitHubContext,
+  type GitHubEnv,
+  isCommitSha,
+  isPullRequestNumber,
+  isRepository,
+  type ReadEventFile,
+  readEventFileUtf8,
+  resolveGitHubContext,
+} from './github-context.js';
 import { flushTracerProvider, getClient, initClient } from './lifecycle.js';
 import { findHandler, registrationKey } from './registry.js';
 import { reportUsage } from './sdk-usage.js';
@@ -188,6 +198,20 @@ export type RunOptions = {
   pollIntervalSeconds?: number;
   /** Seconds to wait for every row to be accounted for. Default 180. */
   pollTimeoutSeconds?: number;
+  /**
+   * Links the run to the GitHub repository, commit and pull request it came
+   * from. In GitHub Actions these are detected from `GITHUB_REPOSITORY`,
+   * `GITHUB_SHA`, and `GITHUB_REF` or the event payload; a field set here
+   * overrides the detected value, and outside GitHub Actions only the fields
+   * set here are sent. A run with any of them is recorded with source
+   * `github`. Pass `false` to turn detection off and record an ordinary API
+   * run.
+   *
+   * `repository` is `owner/name`, `commitSha` a lowercase hex SHA of 7 to 64
+   * characters, and `pullRequestNumber` an integer from 1 to 2147483647
+   * (validated before any network I/O).
+   */
+  github?: { repository?: string; commitSha?: string; pullRequestNumber?: number } | false;
 } & ({ handler: ProviderHandler; handlers?: never } | { handlers: ProviderHandler[]; handler?: never }) &
   ({ generation: GenerationConfig; aiConfig?: never } | { aiConfig: AIConfig; generation?: GenerationOverrides });
 
@@ -388,6 +412,26 @@ function validatePollSetting(name: string, value: unknown): void {
   }
 }
 
+/** Validate the `github` run option: `false`, or an object whose set fields LaunchDarkly accepts. */
+function validateGitHubOption(github: unknown): void {
+  if (github === undefined || github === false) return;
+  if (!isPlainObject(github)) throw new EvaluationsError('github must be an object or false');
+  const { repository, commitSha, pullRequestNumber } = github as Record<string, unknown>;
+  if (repository !== undefined && !isRepository(repository)) {
+    throw new EvaluationsError(`github.repository must be owner/name, got ${JSON.stringify(repository)}`);
+  }
+  if (commitSha !== undefined && !isCommitSha(commitSha)) {
+    throw new EvaluationsError(
+      `github.commitSha must be a lowercase hex SHA of 7 to 64 characters, got ${JSON.stringify(commitSha)}`,
+    );
+  }
+  if (pullRequestNumber !== undefined && !isPullRequestNumber(pullRequestNumber)) {
+    throw new EvaluationsError(
+      `github.pullRequestNumber must be an integer from 1 to 2147483647, got ${JSON.stringify(pullRequestNumber)}`,
+    );
+  }
+}
+
 /** Validate the dataset argument, returning an inline dataset's rows in the upload shape. */
 function validateDataset(dataset: unknown): InlineRow[] | undefined {
   if (typeof dataset === 'string') {
@@ -540,6 +584,10 @@ export type EvaluationsModuleInternals = {
   flushBound?: number;
   /** Waits between summary polls. */
   sleep?: (seconds: number) => Promise<void>;
+  /** Environment read for GitHub Actions detection. Default `process.env`. */
+  env?: GitHubEnv;
+  /** Reads the GitHub Actions event payload. Default: read the file as UTF-8. */
+  readEventFile?: ReadEventFile;
 };
 
 /** Entry point for running LaunchDarkly evaluations from application code. */
@@ -557,6 +605,8 @@ export class EvaluationsModule {
   private readonly flushBound: number;
   private readonly logEvents: boolean;
   private readonly sleep: (seconds: number) => Promise<void>;
+  private readonly env: GitHubEnv;
+  private readonly readEventFile: ReadEventFile;
 
   /**
    * @internal Construct with {@link initEvaluations}. The argument is
@@ -573,6 +623,8 @@ export class EvaluationsModule {
     this.flushBound = internals.flushBound ?? DEFAULT_FLUSH_BOUND;
     this.logEvents = internals.logEvents === true;
     this.sleep = internals.sleep ?? sleepSeconds;
+    this.env = internals.env ?? process.env;
+    this.readEventFile = internals.readEventFile ?? readEventFileUtf8;
   }
 
   /**
@@ -614,6 +666,7 @@ export class EvaluationsModule {
     validatePollSetting('pollTimeoutSeconds', options.pollTimeoutSeconds);
     const runTools = [...(tools ?? [])];
     validateTools(runTools, this.projectKey);
+    validateGitHubOption(options.github);
 
     const { aiConfig } = options;
     const generationArg = options.generation as Record<string, unknown> | undefined;
@@ -682,7 +735,11 @@ export class EvaluationsModule {
       rows = inlineRows.map((row) => renderRow(row.rowIdx, row));
     }
     const evaluation = await ensureEvaluation(this.api, this.projectKey, key, generation, runTools, runCriteria);
-    const run = await createEvaluationRun(this.api, this.projectKey, evaluation.id, datasetRef.id);
+    const github = resolveGitHubContext(
+      options.github,
+      options.github === false ? undefined : detectGitHubContext(this.env, this.readEventFile),
+    );
+    const run = await createEvaluationRun(this.api, this.projectKey, evaluation.id, datasetRef.id, github);
     if (inlineRows !== undefined) {
       // Every batch must land before the first event: the run starts with a
       // placeholder row count, so an early result would complete the run.
