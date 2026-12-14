@@ -261,6 +261,15 @@ describe('tool call I/O', () => {
     // same as a tool that never ran.
     expect(explicitNull['gen_ai.tool.call.result']).toBe('null');
   });
+
+  it('falls back to String() for a value JSON cannot encode instead of failing the span', () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    const attrs = attributesOf((span) => setToolCallContentAttributes(span, true, { arguments: cyclic, result: 10n }));
+
+    expect(attrs['gen_ai.tool.call.arguments']).toBe('[object Object]');
+    expect(attrs['gen_ai.tool.call.result']).toBe('10');
+  });
 });
 
 describe('langChainFinishReasons', () => {
@@ -273,6 +282,23 @@ describe('langChainFinishReasons', () => {
 
   it('reads a bare AIMessage response_metadata, as Anthropic reports it', () => {
     expect(langChainFinishReasons({ response_metadata: { stop_reason: 'tool_use' } })).toEqual(['tool_calls']);
+  });
+
+  it('reads Gemini finishReason from an LLMResult generationInfo and a bare AIMessage', () => {
+    const result = { generations: [[{ generationInfo: { finishReason: 'MAX_TOKENS' }, message: {} }]] };
+    expect(langChainFinishReasons(result)).toEqual(['length']);
+    expect(langChainFinishReasons({ response_metadata: { finishReason: 'STOP' } })).toEqual(['stop']);
+  });
+
+  it.each([
+    'SAFETY',
+    'PROHIBITED_CONTENT',
+    'BLOCKLIST',
+    'SPII',
+    'RECITATION',
+    'IMAGE_SAFETY',
+  ])('maps the Gemini %s finish reason to content_filter', (reason) => {
+    expect(langChainFinishReasons({ response_metadata: { finishReason: reason } })).toEqual(['content_filter']);
   });
 
   it('prefers generationInfo over response_metadata when a generation carries both', () => {

@@ -30,6 +30,7 @@ import {
   withEvaluationRow,
 } from './evaluations-spans.js';
 import { createBodyTools, type EvalTool, handlerConfigTools, returnToolErrors } from './evaluations-tools.js';
+import type { GitHubContext } from './github-context.js';
 import { noteAiInvocation } from './sdk-options.js';
 import { TrajectoryRecorder } from './trajectory.js';
 import type {
@@ -512,10 +513,14 @@ export async function createEvaluationRun(
   projectKey: string,
   evaluationId: string,
   datasetId: string | undefined,
+  github?: GitHubContext,
 ): Promise<EvaluationRunRef> {
   // No row count: what completes a row is derived server-side.
-  const body: Record<string, unknown> = { source: 'api' };
+  const body: Record<string, unknown> = { source: github ? 'github' : 'api' };
   if (datasetId !== undefined) body.datasetId = datasetId;
+  if (github?.repository !== undefined) body.repository = github.repository;
+  if (github?.commitSha !== undefined) body.commitSha = github.commitSha;
+  if (github?.pullRequestNumber !== undefined) body.pullRequestNumber = github.pullRequestNumber;
   const raw = requireObject(
     await api.post(`projects/${segment(projectKey)}/evaluations/${segment(evaluationId)}/runs`, body),
     'evaluation run',
