@@ -1,4 +1,4 @@
-import { context, trace } from '@opentelemetry/api';
+import { context, SpanStatusCode, trace } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -145,5 +145,51 @@ describe('bedrock-messages span tree against a real tracer', () => {
 
     expect(root()?.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
     expect(named('chat')[0].attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+  });
+
+  describe('a failed tool call', () => {
+    const config = {
+      ...baseConfig,
+      tools: { badTool: { name: 'badTool', type: 'function' as const, parameters: {} } },
+    };
+    const toolTurn = (name: string) => ({
+      output: { message: { role: 'assistant', content: [{ toolUse: { toolUseId: 'tu_1', name, input: { q: 1 } } }] } },
+      stopReason: 'tool_use',
+      usage: { inputTokens: 4, outputTokens: 2, totalTokens: 6 },
+    });
+    const run = (name: string, failure: unknown) => {
+      mockSend.mockResolvedValueOnce(toolTurn(name));
+      return createBedrockMessagesHandler({ captureContent: true })(config as never, 'q', {
+        badTool: vi.fn().mockRejectedValue(failure),
+      });
+    };
+
+    it('marks the failing execute_tool span tool_error, with the exception and no result', async () => {
+      await expect(run('badTool', new Error('tool broke'))).rejects.toThrow('tool broke');
+
+      const [tool] = named('execute_tool');
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
+      expect(tool.attributes['error.type']).toBe('tool_error');
+      expect(tool.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(tool.events.map((e) => e.name)).toContain('exception');
+    });
+
+    it('marks a tool the config did not offer tool_error', async () => {
+      await expect(run('ghost', new Error('unused'))).rejects.toThrow('ghost');
+
+      const [tool] = named('execute_tool');
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
+      expect(tool.attributes['error.type']).toBe('tool_error');
+    });
+
+    it('ends an aborted tool call ERROR without tool_error', async () => {
+      await expect(run('badTool', new DOMException('aborted', 'AbortError'))).rejects.toThrow('aborted');
+
+      const [tool] = named('execute_tool');
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
+      expect(tool.attributes['error.type']).toBeUndefined();
+      expect(tool.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(tool.events.map((e) => e.name)).toContain('exception');
+    });
   });
 });

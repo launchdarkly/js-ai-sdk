@@ -1,4 +1,4 @@
-import { context, trace } from '@opentelemetry/api';
+import { context, SpanStatusCode, trace } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,79 +12,90 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
  * holds open child spans when the consumer stops.
  */
 
-const { Agent, BeforeModelCallEvent, AfterModelCallEvent, BeforeToolCallEvent, AfterToolCallEvent, agentInstances } =
-  vi.hoisted(() => {
-    class BeforeModelCallEvent {}
-    class AfterModelCallEvent {}
-    class BeforeToolCallEvent {}
-    class AfterToolCallEvent {}
+const {
+  Agent,
+  BeforeModelCallEvent,
+  AfterModelCallEvent,
+  BeforeToolCallEvent,
+  AfterToolCallEvent,
+  agentInstances,
+  invokeScript,
+} = vi.hoisted(() => {
+  class BeforeModelCallEvent {}
+  class AfterModelCallEvent {}
+  class BeforeToolCallEvent {}
+  class AfterToolCallEvent {}
 
-    const agentInstances: Array<{ cancel: ReturnType<typeof vi.fn> }> = [];
+  const agentInstances: Array<{ cancel: ReturnType<typeof vi.fn> }> = [];
+  // A test sets `run` to script `invoke`; the default drives the original provider-down case.
+  const invokeScript: { run?: (fire: (type: unknown, event: unknown) => void) => void } = {};
 
-    class Agent {
-      messages: unknown[] = [];
-      cancel = vi.fn();
-      private hooks = new Map<unknown, Array<(event: unknown) => void>>();
+  class Agent {
+    messages: unknown[] = [];
+    cancel = vi.fn();
+    private hooks = new Map<unknown, Array<(event: unknown) => void>>();
 
-      constructor() {
-        agentInstances.push(this);
-      }
-
-      addHook(eventType: unknown, cb: (event: unknown) => void) {
-        const list = this.hooks.get(eventType) ?? [];
-        list.push(cb);
-        this.hooks.set(eventType, list);
-      }
-
-      fire(eventType: unknown, event: unknown) {
-        for (const cb of this.hooks.get(eventType) ?? []) cb(event);
-      }
-
-      invoke = vi.fn(async () => {
-        this.fire(BeforeModelCallEvent, { agent: this });
-        throw new Error('provider down');
-      });
-
-      async *stream() {
-        this.fire(BeforeModelCallEvent, { agent: this });
-        this.fire(BeforeToolCallEvent, {
-          toolUse: { name: 'lookup', toolUseId: 'tool-1', input: { q: 1 } },
-        });
-        yield {
-          type: 'modelStreamUpdateEvent',
-          event: { type: 'modelContentBlockDeltaEvent', delta: { type: 'textDelta', text: 'one' } },
-        };
-        yield {
-          type: 'modelStreamUpdateEvent',
-          event: { type: 'modelContentBlockDeltaEvent', delta: { type: 'textDelta', text: 'two' } },
-        };
-        this.fire(AfterModelCallEvent, {
-          agent: this,
-          stopData: { message: { content: [{ text: 'one two' }] }, stopReason: 'endTurn' },
-        });
-        this.fire(AfterToolCallEvent, {
-          toolUse: { name: 'lookup', toolUseId: 'tool-1' },
-          result: 'ok',
-        });
-        yield {
-          type: 'agentResultEvent',
-          result: {
-            lastMessage: { content: [{ text: 'one two' }] },
-            metrics: { accumulatedUsage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 } },
-          },
-        };
-      }
+    constructor() {
+      agentInstances.push(this);
     }
 
-    return {
-      Agent,
-      BeforeModelCallEvent,
-      AfterModelCallEvent,
-      BeforeToolCallEvent,
-      AfterToolCallEvent,
-      agentInstances,
-    };
-  });
+    addHook(eventType: unknown, cb: (event: unknown) => void) {
+      const list = this.hooks.get(eventType) ?? [];
+      list.push(cb);
+      this.hooks.set(eventType, list);
+    }
+
+    fire(eventType: unknown, event: unknown) {
+      for (const cb of this.hooks.get(eventType) ?? []) cb(event);
+    }
+
+    invoke = vi.fn(async () => {
+      this.fire(BeforeModelCallEvent, { agent: this });
+      if (invokeScript.run) invokeScript.run((type, event) => this.fire(type, event));
+      throw new Error('provider down');
+    });
+
+    async *stream() {
+      this.fire(BeforeModelCallEvent, { agent: this });
+      this.fire(BeforeToolCallEvent, {
+        toolUse: { name: 'lookup', toolUseId: 'tool-1', input: { q: 1 } },
+      });
+      yield {
+        type: 'modelStreamUpdateEvent',
+        event: { type: 'modelContentBlockDeltaEvent', delta: { type: 'textDelta', text: 'one' } },
+      };
+      yield {
+        type: 'modelStreamUpdateEvent',
+        event: { type: 'modelContentBlockDeltaEvent', delta: { type: 'textDelta', text: 'two' } },
+      };
+      this.fire(AfterModelCallEvent, {
+        agent: this,
+        stopData: { message: { content: [{ text: 'one two' }] }, stopReason: 'endTurn' },
+      });
+      this.fire(AfterToolCallEvent, {
+        toolUse: { name: 'lookup', toolUseId: 'tool-1' },
+        result: 'ok',
+      });
+      yield {
+        type: 'agentResultEvent',
+        result: {
+          lastMessage: { content: [{ text: 'one two' }] },
+          metrics: { accumulatedUsage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 } },
+        },
+      };
+    }
+  }
+
+  return {
+    Agent,
+    BeforeModelCallEvent,
+    AfterModelCallEvent,
+    BeforeToolCallEvent,
+    AfterToolCallEvent,
+    agentInstances,
+    invokeScript,
+  };
+});
 
 vi.mock('@strands-agents/sdk', () => ({
   Agent,
@@ -127,6 +138,7 @@ describe('bedrock-agents span tree against a real tracer', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     agentInstances.length = 0;
+    invokeScript.run = undefined;
     exporter.reset();
   });
 
@@ -158,5 +170,64 @@ describe('bedrock-agents span tree against a real tracer', () => {
     expect(chat).toBeDefined();
     expect(chat.status.code).toBe(2);
     expect(chat.attributes['launchdarkly.stream.abandoned']).toBeUndefined();
+  });
+
+  describe('a failed tool call', () => {
+    const toolUse = { name: 'lookup', toolUseId: 'tool-1', input: { q: 1 } };
+    // Strands reports a tool that threw as an error result plus `event.error`, so the result text
+    // is present on the event and must still stay off the span.
+    const toolEnds = (error: Error) => (fire: (type: unknown, event: unknown) => void) => {
+      fire(BeforeToolCallEvent, { toolUse });
+      fire(AfterToolCallEvent, { toolUse, error, result: { status: 'error', content: [{ text: error.message }] } });
+    };
+    const run = () => createBedrockAgentsHandler({ captureContent: true })(baseConfig as never, 'q');
+
+    it('marks a failing execute_tool span tool_error, with the exception and no result', async () => {
+      invokeScript.run = toolEnds(new Error('tool broke'));
+      await expect(run()).rejects.toThrow('provider down');
+
+      const [tool] = named('execute_tool');
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
+      expect(tool.attributes['error.type']).toBe('tool_error');
+      expect(tool.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(tool.events.map((e) => e.name)).toContain('exception');
+    });
+
+    it('marks a tool span still open when the run fails tool_error', async () => {
+      invokeScript.run = (fire) => fire(BeforeToolCallEvent, { toolUse });
+      await expect(run()).rejects.toThrow('provider down');
+
+      const [tool] = named('execute_tool');
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
+      expect(tool.attributes['error.type']).toBe('tool_error');
+      expect(tool.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(tool.events.map((e) => e.name)).toContain('exception');
+    });
+
+    it('ends an aborted tool call ERROR without tool_error', async () => {
+      invokeScript.run = toolEnds(new DOMException('aborted', 'AbortError') as Error);
+      await expect(run()).rejects.toThrow('provider down');
+
+      const [tool] = named('execute_tool');
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
+      expect(tool.attributes['error.type']).toBeUndefined();
+      expect(tool.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(tool.events.map((e) => e.name)).toContain('exception');
+    });
+
+    it('leaves an abandoned tool span UNSET without error.type', async () => {
+      const gen = createBedrockAgentsHandler({ captureContent: true }).stream?.(
+        baseConfig as never,
+        'q',
+        {},
+        {},
+      ) as AsyncGenerator<unknown>;
+      for await (const _chunk of gen) break;
+
+      const [tool] = named('execute_tool');
+      expect(tool.status.code).toBe(SpanStatusCode.UNSET);
+      expect(tool.attributes['launchdarkly.stream.abandoned']).toBe(true);
+      expect(tool.attributes['error.type']).toBeUndefined();
+    });
   });
 });

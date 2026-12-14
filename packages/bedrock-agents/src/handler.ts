@@ -365,6 +365,16 @@ function failSpan(span: Span, error: unknown, ended?: Set<Span>): void {
   else span.end();
 }
 
+/**
+ * Labels a failed tool call's span `tool_error`. An `AbortError` (a `DOMException` or an `Error`) is
+ * left unlabelled: it is a cancellation, not a tool failure, though the span still ends ERROR.
+ */
+function markToolError(span: Span, error: unknown): void {
+  if ((error as { name?: unknown } | null | undefined)?.name !== 'AbortError') {
+    span.setAttribute('error.type', 'tool_error');
+  }
+}
+
 function attachSpans(
   agent: Agent,
   modelId: string,
@@ -425,6 +435,7 @@ function attachSpans(
     if (!span) return;
     toolSpans.delete(event.toolUse.toolUseId);
     if (event.error) {
+      markToolError(span, event.error);
       failSpan(span, event.error);
       return;
     }
@@ -440,7 +451,10 @@ function attachSpans(
   return {
     close(error) {
       for (const span of modelSpans) failSpan(span, error);
-      for (const span of toolSpans.values()) failSpan(span, error);
+      for (const span of toolSpans.values()) {
+        markToolError(span, error);
+        failSpan(span, error);
+      }
       drain();
     },
     // Early `break`/`return` from `for await` runs `finally` without `catch`. Ending these

@@ -336,6 +336,16 @@ function failSpan(span: Span, error: unknown, ended?: Set<Span>) {
   else span.end();
 }
 
+/**
+ * Labels a failed tool call's span `tool_error`. An `AbortError` (a `DOMException` or an `Error`) is
+ * left unlabelled: it is a cancellation, not a tool failure, though the span still ends ERROR.
+ */
+function markToolError(span: Span, error: unknown): void {
+  if ((error as { name?: unknown } | null | undefined)?.name !== 'AbortError') {
+    span.setAttribute('error.type', 'tool_error');
+  }
+}
+
 function buildRequest(
   options: BedrockMessagesHandlerOptions,
   config: AiConfigRep,
@@ -387,6 +397,7 @@ async function executeTools(
             },
           } as ContentBlock;
         } catch (error) {
+          markToolError(span, error);
           failSpan(span, error);
           throw error;
         }
