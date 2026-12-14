@@ -656,6 +656,13 @@ two names for one concept. Don't reintroduce it: a reader filtering on
 `launchdarkly.` should see everything this SDK owns and nothing should hide
 elsewhere.
 
+**Failed tool spans.** An `execute_tool` span that ends ERROR also carries
+`error.type` = `tool_error`, beside the recorded exception and never in place of it,
+and writes no `gen_ai.tool.call.result` even with content capture on. An
+`AbortError` is a cancellation, not a tool failure: the span still ends ERROR but
+gets no `error.type`. A consumer that abandons a stream is not a failure either:
+open spans end UNSET with `launchdarkly.stream.abandoned`.
+
 **Content attributes** — written unless capture is off for the run. Each handler
 resolves its effective `captureContent` when it runs: an explicit `true` or
 `false` from the factory (or convenience wrapper), otherwise the process default
