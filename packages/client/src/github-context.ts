@@ -71,7 +71,7 @@ export function detectGitHubContext(
   env: GitHubEnv,
   readEventFile: ReadEventFile = readEventFileUtf8,
 ): GitHubContext | undefined {
-  if (env.GITHUB_ACTIONS !== 'true') return undefined;
+  if (env.GITHUB_ACTIONS?.trim() !== 'true') return undefined;
   const context: GitHubContext = {};
   const repository = env.GITHUB_REPOSITORY?.trim();
   if (isRepository(repository)) context.repository = repository;

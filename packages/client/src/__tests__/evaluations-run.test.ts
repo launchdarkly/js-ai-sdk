@@ -753,6 +753,12 @@ describe('run create body from GitHub Actions', () => {
     expect(runBody(api)).toEqual({ source: 'github', datasetId: 'ds-id', repository: 'acme/app' });
   });
 
+  it('sends source api for an inline run when GITHUB_ACTIONS is not true', async () => {
+    const api = routeInlineRun(new FakeApi(), 1);
+    await makeModule(api, { env: { ...GITHUB_ENV, GITHUB_ACTIONS: 'false' } }).run(inline([{ input: 'a' }]));
+    expect(runBody(api)).toEqual({ source: 'api' });
+  });
+
   it('sends source api when github is false', async () => {
     const api = routeHostedRun(new FakeApi());
     const readEventFile = () => {
@@ -784,6 +790,8 @@ describe('run create body from GitHub Actions', () => {
     [{ repository: 'no-slash' }, /github\.repository/],
     [{ repository: `${'a'.repeat(100)}/${'b'.repeat(100)}` }, /github\.repository/],
     [{ commitSha: 'NOT-A-SHA' }, /github\.commitSha/],
+    // Uppercase hex is rejected, not lowercased.
+    [{ commitSha: 'ABCDEF1' }, /github\.commitSha/],
     [{ pullRequestNumber: 0 }, /github\.pullRequestNumber/],
     [{ pullRequestNumber: 1.5 }, /github\.pullRequestNumber/],
     [{ pullRequestNumber: 2_147_483_648 }, /github\.pullRequestNumber/],

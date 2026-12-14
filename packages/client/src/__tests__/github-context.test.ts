@@ -25,6 +25,13 @@ describe('detectGitHubContext', () => {
     expect(detectGitHubContext({}, noFile)).toBeUndefined();
   });
 
+  it('trims GITHUB_ACTIONS like the other variables', () => {
+    expect(detectGitHubContext({ ...actions(), GITHUB_ACTIONS: ' true\n' }, noFile)).toEqual({
+      repository: 'launchdarkly/js-ai-sdk',
+      commitSha: SHA,
+    });
+  });
+
   it('reads the repository and commit SHA', () => {
     expect(detectGitHubContext(actions(), noFile)).toEqual({ repository: 'launchdarkly/js-ai-sdk', commitSha: SHA });
   });
@@ -60,7 +67,15 @@ describe('detectGitHubContext', () => {
   });
 
   it('skips the pull request number when the event file is missing or bad', () => {
-    const bodies = ['not json', '', 'null', '[]', '{"pull_request":null}', '{"pull_request":{"number":"7"}}'];
+    const bodies = [
+      'not json',
+      '',
+      'null',
+      '[]',
+      '{"pull_request":null}',
+      '{"pull_request":{"number":"7"}}',
+      '{"pull_request":{"number":true}}',
+    ];
     for (const body of bodies) {
       expect(detectGitHubContext(actions({ GITHUB_EVENT_PATH: '/e.json' }), () => body)).toEqual({
         repository: 'launchdarkly/js-ai-sdk',
