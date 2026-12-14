@@ -14,6 +14,10 @@ vi.mock('@langchain/aws', () => {
   throw new Error("Cannot find package '@langchain/aws'");
 });
 
+vi.mock('@langchain/anthropic', () => {
+  throw new Error("Cannot find package '@langchain/anthropic'");
+});
+
 import { createLangChainAgentsHandler } from '../handler.js';
 
 const configFor = (provider: string, name: string) => ({
@@ -61,6 +65,7 @@ describe('createLangChainAgentsHandler: missing provider package', () => {
   it.each([
     ['Gemini', 'gemini-3.1-pro-preview', '@langchain/google-genai'],
     ['Bedrock', 'anthropic.claude-sonnet-4-5', '@langchain/aws'],
+    ['Anthropic', 'claude-sonnet-4-5', '@langchain/anthropic'],
   ])('names the package for a %s config, keeps the cause, and fails the root span, on invoke and stream', async (provider, name, pkg) => {
     const install = `npm install ${pkg}`;
     const handler = createLangChainAgentsHandler();
