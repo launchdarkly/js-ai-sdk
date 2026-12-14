@@ -43,6 +43,8 @@ on:
           - packages/typesafe
           - packages/litellm-agents
           - packages/litellm-messages
+          - packages/bedrock-agents
+          - packages/bedrock-messages
       prerelease:
         description: 'Is this a prerelease. If so, then the latest tag will not be updated in npm.'
         type: boolean
@@ -93,6 +95,10 @@ jobs:
       package-litellm-agents-tag-name: ${{ steps.release.outputs['packages/litellm-agents--tag_name'] }}
       package-litellm-messages-released: ${{ steps.release.outputs['packages/litellm-messages--release_created'] }}
       package-litellm-messages-tag-name: ${{ steps.release.outputs['packages/litellm-messages--tag_name'] }}
+      package-bedrock-agents-released: ${{ steps.release.outputs['packages/bedrock-agents--release_created'] }}
+      package-bedrock-agents-tag-name: ${{ steps.release.outputs['packages/bedrock-agents--tag_name'] }}
+      package-bedrock-messages-released: ${{ steps.release.outputs['packages/bedrock-messages--release_created'] }}
+      package-bedrock-messages-tag-name: ${{ steps.release.outputs['packages/bedrock-messages--tag_name'] }}
     steps:
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         id: release
@@ -446,6 +452,56 @@ jobs:
       - uses: ./.github/actions/publish
         with:
           workspace_path: packages/litellm-messages
+          prerelease: 'false'
+          dry_run: 'false'
+
+  release-bedrock-agents:
+    runs-on: ubuntu-latest
+    needs: ['release-please']
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    if: ${{ needs.release-please.outputs.package-bedrock-agents-released == 'true' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/ci
+      - uses: ./.github/actions/build
+        with:
+          workspace_path: packages/bedrock-agents
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: 'packages/bedrock-agents/*.tgz'
+      - uses: ./.github/actions/setup-release-node
+      - uses: ./.github/actions/publish
+        with:
+          workspace_path: packages/bedrock-agents
+          prerelease: 'false'
+          dry_run: 'false'
+
+  release-bedrock-messages:
+    runs-on: ubuntu-latest
+    needs: ['release-please']
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    if: ${{ needs.release-please.outputs.package-bedrock-messages-released == 'true' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/ci
+      - uses: ./.github/actions/build
+        with:
+          workspace_path: packages/bedrock-messages
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: 'packages/bedrock-messages/*.tgz'
+      - uses: ./.github/actions/setup-release-node
+      - uses: ./.github/actions/publish
+        with:
+          workspace_path: packages/bedrock-messages
           prerelease: 'false'
           dry_run: 'false'
 

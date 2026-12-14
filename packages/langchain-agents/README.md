@@ -14,6 +14,19 @@ yarn add @launchdarkly/ai-server @launchdarkly/ai-langchain-agents dotenv
 
 The default model is `ChatOpenAI`, so set `OPENAI_API_KEY` unless you pass a custom `BaseChatModel`.
 
+### Built-in models
+
+When you pass no model, the handler builds one from the lowercased `config.provider.name`:
+
+| `provider.name` | Model | Package | Credentials |
+|---|---|---|---|
+| `anthropic` | `ChatAnthropic` | `@langchain/anthropic` | `ANTHROPIC_API_KEY` |
+| `bedrock` | `ChatBedrockConverse`, with `model.region` prefixed onto the model id | `@langchain/aws` | the AWS credential chain |
+| `gemini` | `ChatGoogleGenerativeAI` (Gemini API) | `@langchain/google-genai` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` |
+| anything else | `ChatOpenAI` | `@langchain/openai` | `OPENAI_API_KEY` |
+
+The Anthropic, Bedrock, and Gemini packages are optional peer dependencies, so install the one a config needs, for example `yarn add @langchain/google-genai` for a Gemini config. Only an allowlist of generation settings from `config.model.parameters` reaches the constructor. For Gemini that is `temperature`, `top_p`, `top_k`, `max_output_tokens` (or `max_tokens`), `stop_sequences` (or `stop`), and the flat `thinking_budget` and `thinking_level` (`minimal`, `low`, `medium`, `high`, or `xhigh`; the level wins when both are set). A nested `thinking_config` and `include_thoughts` are not read, and `seed`, `frequency_penalty`, `presence_penalty`, and `media_resolution` are dropped because the TypeScript `ChatGoogleGenerativeAI` has no fields for them.
+
 ## Usage
 
 ### With the default model (`ChatOpenAI`)
@@ -94,6 +107,8 @@ const result = await toLangGraph(
 console.log(result.response);
 ```
 
+Without a `modelFactory`, each node's model is built from that node's own config, exactly as `createLangChainAgentsHandler()` builds one for a single-agent call. The model class follows the node's `provider.name`: `ChatAnthropic` for `anthropic`, `ChatBedrockConverse` for `bedrock` (with `model.region` prefixed onto the model id), `ChatGoogleGenerativeAI` for `gemini`, and `ChatOpenAI` for any other name, including an empty one. A graph can mix providers across nodes. Install the optional package a node needs, such as `@langchain/anthropic`, `@langchain/aws`, or `@langchain/google-genai`; a missing one fails the run with an error that names it.
+
 ### Code-defined prompts — `resolveLangChainPrompt()`
 
 Keep your system prompt in code, link it to an AI Config variation with `ldcli sync prompts link`, and pass it through `resolveLangChainPrompt`. A compiled agent's prompt cannot change after `createAgent`, so it returns the pieces you build the agent with, plus callbacks to pass in each run.
@@ -109,7 +124,7 @@ const result = await agent.invoke({ messages: [new HumanMessage(question)] }, { 
 
 - **The linked variation served, owned by code** (`_ldMeta.managedInCode` `true` or absent): your prompt and model, unchanged.
 - **The linked variation served, owned by LaunchDarkly** (`_ldMeta.managedInCode: false`): LaunchDarkly's content and a model built from it, exactly as for another variation below, tracked under the linked variation.
-- **Another variation served:** that variation's prompt, rendered, and a chat model built from its provider, model name and parameters, as the handler builds one (OpenAI, Anthropic or Bedrock). Its tools are not applied: you bind your own.
+- **Another variation served:** that variation's prompt, rendered, and a chat model built from its provider, model name and parameters, as the handler builds one (OpenAI, Anthropic, Bedrock or Gemini). Its tools are not applied: you bind your own.
 - **Off, missing or unreachable, or another provider:** your own values, with no callbacks. The condition is logged once.
 
 Each root run the callbacks see is tracked as `config().invoke()` tracks one, with the variation's judges and shadows in the background once it succeeds. A run that throws is tracked as a failure.
@@ -135,6 +150,8 @@ Each root run the callbacks see is tracked as `config().invoke()` tracks one, wi
 | Variable | Description |
 |---|---|
 | `OPENAI_API_KEY` | Required when using the default `ChatOpenAI` model |
+| `GOOGLE_API_KEY` | The Gemini API key when the handler builds `ChatGoogleGenerativeAI` for a Gemini config. One of this or `GEMINI_API_KEY` is required |
+| `GEMINI_API_KEY` | Used for a Gemini config when `GOOGLE_API_KEY` is unset or empty |
 | `LD_SDK_KEY` | LaunchDarkly server-side SDK key |
 | `LD_SERVICE_NAME` | OTel `service.name` resource attribute (default: `nodejs-sdk`) |
 | `LD_ENVIRONMENT` | `deployment.environment` attribute attached to telemetry |

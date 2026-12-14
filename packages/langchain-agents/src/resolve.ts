@@ -30,7 +30,7 @@ import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 const TRACER_NAME = '@launchdarkly/ai-langchain-agents';
 
 /** Providers the package can build a chat model for. */
-const BUILDABLE_PROVIDERS = new Set(['openai', 'anthropic', 'bedrock']);
+const BUILDABLE_PROVIDERS = new Set(['openai', 'anthropic', 'bedrock', 'gemini']);
 
 /**
  * What {@link resolveLangChainPrompt} returns: the system prompt and chat model to build the agent
@@ -62,7 +62,7 @@ type Run = ReturnType<Resolution['startRun']>;
  *   from its provider, model name and parameters, as the LangChain handler builds one. Its tools are
  *   not applied: the app binds its own.
  * - When the config is off, missing or unreachable, or its provider has no LangChain integration
- *   here (OpenAI, Anthropic, Bedrock), the code's own values are returned, untracked, and the
+ *   here (OpenAI, Anthropic, Bedrock, Gemini), the code's own values are returned, untracked, and the
  *   condition is logged once.
  *
  * Pass `callbacks` in each run's config. Each root run is tracked as `config().invoke()` tracks

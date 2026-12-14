@@ -16,7 +16,7 @@ The `'*'` wildcard means this handler acts as a fallback for any `meta.mode === 
 
 > **Priority rule:** if the caller also registers an explicit provider handler (e.g. `['OpenAI', 'agent']`), that handler takes precedence over the wildcard for matching variations.
 
-The handler is model-agnostic — it accepts any `BaseChatModel`. The default is `ChatOpenAI`.
+The handler is model-agnostic and accepts any `BaseChatModel`. Without one, `resolveBaseModel` in `src/handler.ts` builds the default from `config.provider.name` (`ChatAnthropic` for `anthropic`, `ChatBedrockConverse` for `bedrock`, `ChatGoogleGenerativeAI` for `gemini`, and `ChatOpenAI` for any other name, including an empty one). `toLangGraph` calls the same function for each node that has no `modelFactory`, so a provider added there reaches graphs too.
 
 ---
 
@@ -36,7 +36,7 @@ The handler is model-agnostic — it accepts any `BaseChatModel`. The default is
 
 ```ts
 // Factory — accepts a BaseChatModel or `(config) => model` so flag parameters can be applied
-// unchanged after evaluation. Defaults to ChatOpenAI / ChatAnthropic constructed from the config.
+// unchanged after evaluation. Defaults to ChatAnthropic, ChatBedrockConverse, ChatGoogleGenerativeAI, or ChatOpenAI, picked by config.provider.name.
 export function createLangChainAgentsHandler(llm?: LangChainModelSource): ProviderHandler
 
 // Convenience wrapper — identical to config({ ...options, key: configKey, handler: createLangChainAgentsHandler() }).invoke(userInput, context)
@@ -46,6 +46,7 @@ export const langchainAgents: (configKey: string, userInput: string, context: LD
 export function langchainGraph(key: string, options: Omit<GraphOptions, 'handlers'>, llm?: BaseChatModel): { invoke(input, context, variables?): Promise<ProviderGraphResponse> }
 
 // Native graph adapter — builds a LangGraph state machine from a resolved GraphDefinition
+// Each node's default model comes from resolveBaseModel(node.config), as in the handler.
 export function toLangGraph(def: Promise<GraphDefinition>, opts?: object): { invoke(input?, variables?): Promise<ProviderGraphResponse> }
 ```
 
@@ -204,6 +205,7 @@ Span names and attributes are described in [Implementation Details → Telemetry
 | `langchain` | `createAgent` from `langchain` (high-level agent harness) |
 | `@langchain/langgraph` | `StateGraph`, `ToolNode`, `toolsCondition` (used in `toLangGraph`) |
 | `@langchain/openai` | `ChatOpenAI` (default model) |
+| `@langchain/anthropic`, `@langchain/aws`, `@langchain/google-genai` | Optional peers, loaded by dynamic import for `provider.name` `anthropic`, `bedrock`, and `gemini` |
 | `@launchdarkly/ai-server` | `AiConfigRep`, `Tool`, `ProviderHandler`, `model`, `parseTemplate` |
 | `@opentelemetry/api` | `SpanStatusCode`, `trace.getTracer().startActiveSpan()` for span creation |
 

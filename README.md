@@ -26,7 +26,7 @@ That call is the whole integration. Everything it does is configured in LaunchDa
 - Run agents and multi-step graphs, where each step can use a different provider
 - Score output quality with judges, including scoring that stays off the request path
 - See cost, latency, token usage, errors, and full conversations with no instrumentation code
-- Keep the providers and frameworks you already run: OpenAI, Anthropic, LangChain, Vercel AI SDK, LiteLLM, or your own handler
+- Keep the providers and frameworks you already run: OpenAI, Anthropic, Amazon Bedrock, LangChain, Vercel AI SDK, LiteLLM, or your own handler
 
 - [What you get](#what-you-get)
 - [How It Works](#how-it-works)
@@ -89,6 +89,8 @@ Tier 0 — Core Client           (@launchdarkly/ai-server)
 | `[@launchdarkly/ai-openai-agents](packages/openai-agents/README.md)`           | OpenAI    | `agent`    | OpenAI Agents SDK — fully managed agentic loop        |
 | `[@launchdarkly/ai-claude-messages](packages/claude-messages/README.md)`       | Anthropic | `messages` | Anthropic Messages API with manual tool-use loop      |
 | `[@launchdarkly/ai-claude-agents](packages/claude-agents/README.md)`           | Anthropic | `agent`    | Claude Agent SDK — agentic loop with MCP tool support |
+| `[@launchdarkly/ai-bedrock-messages](packages/bedrock-messages/README.md)`     | Bedrock   | `messages` | Bedrock Converse API with manual tool-use loop        |
+| `[@launchdarkly/ai-bedrock-agents](packages/bedrock-agents/README.md)`         | Bedrock   | `agent`    | Strands Agents SDK on Amazon Bedrock                  |
 | `[@launchdarkly/ai-langchain-messages](packages/langchain-messages/README.md)` | `*` (any) | `messages` | Any `BaseChatModel` via LangChain `bindTools` loop    |
 | `[@launchdarkly/ai-langchain-agents](packages/langchain-agents/README.md)`     | `*` (any) | `agent`    | LangGraph `createReactAgent` — managed ReAct loop     |
 | `[@launchdarkly/ai-vercel-messages](packages/vercel-messages/README.md)`       | `*` (any) | `messages` | AI SDK 7 `generateText` / `streamText` / `experimental_evaluate` via AI Gateway |
@@ -204,6 +206,8 @@ console.log(result.response);
 | `openaiAgents`      | `@launchdarkly/ai-openai-agents`      | `@openai/agents`                 | OpenAI Agents SDK            |
 | `claudeMessages`    | `@launchdarkly/ai-claude-messages`    | `@anthropic-ai/sdk`              | Anthropic Messages API       |
 | `claudeAgents`      | `@launchdarkly/ai-claude-agents`      | `@anthropic-ai/claude-agent-sdk` | Claude Agent SDK (MCP)       |
+| `bedrockMessages`   | `@launchdarkly/ai-bedrock-messages`   | `@aws-sdk/client-bedrock-runtime` | Bedrock Converse API        |
+| `bedrockAgents`     | `@launchdarkly/ai-bedrock-agents`     | `@strands-agents/sdk`            | Strands Agents SDK          |
 | `langchainMessages` | `@launchdarkly/ai-langchain-messages` | `@langchain/core`                | LangChain `bindTools` loop   |
 | `langchainAgents`   | `@launchdarkly/ai-langchain-agents`   | `@langchain/langgraph`           | LangGraph `createReactAgent` |
 | `vercelMessages`    | `@launchdarkly/ai-vercel-messages`    | `ai`                             | `generateText` / `streamText` / `experimental_evaluate` |
@@ -416,6 +420,8 @@ const result = await toLangGraph(
   }
 ).invoke('I was double charged');
 ```
+
+Without a `modelFactory`, each node gets the model that `createLangChainAgentsHandler()` would build for its config, picked by `provider.name` with the same parameter mapping: `ChatAnthropic` for `anthropic`, `ChatBedrockConverse` for `bedrock`, `ChatGoogleGenerativeAI` for `gemini`, and `ChatOpenAI` for any other name, including an empty one.
 
 ##### `toClaudeAgents` — Claude Agent SDK
 
@@ -710,6 +716,8 @@ js-ai-sdk/
 │   ├── ai-node/         # @launchdarkly/ai-node         — Node.js convenience wrapper (bundles node-server-sdk)
 │   ├── claude-agents/   # @launchdarkly/ai-claude-agents
 │   ├── claude-messages/ # @launchdarkly/ai-claude-messages
+│   ├── bedrock-agents/   # @launchdarkly/ai-bedrock-agents
+│   ├── bedrock-messages/ # @launchdarkly/ai-bedrock-messages
 │   ├── openai-agents/   # @launchdarkly/ai-openai-agents
 │   ├── openai-messages/ # @launchdarkly/ai-openai-messages
 │   ├── langchain-agents/   # @launchdarkly/ai-langchain-agents

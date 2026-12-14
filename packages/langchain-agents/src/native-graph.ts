@@ -3,7 +3,6 @@ import { AIMessage, type BaseMessage, HumanMessage, SystemMessage, ToolMessage }
 import { tool } from '@langchain/core/tools';
 import { Annotation, addMessages, Command, END, START, StateGraph } from '@langchain/langgraph';
 import { ToolNode, toolsCondition } from '@langchain/langgraph/prebuilt';
-import { ChatOpenAI } from '@langchain/openai';
 import {
   composeHistory,
   type GraphDefinition,
@@ -24,8 +23,8 @@ import {
 } from '@launchdarkly/ai-server';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import { z } from 'zod';
+import { resolveBaseModel } from './handler.js';
 import { toLangChainMessages } from './messages.js';
-import { modelConstructorParameters } from './model-parameters.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
@@ -178,8 +177,14 @@ export const toLangGraph = (
   defPromise: Promise<GraphDefinition>,
   opts?: {
     toolHandlers?: Record<string, ToolHandlerFn | NativeTool>;
-    /** Factory to create the chat model for a node. Defaults to `ChatOpenAI`. */
-    modelFactory?: (node: GraphNode) => BaseChatModel;
+    /**
+     * Factory to create the chat model for a node. It may return the model or a promise of it.
+     * Defaults to the model that `createLangChainAgentsHandler()` builds for the node's config,
+     * picked by its `provider.name`: `ChatAnthropic` for `anthropic`, `ChatBedrockConverse` for
+     * `bedrock`, `ChatGoogleGenerativeAI` for `gemini`, and `ChatOpenAI` for any other name,
+     * including an empty one.
+     */
+    modelFactory?: (node: GraphNode) => BaseChatModel | Promise<BaseChatModel>;
     /** LaunchDarkly context used for tracking events. Required for LD telemetry. */
     context?: LDContext;
   },
@@ -202,13 +207,10 @@ export const toLangGraph = (
     }
 
     const toolHandlers = opts?.toolHandlers ?? {};
-    const modelFactory =
-      opts?.modelFactory ??
-      ((node) =>
-        new ChatOpenAI({
-          ...modelConstructorParameters(node.config.model.parameters, 'openai'),
-          model: node.config.model.name,
-        }));
+    // The same per-provider factory as the single-agent handler, so a node gets the model
+    // class, parameter mapping and missing-package error that a `config()` call would.
+    const modelFactory: (node: GraphNode) => BaseChatModel | Promise<BaseChatModel> =
+      opts?.modelFactory ?? ((node) => resolveBaseModel(node.config));
     const ldContext = opts?.context;
 
     return trace.getTracer('@launchdarkly/ai-langchain-agents').startActiveSpan('launchdarkly.graph', async (span) => {
@@ -231,17 +233,26 @@ export const toLangGraph = (
           const isTerminal = node.isTerminal();
           const isMultiChild = outgoing.length > 1;
 
-          const chatModel = modelFactory(node);
+          const chatModel = await modelFactory(node);
           const regularTools = buildNodeTools(node, toolHandlers);
 
           // The node's last model call sets `first` (its first hand-off call id);
           // the tools step sets `handedOff` when that call routes.
           // `callIds` holds its last model call's tool call ids; `start` is where the
           // node's current visit began.
-          const routing: { first?: string; handedOff: boolean; callIds: Set<string | undefined>; start: number } = {
+          // `runId` is the current visit's own run id: each node is its own model call and is
+          // counted as its own run, so every visit gets a fresh one instead of the graph's.
+          const routing: {
+            first?: string;
+            handedOff: boolean;
+            callIds: Set<string | undefined>;
+            start: number;
+            runId: string;
+          } = {
             handedOff: false,
             callIds: new Set(),
             start: 0,
+            runId: '',
           };
 
           // Handoff tools for each child edge — returning Command routes the graph
@@ -301,6 +312,7 @@ export const toLangGraph = (
             // anything else means the node was just entered.
             if (!(last && ToolMessage.isInstance(last) && routing.callIds.has(last.tool_call_id))) {
               routing.start = state.messages.length;
+              routing.runId = crypto.randomUUID();
             }
             const conversationMessages = [
               ...toNeutralHistory(state.messages.slice(0, routing.start)),
@@ -328,7 +340,7 @@ export const toLangGraph = (
             totalUsage.output += usage.output;
             totalUsage.total += usage.total;
 
-            trackNode(node, nodeStartTime, usage, ldContext, def, runId);
+            trackNode(node, nodeStartTime, usage, ldContext, def, routing.runId);
 
             return { messages: [result] };
           };
