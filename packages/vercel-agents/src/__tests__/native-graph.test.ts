@@ -378,6 +378,56 @@ describe('toVercelAgents', () => {
     expect(telemetryMocks.track.mock.calls.every((call) => call[1] === context)).toBe(true);
   });
 
+  it('tracks each node entry under its own run id and the graph-level events under the graph run id', async () => {
+    aiMocks.generateImplementation = async (options) => {
+      if (options.model === 'openai/root-model') {
+        await options.tools.transfer_to_leaf.execute({}, { toolCallId: 'handoff-1' });
+        return { text: 'route', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } };
+      }
+      return { text: 'done', usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 } };
+    };
+    const nodeEvent = /^\$ld:ai:(generation:|duration:total$|tokens:|tool_call)/;
+    const calls = () => telemetryMocks.track.mock.calls;
+    const runner = toVercelAgents(Promise.resolve(makeGraph() as any), { context } as any);
+    await runner.invoke('start');
+
+    const graphRunId = telemetryMocks.span.setAttribute.mock.calls.find((c) => c[0] === 'launchdarkly.run.id')?.[1];
+    expect(graphRunId).toEqual(expect.any(String));
+    const nodeCalls = calls().filter((c) => nodeEvent.test(c[0]));
+    const runIdsByNode = new Map<string, Set<string>>();
+    for (const [, , data] of nodeCalls) {
+      expect(data.graphKey).toBe('vercel-native-graph');
+      expect(data.runId).not.toBe(graphRunId);
+      runIdsByNode.set(data.configKey, (runIdsByNode.get(data.configKey) ?? new Set()).add(data.runId));
+    }
+    expect([...runIdsByNode.keys()].sort()).toEqual(['leaf', 'root']);
+    expect(runIdsByNode.get('root')?.size).toBe(1);
+    expect(runIdsByNode.get('leaf')?.size).toBe(1);
+    expect(new Set(nodeCalls.map((c) => c[2].runId)).size).toBe(2);
+
+    const graphCalls = calls().filter((c) => c[0].startsWith('$ld:ai:graph:'));
+    expect(graphCalls.map((c) => c[0])).toEqual(
+      expect.arrayContaining(['$ld:ai:graph:handoff_success', '$ld:ai:graph:invocation_success']),
+    );
+    for (const call of graphCalls) expect(call[2].runId).toBe(graphRunId);
+
+    // A second invocation mints two new node run ids and a new graph run id.
+    await runner.invoke('again');
+    const allNodeRunIds = new Set(
+      calls()
+        .filter((c) => nodeEvent.test(c[0]))
+        .map((c) => c[2].runId),
+    );
+    const allGraphRunIds = new Set(
+      calls()
+        .filter((c) => c[0].startsWith('$ld:ai:graph:'))
+        .map((c) => c[2].runId),
+    );
+    expect(allNodeRunIds.size).toBe(4);
+    expect(allGraphRunIds.size).toBe(2);
+    for (const id of allGraphRunIds) expect(allNodeRunIds.has(id)).toBe(false);
+  });
+
   it('tags the graph span with the run identity so LaunchDarkly can link the trace to the config', async () => {
     await toVercelAgents(Promise.resolve(makeGraph() as any), { context } as any).invoke('start');
     expect(telemetryMocks.span.setAttribute).toHaveBeenCalledWith('launchdarkly.operation.type', 'gen_ai');

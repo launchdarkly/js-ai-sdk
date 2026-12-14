@@ -261,6 +261,15 @@ describe('tool call I/O', () => {
     // same as a tool that never ran.
     expect(explicitNull['gen_ai.tool.call.result']).toBe('null');
   });
+
+  it('falls back to String() for a value JSON cannot encode instead of failing the span', () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    const attrs = attributesOf((span) => setToolCallContentAttributes(span, true, { arguments: cyclic, result: 10n }));
+
+    expect(attrs['gen_ai.tool.call.arguments']).toBe('[object Object]');
+    expect(attrs['gen_ai.tool.call.result']).toBe('10');
+  });
 });
 
 describe('langChainFinishReasons', () => {

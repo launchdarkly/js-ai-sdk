@@ -871,6 +871,21 @@ Tool calls made while producing the response, in order:
 
 At most 50 calls per row are listed, and each argument list or result is cut at 2000 characters. Calls past the limit still run and are counted. A `NativeTool` runs inside the provider, so it is not listed.
 
+#### Link the run to GitHub
+
+In GitHub Actions, `run()` records the repository, commit and pull request the run came from, so a run in LaunchDarkly can be traced back to the change that produced it. It reads `GITHUB_REPOSITORY`, `GITHUB_SHA`, and the pull request number from `GITHUB_REF` (`refs/pull/<n>/merge`) or from `pull_request.number` in the event payload at `GITHUB_EVENT_PATH`. A run with any of these is recorded with source `github`. Nothing else about the run changes.
+
+Pass `github` to set the fields yourself. A field set here overrides the detected value, and outside GitHub Actions only the fields set here are sent. Pass `github: false` to turn detection off and record an ordinary API run.
+
+```typescript
+await evals.run({
+  /* … */
+  github: { repository: 'acme/support-bot', commitSha: '3f2a9c1', pullRequestNumber: 42 },
+});
+```
+
+`repository` is `owner/name` (at most 200 characters), `commitSha` a lowercase hex SHA of 7 to 64 characters, and `pullRequestNumber` an integer from 1 to 2147483647. A value you pass that breaks these rules throws before any network I/O. A detected value that breaks them is dropped, so detection never fails a run.
+
 #### Results and events
 
 Each generated row sends one `$ld:ai:offline-evals:generation` event, and each `(row, criterion)` pair one `$ld:ai:offline-evals:criterion` event. Events carry the run and row identity, the output or error, usage, timings and a stable `eventId`. They do not repeat the row's input, expected output, variables or metadata, which the dataset already holds. Events are flushed in batches of at most 500 and before the run is polled. No feature flag gates them.
