@@ -80,8 +80,19 @@ type RunEntry = {
   run: Run;
   /** The transcript's size when the run started: its own entries come after it. */
   transcriptOffset: number;
+  transcriptPath: string;
+  /** The tool calls that have settled, by tool use id, for the max-turns check. */
+  settledTools: Set<string>;
+  /** Counts max-turns checks, so only the latest keeps polling. */
+  maxTurnsCheck: number;
   toolSpans: Map<string, { span: Span; settle: (outcome: { result?: unknown; error?: unknown }) => void }>;
 };
+
+/** How long the max-turns check waits for the transcript to catch up with the hooks. */
+const MAX_TURNS_POLL_MS = 2000;
+
+/** The text Claude Code writes to the transcript when the user interrupts a turn. */
+const INTERRUPT_MARKER = '[Request interrupted by user';
 
 /**
  * Resolves Claude Agent SDK `query()` options the app keeps in code against its AI Config for this
@@ -96,9 +107,15 @@ type RunEntry = {
  *
  * The copy's `hooks` gain LaunchDarkly's matchers after the code's own, which track each run (one
  * prompt to its `Stop`) as `config().invoke()` does, with the variation's judges and shadows in the
- * background. Per-turn usage and `chat` spans are read from the session transcript at `Stop`. A run
- * that ends with `StopFailure` is a failure; one that reports no end is ended as a failure when the
- * options are released, after `runTimeoutMs`, or on `shutdown()`. The original is never changed.
+ * background. Per-turn usage and `chat` spans are read from the session transcript at `Stop`. The
+ * original is never changed.
+ *
+ * A failed run is reported at once with `$ld:ai:generation:error` and an ERROR `invoke_agent` span:
+ * a `StopFailure`, typed by its error category (`rate_limit`, ...); reaching `maxTurns`
+ * (`error_max_turns`); an abort through the options' `abortController`, or an interrupt followed by
+ * another prompt on the session (`cancelled`). A run that reports nothing more is ended as
+ * `run_unfinished` when the options are released, after `runTimeoutSeconds`, on `shutdown()`, or
+ * before the process exits.
  *
  * @example
  * ```ts
@@ -159,6 +176,73 @@ function withTrackingHooks(
   const captureContent = resolution.captureContent;
   const modelName = () => copy.model ?? resolution.config?.model.name ?? '';
 
+  /**
+   * Ends a run that will get no end hook, with the turns it has in the transcript. Claude Code fires
+   * no Stop or StopFailure when a run hits `maxTurns`, is interrupted or aborted, or fails during
+   * execution, so these are reported from what the SDK can observe instead.
+   */
+  const failRun = async (sessionId: string, entry: RunEntry, error: Error, type: string) => {
+    if (runs.get(sessionId) !== entry) return;
+    runs.delete(sessionId);
+    const turns = await readTurns(entry.transcriptPath, entry.transcriptOffset);
+    emitChatSpans(entry.run, turns, modelName(), captureContent);
+    const cancelled = type === 'cancelled';
+    for (const { span, settle } of entry.toolSpans.values()) {
+      if (!cancelled) span.setAttribute('error.type', 'tool_error');
+      failSpan(span, error);
+      settle({ error });
+    }
+    entry.toolSpans.clear();
+    entry.run.fail(error, { type, cancelled });
+  };
+
+  // An abort through the app's own controller ends every open run of these options at once.
+  const signal = copy.abortController?.signal;
+  if (signal && typeof signal.addEventListener === 'function') {
+    const onAbort = () => {
+      for (const [sessionId, entry] of [...runs]) {
+        void failRun(sessionId, entry, new Error('The query was aborted.'), 'cancelled').catch(() => {});
+      }
+    };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  /**
+   * The CLI ends a run with `error_max_turns`, and no hook, once the tool calls of its
+   * `maxTurns`-th model response have all run. Checked after each tool call settles: when the
+   * transcript holds `maxTurns` responses and every tool call of the last one has settled, the run
+   * is over. The CLI writes the transcript a little behind its hooks, so the check is repeated for
+   * up to {@link MAX_TURNS_POLL_MS} while the run stays open and no tool call starts.
+   */
+  const checkMaxTurns = async (sessionId: string, entry: RunEntry) => {
+    const maxTurns = copy.maxTurns;
+    if (typeof maxTurns !== 'number' || maxTurns <= 0) return;
+    const deadline = Date.now() + MAX_TURNS_POLL_MS;
+    const check = entry.maxTurnsCheck + 1;
+    entry.maxTurnsCheck = check;
+    // Stops when the run ends, a tool call starts, or a later check takes over.
+    while (runs.get(sessionId) === entry && entry.toolSpans.size === 0 && entry.maxTurnsCheck === check) {
+      const turns = await readTurns(entry.transcriptPath, entry.transcriptOffset);
+      const toolIds = (turns.at(-1)?.content ?? [])
+        .map((block) => block as { type?: unknown; id?: unknown })
+        .filter((block) => block.type === 'tool_use' && typeof block.id === 'string')
+        .map((block) => block.id as string);
+      if (turns.length >= maxTurns && toolIds.length > 0 && toolIds.every((id) => entry.settledTools.has(id))) {
+        if (runs.get(sessionId) !== entry || entry.toolSpans.size > 0) return;
+        await failRun(
+          sessionId,
+          entry,
+          new Error(`Reached the maximum number of turns (${maxTurns}).`),
+          'error_max_turns',
+        );
+        return;
+      }
+      if (Date.now() >= deadline) return;
+      await new Promise((resolve) => setTimeout(resolve, 50).unref?.());
+    }
+  };
+
   const guarded =
     (what: string, fn: (input: HookInput) => void | Promise<void>) =>
     async (input: HookInput): Promise<{ continue: true }> => {
@@ -176,7 +260,19 @@ function withTrackingHooks(
       {
         hooks: [
           guarded('UserPromptSubmit', async (input) => {
-            if (input.hook_event_name !== 'UserPromptSubmit' || runs.has(input.session_id)) return;
+            if (input.hook_event_name !== 'UserPromptSubmit') return;
+            const previous = runs.get(input.session_id);
+            if (previous) {
+              // A new prompt on a session whose last run never reported an end: that run is over.
+              const transcript = await readFile(previous.transcriptPath, 'utf8').catch(() => '');
+              const interrupted = transcript.slice(previous.transcriptOffset).includes(INTERRUPT_MARKER);
+              await failRun(
+                input.session_id,
+                previous,
+                new Error(interrupted ? 'The run was interrupted.' : 'The run ended with no Stop or StopFailure.'),
+                interrupted ? 'cancelled' : 'run_unfinished',
+              );
+            }
             const transcriptOffset = await stat(input.transcript_path).then(
               (s) => s.size,
               () => 0,
@@ -185,7 +281,14 @@ function withTrackingHooks(
               userInput: input.prompt,
               systemInstructions: typeof copy.systemPrompt === 'string' ? copy.systemPrompt : undefined,
             });
-            const entry: RunEntry = { run, transcriptOffset, toolSpans: new Map() };
+            const entry: RunEntry = {
+              run,
+              transcriptOffset,
+              transcriptPath: input.transcript_path,
+              settledTools: new Set(),
+              maxTurnsCheck: 0,
+              toolSpans: new Map(),
+            };
             run.onUnfinished((error) => {
               runs.delete(input.session_id);
               for (const { span } of entry.toolSpans.values()) failSpan(span, error);
@@ -232,6 +335,8 @@ function withTrackingHooks(
             open.span.setStatus({ code: SpanStatusCode.OK });
             open.span.end();
             open.settle({ result: input.tool_response });
+            entry.settledTools.add(input.tool_use_id);
+            void checkMaxTurns(input.session_id, entry).catch(() => {});
           }),
         ],
       },
@@ -246,8 +351,11 @@ function withTrackingHooks(
             if (!entry || !open) return;
             entry.toolSpans.delete(input.tool_use_id);
             entry.run.touch();
+            open.span.setAttribute('error.type', 'tool_error');
             failSpan(open.span, input.error);
             open.settle({ error: input.error });
+            entry.settledTools.add(input.tool_use_id);
+            void checkMaxTurns(input.session_id, entry).catch(() => {});
           }),
         ],
       },
@@ -277,9 +385,14 @@ function withTrackingHooks(
             runs.delete(input.session_id);
             const turns = await readTurns(input.transcript_path, entry.transcriptOffset);
             emitChatSpans(entry.run, turns, modelName(), captureContent);
-            for (const { span } of entry.toolSpans.values()) failSpan(span, new Error(String(input.error)));
+            for (const { span } of entry.toolSpans.values()) {
+              span.setAttribute('error.type', 'tool_error');
+              failSpan(span, new Error(String(input.error)));
+            }
+            // `error` is Claude Code's API error category (`rate_limit`, `authentication_failed`, ...).
             entry.run.fail(
               new Error(input.error_details ? `${input.error}: ${input.error_details}` : String(input.error)),
+              { type: String(input.error || 'unknown') },
             );
           }),
         ],

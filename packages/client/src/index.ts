@@ -10,7 +10,7 @@ registerAiSdkPackage(LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
 export type { AiConfigRep } from './client.js';
 export { config, configInternal } from './client.js';
 export type { ResolvedSource, ResolveOptions } from './code-defined.js';
-export { resolveCodeDefinedInternal } from './code-defined.js';
+export { codeRunErrorType, markCodeRunSpanFailed, resolveCodeDefinedInternal } from './code-defined.js';
 export type { ContentCaptureOptions, SpanMessage, SpanMessagePart, ToolDefinitionInput } from './content.js';
 export {
   langChainContentText,

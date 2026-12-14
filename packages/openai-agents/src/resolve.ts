@@ -1,4 +1,5 @@
 import {
+  codeRunErrorType,
   type Message,
   type ResolveOptions,
   reportUsage,
@@ -11,7 +12,10 @@ import {
   Agent,
   type AgentConfiguration,
   type AgentInputItem,
+  type FunctionTool,
+  getCurrentSpan,
   getCurrentTrace,
+  getDefaultModelSettings,
   type Model,
   type ModelProvider,
   type RunContext,
@@ -23,6 +27,7 @@ import {
   createOpenAIAgentsHandlerInternal,
   defaultModelProvider,
   failSpan,
+  type ModelCallObserver,
   SpanningModel,
   startToolSpan,
   toolArguments,
@@ -95,22 +100,51 @@ function copyListeners(from: AnyAgent, to: AnyAgent): void {
   }
 }
 
-/** The model a copy's turns go through, wrapped so each turn is a `chat` span under its run. */
+/**
+ * The model a copy's turns go through, wrapped so each turn is a `chat` span under its run and
+ * each failed call reaches its run at once. A string model keeps the settings the Runner applies
+ * by default to a model it resolves from a name (the GPT-5 reasoning effort and `verbosity: 'low'`),
+ * unless the agent sets its own model settings.
+ */
 function wrapModel(
-  model: string | Model | undefined,
+  copy: AnyAgent,
   modelProvider: ModelProvider | undefined,
   parent: () => Context,
   captureContent: boolean,
+  observer: ModelCallObserver,
 ): Model | string | undefined {
+  const model = copy.model as string | Model | undefined;
   // No model: the Runner's own (`RunConfig.model`, or its default) applies, and wrapping would override it.
   if (model === undefined || model === Agent.DEFAULT_MODEL_PLACEHOLDER) return model;
   if (typeof model === 'string') {
     const provider = modelProvider ?? defaultModelProvider();
-    return new SpanningModel(async () => provider.getModel(model), { model: { name: model } }, parent, captureContent);
+    return new SpanningModel(async () => provider.getModel(model), { model: { name: model } }, parent, captureContent, {
+      observer,
+      modelName: model,
+      implicitSettings: () => (hasExplicitModelSettings(copy) ? undefined : getDefaultModelSettings(model)),
+    });
   }
   const name = (model as { model?: unknown; name?: unknown }).model ?? (model as { name?: unknown }).name;
-  return new SpanningModel(model, { model: { name: typeof name === 'string' ? name : '' } }, parent, captureContent);
+  return new SpanningModel(model, { model: { name: typeof name === 'string' ? name : '' } }, parent, captureContent, {
+    observer,
+  });
 }
+
+/**
+ * Whether the agent sets its own model settings, which then replace the Runner's defaults. Read
+ * through the Agents SDK's own method; an SDK without it is treated as setting them, so nothing is
+ * added.
+ */
+function hasExplicitModelSettings(agent: AnyAgent): boolean {
+  const check = (agent as unknown as { hasExplicitModelSettings?: () => boolean }).hasExplicitModelSettings;
+  return typeof check === 'function' ? check.call(agent) : true;
+}
+
+/** The text the Agents SDK's default tool error function returns in place of a tool's result. */
+const DEFAULT_TOOL_ERROR_PREFIX = 'An error occurred while running the tool. Please try again. Error: ';
+
+/** How one tool invocation went, as the copy's wrapper of the tool's `invoke` saw it. */
+type ToolOutcome = { state: 'pending' } | { state: 'ok' } | { state: 'handled' | 'thrown'; error: unknown };
 
 /**
  * Resolves an OpenAI Agents `Agent` the app keeps in code against its AI Config for this request,
@@ -125,17 +159,34 @@ function wrapModel(
  *
  * A copy tracks each run as `config().invoke()` does: one `runId`, `$ld:ai:*` events, an
  * `invoke_agent` span with `chat` and `execute_tool` children, and the variation's judges and
- * shadows in the background once the run succeeds. A run that fails reports no end to the agent, so
- * it is ended as a failure when the copy is released, after `runTimeoutMs`, or on `shutdown()`.
- * The original agent is never changed. Its listeners are copied to the returned agent.
+ * shadows in the background once the run succeeds. The original agent is never changed. Its
+ * listeners are copied to the returned agent.
  *
- * A string model is resolved through the Agents SDK's default model provider. Pass `modelProvider`
- * when the app's `Runner` uses its own.
+ * Every failure the SDK can observe ends the run at once with `$ld:ai:generation:error` and an
+ * ERROR `invoke_agent` span whose `error.type` is the error's class (`RateLimitError`,
+ * `MaxTurnsExceededError`, `OutputGuardrailTripwireTriggered`, ...) or `cancelled`: a model call
+ * the Runner will not retry, a cancellation, a tool that throws, and any error the Runner rejects
+ * the run with. A tool error the Agents SDK answers to the model marks its `execute_tool` span
+ * `tool_error` and the run goes on. A run that reports nothing more is ended as `run_unfinished`
+ * when the copy is released, after `runTimeoutSeconds`, on `shutdown()`, or before the process
+ * exits.
+ *
+ * A string model is resolved through `modelProvider`, or the Agents SDK's default model provider
+ * when it is not set. Whenever the app gives its `Runner` a `modelProvider`, it must pass the same
+ * one here.
  *
  * @example
  * ```ts
  * const agent = await resolveOpenAIAgent(supportAgent, { key: 'support-agent', context, linkedVariation: 'code' });
  * const result = await run(agent, question);
+ * ```
+ *
+ * @example
+ * With the app's own model provider, the same one on the `Runner` and here:
+ * ```ts
+ * const modelProvider = new OpenAIProvider({ baseURL, apiKey });
+ * const agent = await resolveOpenAIAgent(supportAgent, { key: 'support-agent', context, linkedVariation: 'code', modelProvider });
+ * const result = await new Runner({ modelProvider }).run(agent, question);
  * ```
  */
 // biome-ignore lint/suspicious/noExplicitAny: an Agent of any context and output type
@@ -144,7 +195,10 @@ export async function resolveOpenAIAgent<TAgent extends Agent<any, any>>(
   options: ResolveOptions & {
     /** Implementations of tools a served variation names and the code agent does not define. */
     toolHandlers?: Record<string, ToolHandlerFn>;
-    /** The model provider that resolves a string model. Defaults to the Agents SDK's default. */
+    /**
+     * The model provider that resolves a string model. Defaults to the Agents SDK's default. Must be
+     * the same provider the app gives its `Runner`, whenever it gives it one.
+     */
     modelProvider?: ModelProvider;
   },
 ): Promise<TAgent> {
@@ -189,54 +243,161 @@ export async function resolveOpenAIAgent<TAgent extends Agent<any, any>>(
 type Resolution = Awaited<ReturnType<typeof resolveCodeDefinedInternal>>;
 type Run = ReturnType<Resolution['startRun']>;
 
+/** The Agents SDK span object the Runner reports the run's failure on. */
+type AgentsSpan = { setError?: (error: { message?: unknown; data?: unknown }) => unknown };
+
 type RunEntry = {
   run: Run;
   /** The run context's usage when the run started; the run's usage is the difference at its end. */
   usageAtStart: { input: number; output: number };
   /** The Agents SDK trace the run started in, which tells concurrent runs of one copy apart. */
   agentsTrace: unknown;
+  /** The Agents SDK agent span of this entry, on which the Runner reports an unhandled run error. */
+  agentsSpan?: AgentsSpan;
+  /** Undoes the hook on `agentsSpan`. */
+  unhook?: () => void;
+  /** The last failed model call, cleared when a later call (a retry) succeeds. */
+  lastModelError?: { error: unknown; cancelled: boolean };
+  /** A more specific `error.type` the Runner reported before the run error, such as max turns. */
+  noted?: string;
   toolSpans: Map<string, { span: Span; settle: (outcome: { result?: unknown; error?: unknown }) => void }>;
+  /** Each tool call's outcome, as the copy's tool wrapper saw it, by call id. */
+  toolOutcomes: Map<string, ToolOutcome>;
 };
+
+/** The class name an `Error.prototype.toString()` text starts with (`MaxTurnsExceededError: ...`). */
+function nameInErrorText(text: string): string | undefined {
+  return /^([A-Za-z_$][\w$]*): /.exec(text)?.[1];
+}
+
+/**
+ * The error and `error.type` of a run the Runner reports failed on its agent span. The span data
+ * holds only the error's text, so a model call's own error, seen by the copy's model wrapper, is
+ * used when it is the same error. Otherwise the type is the class name in the text, which the
+ * Agents SDK's own errors (`MaxTurnsExceededError`, `ToolCallError`, guardrail tripwires) carry.
+ */
+function runErrorFromSpan(entry: RunEntry, text: string): { error: unknown; type?: string; cancelled: boolean } {
+  const model = entry.lastModelError;
+  if (model && String(model.error) === text) return { error: model.error, cancelled: model.cancelled };
+  const name = nameInErrorText(text);
+  const error = new Error(name ? text.slice(name.length + 2) : text);
+  if (name) error.name = name;
+  if (name === 'AbortError') return { error, cancelled: true };
+  if (name && name !== 'Error') return { error, type: name, cancelled: false };
+  return { error, type: entry.noted ?? (model ? codeRunErrorType(model.error) : 'Error'), cancelled: false };
+}
 
 /**
  * Tracks each run of `copy`. A run is one entry into the copy, from `agent_start` to `agent_end`
  * or a handoff away. Per-run state is keyed on the framework's run context, so concurrent runs of
  * one copy never share a `runId`.
+ *
+ * A run fails as soon as the SDK can observe it, never later through the fallback: a model call
+ * that fails and will not be retried, a cancellation, a tool that throws, and any error the Runner
+ * reports on the run's Agents SDK agent span before it rejects (max turns, guardrail tripwires,
+ * errors in the Runner's own loop). The Runner creates that span whether or not its tracing is
+ * enabled.
  */
 function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: ModelProvider | undefined): void {
   const runs = new Map<RunContext<unknown>, RunEntry>();
   const captureContent = resolution.captureContent;
 
-  /** The run a model turn belongs to: the only open one, or the one in the current Agents SDK trace. */
-  const parentFor = (): Context => {
-    const open = [...runs.values()];
-    if (open.length === 1) return open[0].run.context;
-    if (open.length > 1) {
-      let current: unknown;
-      try {
-        current = getCurrentTrace();
-      } catch {
-        current = undefined;
-      }
-      const match = open.find((entry) => current && entry.agentsTrace === current);
-      return (match ?? open[0]).run.context;
+  const currentAgentsTrace = (): unknown => {
+    try {
+      return getCurrentTrace();
+    } catch {
+      return undefined;
     }
-    return context.active();
+  };
+  const currentAgentsSpan = (): unknown => {
+    try {
+      return getCurrentSpan();
+    } catch {
+      return undefined;
+    }
   };
 
-  const wrapped = wrapModel(copy.model, modelProvider, parentFor, captureContent);
+  /**
+   * The run the current call belongs to: the only open one, or the one whose Agents SDK span or
+   * trace is current. Each `Runner.run` runs in its own copy of the Agents SDK context, so its trace
+   * object is its own, with tracing disabled too.
+   */
+  const currentEntry = (): RunEntry | undefined => {
+    const open = [...runs.values()];
+    if (open.length <= 1) return open[0];
+    const span = currentAgentsSpan();
+    const bySpan = span ? open.find((entry) => entry.agentsSpan === span) : undefined;
+    if (bySpan) return bySpan;
+    const current = currentAgentsTrace();
+    return open.find((entry) => current && entry.agentsTrace === current) ?? open[0];
+  };
+
+  const parentFor = (): Context => currentEntry()?.run.context ?? context.active();
+
+  /** Ends the entry's open tool spans: `tool_error` on a failure, no `error.type` on a cancellation. */
+  const closeToolSpans = (entry: RunEntry, error: unknown, cancelled: boolean) => {
+    for (const { span, settle } of entry.toolSpans.values()) {
+      if (cancelled) failSpan(span, error);
+      else failToolSpan(span, error);
+      settle({ error });
+    }
+    entry.toolSpans.clear();
+  };
+
+  const release = (runContext: RunContext<unknown>, entry: RunEntry) => {
+    if (runs.get(runContext) === entry) runs.delete(runContext);
+    entry.unhook?.();
+    entry.unhook = undefined;
+  };
+
+  const failRun = (
+    runContext: RunContext<unknown>,
+    entry: RunEntry,
+    error: unknown,
+    { type, cancelled = false }: { type?: string; cancelled?: boolean } = {},
+  ) => {
+    if (entry.run.ended) return;
+    release(runContext, entry);
+    const now = usageTotals(runContext.usage);
+    entry.run.setUsage({ input: now.input - entry.usageAtStart.input, output: now.output - entry.usageAtStart.output });
+    closeToolSpans(entry, error, cancelled);
+    entry.run.fail(error, { type, cancelled });
+  };
+
+  const contextOf = (entry: RunEntry): RunContext<unknown> | undefined => {
+    for (const [runContext, open] of runs) if (open === entry) return runContext;
+    return undefined;
+  };
+
+  const observer: ModelCallObserver = {
+    succeeded() {
+      const entry = currentEntry();
+      if (entry) entry.lastModelError = undefined;
+    },
+    failed(error, { cancelled, final }) {
+      const entry = currentEntry();
+      if (!entry) return;
+      entry.lastModelError = { error, cancelled };
+      const runContext = contextOf(entry);
+      // A call the Runner may retry is held: the run fails when the Runner reports it, below.
+      if (final && runContext) failRun(runContext, entry, error, { cancelled });
+    },
+  };
+
+  const wrapped = wrapModel(copy, modelProvider, parentFor, captureContent, observer);
   if (wrapped !== copy.model && wrapped !== undefined) copy.model = wrapped;
+  copy.tools = copy.tools.map((t) => (isFunctionTool(t) ? trackToolOutcome(t, runs) : t));
 
   const end = (runContext: RunContext<unknown>, outcome: { output: unknown } | 'handoff') => {
     const entry = runs.get(runContext);
     if (!entry) return;
-    runs.delete(runContext);
+    release(runContext, entry);
     const now = usageTotals(runContext.usage);
     entry.run.setUsage({
       input: now.input - entry.usageAtStart.input,
       output: now.output - entry.usageAtStart.output,
     });
-    for (const { span } of entry.toolSpans.values()) failSpan(span, new Error('the run ended before the tool did'));
+    for (const { span } of entry.toolSpans.values()) failToolSpan(span, new Error('the run ended before the tool did'));
     if (outcome === 'handoff') entry.run.succeed('', { outputKnown: false });
     else entry.run.succeed(outcome.output);
   };
@@ -252,6 +413,40 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
       }
     };
 
+  /**
+   * Listens on the entry's Agents SDK agent span for the Runner's failure report. The Runner calls
+   * `setError` with "Error in agent run" just before it rejects with an error no error handler took,
+   * and earlier with "Max turns exceeded" (which an `errorHandlers.maxTurns` may still handle).
+   */
+  const hookAgentsSpan = (runContext: RunContext<unknown>, entry: RunEntry, span: unknown) => {
+    if (!span || typeof (span as AgentsSpan).setError !== 'function') return;
+    const target = span as AgentsSpan;
+    const hadOwn = Object.hasOwn(target, 'setError');
+    const original = target.setError as NonNullable<AgentsSpan['setError']>;
+    const hooked = function (this: unknown, spanError: { message?: unknown; data?: unknown }) {
+      guard('agent span error', () => {
+        const message = String(spanError?.message ?? '');
+        if (message === 'Max turns exceeded') entry.noted = 'MaxTurnsExceededError';
+        if (message !== 'Error in agent run') return;
+        const text = String((spanError?.data as { error?: unknown } | undefined)?.error ?? '');
+        const { error, type, cancelled } = runErrorFromSpan(entry, text);
+        failRun(runContext, entry, error, { type, cancelled });
+      })();
+      return original.call(this, spanError);
+    };
+    try {
+      target.setError = hooked;
+    } catch {
+      return;
+    }
+    entry.agentsSpan = target;
+    entry.unhook = () => {
+      if (target.setError !== hooked) return;
+      if (hadOwn) target.setError = original;
+      else delete target.setError;
+    };
+  };
+
   copy.on(
     'agent_start',
     guard('agent_start', (runContext: RunContext<unknown>, _agent: unknown, turnInput?: AgentInputItem[]) => {
@@ -264,19 +459,22 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
         inputMessages: spanMessages(input),
         availableTools: copy.tools.filter(isFunctionTool).map((t) => t.name),
       });
-      let agentsTrace: unknown;
-      try {
-        agentsTrace = getCurrentTrace();
-      } catch {
-        agentsTrace = undefined;
-      }
-      const entry: RunEntry = { run, usageAtStart: usageTotals(runContext.usage), agentsTrace, toolSpans: new Map() };
+      const entry: RunEntry = {
+        run,
+        usageAtStart: usageTotals(runContext.usage),
+        agentsTrace: currentAgentsTrace(),
+        toolSpans: new Map(),
+        toolOutcomes: new Map(),
+      };
       run.onUnfinished((error) => {
-        runs.delete(runContext);
-        for (const { span } of entry.toolSpans.values()) failSpan(span, error);
+        release(runContext, entry);
+        for (const { span } of entry.toolSpans.values()) failToolSpan(span, error);
         entry.toolSpans.clear();
       });
       runs.set(runContext, entry);
+      // The Runner makes the copy's agent span current before it fires agent_start.
+      const span = currentAgentsSpan() as { spanData?: { type?: unknown; name?: unknown } } | undefined;
+      if (span?.spanData?.type === 'agent' && span.spanData.name === copy.name) hookAgentsSpan(runContext, entry, span);
     }),
   );
 
@@ -298,13 +496,33 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
 
   copy.on(
     'agent_tool_end',
-    guard('agent_tool_end', (runContext: RunContext<unknown>, _t: Tool, result: string, details: unknown) => {
+    guard('agent_tool_end', (runContext: RunContext<unknown>, t: Tool, result: string, details: unknown) => {
       const entry = runs.get(runContext);
       const id = callId(details as never);
       const open = entry?.toolSpans.get(id);
       if (!entry || !open) return;
       entry.toolSpans.delete(id);
       entry.run.touch();
+      const outcome = entry.toolOutcomes.get(id);
+      entry.toolOutcomes.delete(id);
+      // The wrapper has not settled: the Agents SDK timed the call out around it.
+      const timedOut = outcome?.state === 'pending';
+      const timeoutRaises = timedOut && (t as { timeoutBehavior?: unknown }).timeoutBehavior === 'raise_exception';
+      if (outcome?.state === 'thrown' || timeoutRaises) {
+        // The Runner rejects the run with this error (as a ToolCallError or ToolTimeoutError).
+        const error = outcome?.state === 'thrown' ? outcome.error : new Error(result);
+        failToolSpan(open.span, error);
+        open.settle({ error });
+        failRun(runContext, entry, error, { type: timeoutRaises ? 'ToolTimeoutError' : 'ToolCallError' });
+        return;
+      }
+      if (outcome?.state === 'handled' || timedOut) {
+        // The tool failed and the Agents SDK answered the model with an error message: the run goes on.
+        const error = outcome?.state === 'handled' ? outcome.error : new Error(result);
+        failToolSpan(open.span, error);
+        open.settle({ error });
+        return;
+      }
       setToolCallContentAttributes(open.span, captureContent, { result });
       open.span.setStatus({ code: SpanStatusCode.OK });
       open.span.end();
@@ -325,4 +543,42 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
   );
 
   resolution.watch(copy);
+}
+
+/** Ends a failed tool span with `error.type` `tool_error`, as every handler marks one. */
+function failToolSpan(span: Span, error: unknown): void {
+  span.setAttribute('error.type', 'tool_error');
+  failSpan(span, error);
+}
+
+/**
+ * A copy of a function tool whose `invoke` records how each call went, for its run: whether it
+ * threw (the Runner then fails the run) or returned the text the Agents SDK's default error
+ * function puts in place of a failed tool's result (the run goes on). Everything else about the
+ * tool is the code's. A custom `errorFunction`'s text cannot be told from a result.
+ */
+function trackToolOutcome(t: FunctionTool, runs: Map<RunContext<unknown>, RunEntry>): FunctionTool {
+  const invoke = t.invoke;
+  const wrapped = Object.create(Object.getPrototypeOf(t), Object.getOwnPropertyDescriptors(t)) as FunctionTool;
+  wrapped.invoke = async function (this: unknown, runContext, input, details) {
+    const entry = runs.get(runContext as RunContext<unknown>);
+    const id = (details as { toolCall?: { callId?: string } } | undefined)?.toolCall?.callId;
+    const record = (outcome: ToolOutcome) => {
+      if (entry && id) entry.toolOutcomes.set(id, outcome);
+    };
+    record({ state: 'pending' });
+    try {
+      const output = await invoke.call(this, runContext, input, details);
+      if (typeof output === 'string' && output.startsWith(DEFAULT_TOOL_ERROR_PREFIX)) {
+        record({ state: 'handled', error: new Error(output.slice(DEFAULT_TOOL_ERROR_PREFIX.length)) });
+      } else {
+        record({ state: 'ok' });
+      }
+      return output;
+    } catch (err) {
+      record({ state: 'thrown', error: err });
+      throw err;
+    }
+  } as FunctionTool['invoke'];
+  return wrapped;
 }

@@ -382,6 +382,8 @@ const ROOT_VALUES = [
   'anyMultimodal',
   'buildJudgeTasks',
   'camelizeModelParameters',
+  // Code-defined error typing for the framework packages.
+  'codeRunErrorType',
   'collapseMessagesToInstructions',
   'compose',
   'composeHistory',
@@ -410,6 +412,7 @@ const ROOT_VALUES = [
   'langChainSpanMessages',
   'langChainSpanUsage',
   'makeGraphTrackData',
+  'markCodeRunSpanFailed',
   'makeNodeTrackData',
   'makeRunTrackData',
   'normalizeModelParameters',

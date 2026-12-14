@@ -14,6 +14,7 @@ allSkills  usage=client.allSkills
 - buildJudgeTasks  usage=client.buildJudgeTasks
 - camelizeModelParameters
 - CanonicalTurn
+- codeRunErrorType  # internal: plumbing for the handler packages; moves to the internal entry point
 - collapseMessagesToInstructions
 compose
 - composeHistory
@@ -107,6 +108,7 @@ LDVariationMeta
 - makeGraphTrackData
 - makeNodeTrackData
 - makeRunTrackData
+- markCodeRunSpanFailed  # internal: plumbing for the handler packages; moves to the internal entry point
 MANIFEST_FILENAME
 MANIFEST_VERSION
 Message

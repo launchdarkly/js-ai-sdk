@@ -267,9 +267,145 @@ describe('tracking a run', () => {
     expect(roots()[0].status.code).toBe(2);
   });
 
-  it('ends a run with no end signal once, after runTimeoutMs', async () => {
+  it("types a StopFailure by Claude Code's API error category", async () => {
     await serve(variation('code'));
-    const copy = await resolveClaudeAgentOptions(codeOptions(), { ...ARGS, runTimeoutMs: 20 });
+    await oneToolRun(
+      await resolveClaudeAgentOptions(codeOptions(), { ...ARGS, runTimeoutSeconds: 600 }),
+      'StopFailure',
+    );
+    expect(roots()[0].attributes['error.type']).toBe('rate_limit');
+  });
+
+  /** A prompt and one model response that asks for a tool, which then runs. No Stop follows. */
+  async function toolTurn(options: Options, id: string, settle: 'PostToolUse' | 'PostToolUseFailure' = 'PostToolUse') {
+    assistant(
+      id,
+      'claude-haiku-4-5',
+      { input_tokens: 10, output_tokens: 2 },
+      [{ type: 'tool_use', id: `t-${id}`, name: 'Read', input: {} }],
+      '2026-01-01T00:00:01.000Z',
+    );
+    await fire(options, 'PreToolUse', { tool_name: 'Read', tool_input: {}, tool_use_id: `t-${id}` });
+    await fire(
+      options,
+      settle,
+      settle === 'PostToolUse'
+        ? { tool_name: 'Read', tool_input: {}, tool_response: 'ok', tool_use_id: `t-${id}` }
+        : { tool_name: 'Read', tool_input: {}, error: 'denied', tool_use_id: `t-${id}` },
+    );
+  }
+
+  it('ends a run at once when it reaches maxTurns, which fires no hook', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(
+      { ...codeOptions(), maxTurns: 2 },
+      { ...ARGS, runTimeoutSeconds: 600 },
+    );
+    writeFileSync(transcript, '');
+    await fire(copy, 'UserPromptSubmit', { prompt: 'hi' });
+    await toolTurn(copy, 'm1');
+    expect(names(client)).not.toContain('$ld:ai:generation:error');
+    await toolTurn(copy, 'm2', 'PostToolUseFailure');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(names(client)).toEqual([
+      '$ld:ai:tool_call',
+      '$ld:ai:tool_call',
+      '$ld:ai:duration:total',
+      '$ld:ai:generation:error',
+    ]);
+    expect(roots()[0].attributes['error.type']).toBe('error_max_turns');
+    expect(spans().filter((s) => s.name.startsWith('chat '))).toHaveLength(2);
+    const failedTool = spans().find((s) => s.name === 'execute_tool Read' && s.status.code === 2);
+    expect(failedTool?.attributes['error.type']).toBe('tool_error');
+  });
+
+  it('waits for a transcript that lags behind the hooks before ending a run at maxTurns', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(
+      { ...codeOptions(), maxTurns: 1 },
+      { ...ARGS, runTimeoutSeconds: 600 },
+    );
+    writeFileSync(transcript, '');
+    await fire(copy, 'UserPromptSubmit', { prompt: 'hi' });
+    await fire(copy, 'PreToolUse', { tool_name: 'Read', tool_input: {}, tool_use_id: 't-m1' });
+    await fire(copy, 'PostToolUse', { tool_name: 'Read', tool_input: {}, tool_response: 'ok', tool_use_id: 't-m1' });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(names(client)).not.toContain('$ld:ai:generation:error');
+    assistant(
+      'm1',
+      'claude-haiku-4-5',
+      { input_tokens: 10, output_tokens: 2 },
+      [{ type: 'tool_use', id: 't-m1', name: 'Read', input: {} }],
+      '2026-01-01T00:00:01.000Z',
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    expect(roots()[0].attributes['error.type']).toBe('error_max_turns');
+  });
+
+  it('does not end a run below maxTurns, or one whose last response asks for no tool', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(
+      { ...codeOptions(), maxTurns: 3 },
+      { ...ARGS, runTimeoutSeconds: 600 },
+    );
+    writeFileSync(transcript, '');
+    await fire(copy, 'UserPromptSubmit', { prompt: 'hi' });
+    await toolTurn(copy, 'm1');
+    await toolTurn(copy, 'm2');
+    await new Promise((r) => setTimeout(r, 120));
+    expect(names(client)).not.toContain('$ld:ai:generation:error');
+    assistant(
+      'm3',
+      'claude-haiku-4-5',
+      { input_tokens: 1, output_tokens: 1 },
+      [{ type: 'text', text: 'Done.' }],
+      '2026-01-01T00:00:03.000Z',
+    );
+    await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+    expect(names(client)).toContain('$ld:ai:generation:success');
+    expect(names(client)).not.toContain('$ld:ai:generation:error');
+  });
+
+  it('ends open runs as cancelled when the app aborts its abortController', async () => {
+    await serve(variation('code'));
+    const controller = new AbortController();
+    const copy = await resolveClaudeAgentOptions(
+      { ...codeOptions(), abortController: controller },
+      { ...ARGS, runTimeoutSeconds: 600 },
+    );
+    expect(copy.abortController).toBe(controller);
+    writeFileSync(transcript, '');
+    await fire(copy, 'UserPromptSubmit', { prompt: 'hi' });
+    await fire(copy, 'PreToolUse', { tool_name: 'Read', tool_input: {}, tool_use_id: 't1' });
+    controller.abort();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(names(client)).toEqual(['$ld:ai:tool_call', '$ld:ai:duration:total', '$ld:ai:generation:error']);
+    expect(roots()[0].attributes['error.type']).toBe('cancelled');
+    const tool = spans().find((s) => s.name === 'execute_tool Read');
+    expect(tool?.status.code).toBe(2);
+    expect(tool?.attributes['error.type']).toBeUndefined();
+  });
+
+  it.each([
+    ['an interrupted run as cancelled', true, 'cancelled'],
+    ['a run with no end signal as run_unfinished', false, 'run_unfinished'],
+  ])('ends %s when the next prompt on its session arrives', async (_, interrupted, type) => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), { ...ARGS, runTimeoutSeconds: 600 });
+    writeFileSync(transcript, '');
+    await fire(copy, 'UserPromptSubmit', { prompt: 'first' });
+    if (interrupted)
+      line({ type: 'user', message: { content: [{ type: 'text', text: '[Request interrupted by user]' }] } });
+    await fire(copy, 'UserPromptSubmit', { prompt: 'second' });
+    expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+    expect(roots()[0].attributes['error.type']).toBe(type);
+    await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Second.' });
+    expect(names(client).filter((n) => n === '$ld:ai:generation:success')).toHaveLength(1);
+  });
+
+  it('ends a run with no end signal once, after runTimeoutSeconds', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), { ...ARGS, runTimeoutSeconds: 0.02 });
     await fire(copy, 'UserPromptSubmit', { prompt: 'hi' });
     await new Promise((r) => setTimeout(r, 40));
     await fire(copy, 'Stop', { stop_hook_active: false });

@@ -129,7 +129,16 @@ for await (const message of query({ prompt, options })) { /* ... */ }
 - **Another variation served:** a copy with that variation's system prompt (appended to a `preset` system prompt instead of replacing it), model, the model parameters the handler forwards (merged over yours), and `allowedTools` filtered to the variation's tools. A provider other than Anthropic or Bedrock returns your options unchanged.
 - **Off, missing or unreachable:** your own options, untracked. The condition is logged once.
 
-Your options are never changed. The copy's `hooks` gain LaunchDarkly's matchers after yours for each event. Each run, from `UserPromptSubmit` to `Stop`, is tracked as `config().invoke()` tracks one, with the variation's judges and shadows in the background. `chat` spans and token usage are read from the session transcript (`transcript_path`) at `Stop`, which is the Claude Code CLI's own format and not a documented contract. A `StopFailure` ends the run as a failure; a run that reports no end is ended as a failure when the options are released, after `runTimeoutMs`, or on `shutdown()`. Each shadow starts its own Claude Code process.
+Your options are never changed. The copy's `hooks` gain LaunchDarkly's matchers after yours for each event. Each run, from `UserPromptSubmit` to `Stop`, is tracked as `config().invoke()` tracks one, with the variation's judges and shadows in the background. `chat` spans and token usage are read from the session transcript (`transcript_path`) at `Stop`, which is the Claude Code CLI's own format and not a documented contract. Each shadow starts its own Claude Code process.
+
+**Failures are reported as they happen.** A failed run sends `$ld:ai:generation:error` and `$ld:ai:duration:total` at once, as `config().invoke()` does, and its `invoke_agent` span ends with status ERROR and an `error.type`:
+
+- **An API error** ends the run through Claude Code's `StopFailure` hook, with its error category as `error.type`: `rate_limit`, `authentication_failed`, `overloaded`, `server_error`, and so on.
+- **Reaching `maxTurns`** ends the run as `error_max_turns` once the tool calls of the last allowed turn have run. Claude Code fires no hook for it, so the SDK reads the turn count from the transcript.
+- **An abort** through the `abortController` you pass in your options ends every open run of those options as `cancelled`. Without one, Claude Code aborts with no signal the SDK can see.
+- **An interrupted run** (`query.interrupt()`) that you follow with another prompt on the same session ends as `cancelled` when that prompt arrives.
+- **A tool call that fails** marks its `execute_tool` span ERROR with `error.type` `tool_error`; the run goes on.
+- **A run that reports nothing more**, such as an interrupt with no next prompt, ends as `run_unfinished` when the options are released, after `runTimeoutSeconds` (default 600), on `shutdown()`, or when the process is about to exit with nothing left to do.
 
 ## Agent Skills
 

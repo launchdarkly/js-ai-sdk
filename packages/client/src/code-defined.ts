@@ -13,13 +13,7 @@ import { type SpanMessage, setInputContentAttributes, setOutputContentAttributes
 import { buildJudgeTasksInternal, runJudges } from './judges.js';
 import { fetchVariation, getClient, parseVariation } from './lifecycle.js';
 import { effectiveCaptureContent, noteAiInvocation } from './sdk-options.js';
-import {
-  assertShadowTimeout,
-  DEFAULT_SHADOW_TIMEOUT_MS,
-  prepareShadowTasks,
-  type ShadowEvaluation,
-  startShadow,
-} from './shadow-requests.js';
+import { prepareShadowTasks, type ShadowEvaluation, startShadow } from './shadow-requests.js';
 import { registerShutdownHook } from './shutdown-hooks.js';
 import { makeRunTrackData } from './tracking.js';
 import { renderTrajectory, TrajectoryRecorder } from './trajectory.js';
@@ -75,20 +69,32 @@ export interface ResolveOptions {
   skipShadows?: boolean;
   /** Receives each sampled shadow with `skipShadows`. Must only enqueue it, for `runShadow`. */
   onShadowTask?: (task: ShadowTask) => void;
-  /** How long each shadow may run, in milliseconds. Default 30000. */
-  shadowTimeoutMs?: number;
+  /** How long each shadow may run, in seconds. Default 30. */
+  shadowTimeoutSeconds?: number;
   /** Capture prompt and completion content on spans. Defaults to the process setting (`configure()`). */
   captureContent?: boolean;
   /**
-   * How long a run that reported no end may stay open, in milliseconds, before it is ended as a
-   * failure (`error.type` `run_unfinished`). Default 600000.
+   * How long a run that reported no end may stay open, in seconds, before it is ended as a failure
+   * (`error.type` `run_unfinished`). Default 600. A run whose failure the SDK observes is ended at
+   * once, so this only bounds a run that stops reporting anything.
    */
-  runTimeoutMs?: number;
+  runTimeoutSeconds?: number;
 }
 
-/** @internal The default `runTimeoutMs`. */
-export const DEFAULT_RUN_TIMEOUT_MS = 600_000;
-const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+/** @internal The default `runTimeoutSeconds`. */
+export const DEFAULT_RUN_TIMEOUT_SECONDS = 600;
+/** @internal The default `shadowTimeoutSeconds`. */
+export const DEFAULT_SHADOW_TIMEOUT_SECONDS = 30;
+/** The longest timer JavaScript can set, 2^31 - 1 ms, in seconds. */
+const MAX_TIMEOUT_SECONDS = (2 ** 31 - 1) / 1000;
+
+function assertSeconds(name: string, value: number): void {
+  if (!(typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= MAX_TIMEOUT_SECONDS)) {
+    throw new RangeError(
+      `${name} must be a finite number of seconds greater than 0 and at most ${MAX_TIMEOUT_SECONDS}`,
+    );
+  }
+}
 
 type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -241,8 +247,11 @@ export type CodeRun = {
    * `outputKnown: false` the output could not be read, so the judges are skipped.
    */
   succeed(output: unknown, options?: { outputKnown?: boolean }): void;
-  /** Ends the run as a failure. */
-  fail(error: unknown): void;
+  /**
+   * Ends the run as a failure, at once. `error.type` on the root is `type` when given, `cancelled`
+   * with `cancelled: true`, and otherwise the error's class name (see {@link codeRunErrorType}).
+   */
+  fail(error: unknown, options?: { type?: string; cancelled?: boolean }): void;
 };
 
 /** What the internal entry point returns. `source` is `fallback` when nothing is tracked. */
@@ -282,11 +291,8 @@ export function assertResolveOptions(options: ResolveOptions): void {
   if (options.skipShadows && typeof options.onShadowTask !== 'function') {
     throw new TypeError('skipShadows requires onShadowTask, which receives each shadow task');
   }
-  assertShadowTimeout(options.shadowTimeoutMs ?? DEFAULT_SHADOW_TIMEOUT_MS);
-  const runTimeoutMs = options.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
-  if (!(Number.isFinite(runTimeoutMs) && runTimeoutMs > 0 && runTimeoutMs <= MAX_TIMEOUT_MS)) {
-    throw new RangeError(`runTimeoutMs must be greater than 0 and at most ${MAX_TIMEOUT_MS}`);
-  }
+  assertSeconds('shadowTimeoutSeconds', options.shadowTimeoutSeconds ?? DEFAULT_SHADOW_TIMEOUT_SECONDS);
+  assertSeconds('runTimeoutSeconds', options.runTimeoutSeconds ?? DEFAULT_RUN_TIMEOUT_SECONDS);
 }
 
 type RunState = { unfinished(): void };
@@ -298,6 +304,32 @@ registerShutdownHook('Code-defined runs', () => {
   for (const run of [...openRuns]) run.unfinished();
   background.clear();
 });
+
+/**
+ * Ends the open runs when the process is about to exit with nothing left to do, and flushes their
+ * events, so a run the app never finished is not lost. Node emits `beforeExit` only when the event
+ * loop is empty, which the unref'd run timers allow; the flush schedules new work, so the process
+ * exits once it is sent. Registered once per process, on the first run.
+ */
+function watchProcessExit(): void {
+  const g = globalThis as { process?: { once?: (event: string, listener: () => void) => unknown } };
+  // biome-ignore lint/suspicious/noExplicitAny: symbol-keyed property on globalThis has no typed accessor
+  const slot = globalThis as any;
+  const key = Symbol.for('@launchdarkly/ai-server:code-defined:beforeExit');
+  if (slot[key] || typeof g.process?.once !== 'function') return;
+  slot[key] = true;
+  const onBeforeExit = () => {
+    slot[key] = false;
+    if (openRuns.size === 0) return;
+    for (const run of [...openRuns]) run.unfinished();
+    try {
+      void Promise.resolve(getClient().flush()).catch(() => {});
+    } catch {
+      // No client: nothing to flush.
+    }
+  };
+  g.process.once('beforeExit', onBeforeExit);
+}
 
 const finalizer =
   typeof FinalizationRegistry === 'function'
@@ -332,8 +364,50 @@ function safely(what: string, fn: () => void): void {
   }
 }
 
-const errorType = (err: unknown): string =>
-  err instanceof Error ? err.name || 'Error' : typeof err === 'string' ? 'Error' : '_OTHER';
+/**
+ * The `error.type` of a failed run or model call: the error's class name. An error whose `name` is
+ * the generic `Error`, such as the OpenAI SDK's `RateLimitError`, which does not set its own name,
+ * is named by its constructor instead. A thrown value that is not an `Error` is `_OTHER`.
+ *
+ * @internal Exported for the LaunchDarkly framework packages.
+ */
+export function codeRunErrorType(err: unknown): string {
+  if (!(err instanceof Error)) return typeof err === 'string' ? 'Error' : '_OTHER';
+  if (err.name && err.name !== 'Error') return err.name;
+  const ctor = (err as { constructor?: { name?: unknown } }).constructor?.name;
+  return typeof ctor === 'string' && ctor !== '' && ctor !== 'Object' ? ctor : 'Error';
+}
+
+/**
+ * The HTTP status a provider error carries (`status` or `statusCode`, here or on its `cause`), for
+ * `http.response.status_code`. `undefined` when there is none.
+ *
+ * @internal Exported for the LaunchDarkly framework packages.
+ */
+export function codeRunErrorStatus(err: unknown, depth = 0): number | undefined {
+  if (!err || typeof err !== 'object' || depth > 3) return undefined;
+  const { status, statusCode, cause } = err as { status?: unknown; statusCode?: unknown; cause?: unknown };
+  if (typeof status === 'number' && Number.isInteger(status)) return status;
+  if (typeof statusCode === 'number' && Number.isInteger(statusCode)) return statusCode;
+  return codeRunErrorStatus(cause, depth + 1);
+}
+
+/**
+ * Marks a span as failed the way a code-defined run marks its spans: the exception, status ERROR,
+ * `error.type`, and `http.response.status_code` when the error carries one. A cancellation also
+ * sets `launchdarkly.run.cancelled`. Does not end the span.
+ *
+ * @internal Exported for the LaunchDarkly framework packages.
+ */
+export function markCodeRunSpanFailed(span: Span, error: unknown, type: string): void {
+  const exception = asError(error);
+  span.recordException(exception);
+  span.setAttribute('error.type', type);
+  const status = codeRunErrorStatus(error);
+  if (status !== undefined) span.setAttribute('http.response.status_code', status);
+  if (type === 'cancelled') span.setAttribute('launchdarkly.run.cancelled', true);
+  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+}
 
 const asError = (err: unknown): Error => (err instanceof Error ? err : new Error(String(err)));
 
@@ -517,7 +591,7 @@ function startRun(
     });
   });
 
-  const timer = setTimeout(() => state.unfinished(), options.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS);
+  const timer = setTimeout(() => state.unfinished(), (options.runTimeoutSeconds ?? DEFAULT_RUN_TIMEOUT_SECONDS) * 1000);
   (timer as { unref?: () => void }).unref?.();
 
   const finish = (): boolean => {
@@ -538,13 +612,11 @@ function startRun(
 
   const endFailed = (error: unknown, type: string, durationMs: number) => {
     track('$ld:ai:duration:total', durationMs);
+    // As config() reports a failure: no token events. The root still carries the run's usage.
     track('$ld:ai:generation:error', 1);
     safely('root span', () => {
       setUsageSpanAttributes(span, usage);
-      const exception = asError(error);
-      span.recordException(exception);
-      span.setAttribute('error.type', type);
-      span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+      markCodeRunSpanFailed(span, error, type);
       span.end();
     });
   };
@@ -559,6 +631,7 @@ function startRun(
   };
   openRuns.add(state);
   runs.add(state);
+  watchProcessExit();
 
   const afterSuccess = (output: string, outputKnown: boolean) => {
     const handlers = [...(options.handlers ?? []), ...(args.ownHandler ? [args.ownHandler] : [])];
@@ -610,7 +683,8 @@ function startRun(
         evaluation,
         { userInput, context: userContext, variables: options.variables, history },
         handlers,
-        options.shadowTimeoutMs ?? DEFAULT_SHADOW_TIMEOUT_MS,
+        // Converted to milliseconds only here, at the timer the shadow runner sets.
+        (options.shadowTimeoutSeconds ?? DEFAULT_SHADOW_TIMEOUT_SECONDS) * 1000,
       );
       for (const task of tasks) {
         if (options.skipShadows) safely('onShadowTask', () => options.onShadowTask?.(task));
@@ -686,9 +760,10 @@ function startRun(
       });
       safely('judges and shadows', () => afterSuccess(text, outputKnown));
     },
-    fail(error) {
+    fail(error, { type, cancelled = false } = {}) {
       if (!finish()) return;
-      endFailed(error, errorType(error), Date.now() - startedAt);
+      for (const cleanup of cleanups) safely('child spans', () => cleanup(asError(error)));
+      endFailed(error, type ?? (cancelled ? 'cancelled' : codeRunErrorType(error)), Date.now() - startedAt);
     },
   };
 }

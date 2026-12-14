@@ -70,6 +70,11 @@ export type CanonicalTurn = {
     content: MessageContent;
 };
 
+// Warning: (ae-internal-missing-underscore) The name "codeRunErrorType" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function codeRunErrorType(err: unknown): string;
+
 // @public
 export function collapseMessagesToInstructions(config: AiConfigRep): AiConfigRep;
 
@@ -691,6 +696,11 @@ export const MANIFEST_FILENAME = ".launchdarkly-skills.json";
 // @public
 export const MANIFEST_VERSION = 1;
 
+// Warning: (ae-internal-missing-underscore) The name "markCodeRunSpanFailed" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function markCodeRunSpanFailed(span: Span, error: unknown, type: string): void;
+
 // @public
 export type Message = {
     role: 'user' | 'assistant' | 'system';
@@ -863,8 +873,8 @@ export interface ResolveOptions {
     linkedVariation: string;
     onJudgeTask?: (task: JudgeTask) => void;
     onShadowTask?: (task: ShadowTask) => void;
-    runTimeoutMs?: number;
-    shadowTimeoutMs?: number;
+    runTimeoutSeconds?: number;
+    shadowTimeoutSeconds?: number;
     skipJudges?: boolean;
     skipShadows?: boolean;
     variables?: Record<string, unknown>;

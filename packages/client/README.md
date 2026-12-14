@@ -938,6 +938,7 @@ const completion = await resolved.track(
 - **`track(call, { input })`** runs your provider call as one run: one `runId`, the `$ld:ai:*` events `config().invoke()` sends, and an `invoke_agent` span with one `chat` child, under the span that is current. It returns the call's response unchanged, or rejects with its error. Usage and output are read from OpenAI Chat Completions and Responses, Anthropic Messages, Bedrock Converse and LangChain `AIMessage` responses. On `fallback`, `track` runs the call and records nothing. Tracking never fails the call.
 - **Judges and shadows** of the served variation run in the background once the call succeeds, after `track` has returned. They need `handlers`, and shadows need `input` too. `skipJudges` with `onJudgeTask`, and `skipShadows` with `onShadowTask`, hand you each task for `runJudge` / `runShadow` instead.
 - **Content capture** follows `captureContent`, or the process setting (`configure()`) when it is not set.
+- **Timeouts are in seconds.** `shadowTimeoutSeconds` (default 30) is how long each shadow may run. `runTimeoutSeconds` (default 600) is how long a framework run that stops reporting may stay open before it is ended as a failure; `track` reports every failure exactly, so the prompt form accepts it and ignores it. Each must be a finite number greater than 0 and at most 2147483.647, or the call rejects with a `RangeError`.
 
 ---
 

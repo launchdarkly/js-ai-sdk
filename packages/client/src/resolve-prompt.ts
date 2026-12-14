@@ -6,6 +6,8 @@
 import { context as otelContext, SpanStatusCode, trace } from '@opentelemetry/api';
 import {
   type CodeResolution,
+  codeRunErrorType,
+  markCodeRunSpanFailed,
   type ResolvedSource,
   type ResolveOptions,
   resolveCodeDefinedInternal,
@@ -175,9 +177,7 @@ async function trackCall<R>(
   } catch (err) {
     try {
       if (chat) {
-        const exception = err instanceof Error ? err : new Error(String(err));
-        chat.recordException(exception);
-        chat.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+        markCodeRunSpanFailed(chat, err, codeRunErrorType(err));
         chat.end();
       }
       run.fail(err);

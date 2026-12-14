@@ -11,7 +11,12 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 const { mockLdInit } = vi.hoisted(() => ({ mockLdInit: vi.fn() }));
 vi.mock('@launchdarkly/node-server-sdk', () => ({ init: (...args: unknown[]) => mockLdInit(...args) }));
 
-import { resetCodeDefinedForTesting, resolveCodeDefinedInternal, waitForCodeRunsForTesting } from '../code-defined.js';
+import {
+  codeRunErrorType,
+  resetCodeDefinedForTesting,
+  resolveCodeDefinedInternal,
+  waitForCodeRunsForTesting,
+} from '../code-defined.js';
 import { initClient, shutdown } from '../lifecycle.js';
 import { resolvePrompt, responseText, responseUsage } from '../resolve-prompt.js';
 import { configure } from '../sdk-options.js';
@@ -347,6 +352,25 @@ describe('ResolvedPrompt.track', () => {
     expect(root().status.code).toBe(2);
   });
 
+  it('types the failed run and its chat span by the error class and HTTP status', async () => {
+    const client = makeClient({ 'prompt-key': variation('code') });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
+    class RateLimitError extends Error {
+      status = 429;
+    }
+    await expect(
+      resolved.track(() => {
+        throw new RateLimitError('slow down');
+      }),
+    ).rejects.toThrow('slow down');
+    const chat = exporter.getFinishedSpans().find((s) => s.name.startsWith('chat'));
+    for (const span of [root(), chat]) {
+      expect(span?.attributes['error.type']).toBe('RateLimitError');
+      expect(span?.attributes['http.response.status_code']).toBe(429);
+    }
+  });
+
   it('returns the call result, and its error, when the client track throws', async () => {
     const client = makeClient({ 'prompt-key': variation('code') });
     await initClient(client);
@@ -551,21 +575,21 @@ describe('shadows on a tracked run', () => {
 });
 
 describe('the end-of-run fallback', () => {
-  const start = async (runTimeoutMs?: number) => {
+  const start = async (runTimeoutSeconds?: number) => {
     const client = makeClient({ 'prompt-key': variation('code') });
     await initClient(client);
     const resolution = await resolveCodeDefinedInternal({
-      options: { ...ARGS, runTimeoutMs },
+      options: { ...ARGS, runTimeoutSeconds },
       tracerName: 'test',
       providerName: () => 'openai',
     });
     return { client, resolution };
   };
 
-  it('ends a run that reported no end after runTimeoutMs, once, as run_unfinished', async () => {
+  it('ends a run that reported no end after runTimeoutSeconds, once, as run_unfinished', async () => {
     vi.useFakeTimers();
     try {
-      const { client, resolution } = await start(1000);
+      const { client, resolution } = await start(1);
       const run = resolution.startRun();
       const cleanup = vi.fn();
       run.onUnfinished(cleanup);
@@ -579,6 +603,58 @@ describe('the end-of-run fallback', () => {
     }
   });
 
+  it('reads runTimeoutSeconds in seconds: 0.05 ends a silent run after about 50 ms', async () => {
+    const { client, resolution } = await start(0.05);
+    resolution.startRun();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(names(client)).toEqual([]);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+    expect(root().attributes['error.type']).toBe('run_unfinished');
+  });
+
+  it('defaults runTimeoutSeconds to 600 seconds', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, resolution } = await start();
+      resolution.startRun();
+      vi.advanceTimersByTime(599_999);
+      expect(names(client)).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['runTimeoutSeconds', 0],
+    ['runTimeoutSeconds', -1],
+    ['runTimeoutSeconds', Number.NaN],
+    ['runTimeoutSeconds', Number.POSITIVE_INFINITY],
+    ['runTimeoutSeconds', 2147483.648],
+    ['shadowTimeoutSeconds', 0],
+    ['shadowTimeoutSeconds', 2147483.648],
+  ])('rejects %s %s with a RangeError', async (name, value) => {
+    await expect(
+      resolveCodeDefinedInternal({
+        options: { ...ARGS, [name]: value },
+        tracerName: 'test',
+        providerName: () => 'openai',
+      }),
+    ).rejects.toThrow(RangeError);
+  });
+
+  it('accepts the longest timer, 2147483.647 seconds', async () => {
+    await expect(
+      resolveCodeDefinedInternal({
+        options: { ...ARGS, runTimeoutSeconds: 2147483.647, shadowTimeoutSeconds: 2147483.647 },
+        tracerName: 'test',
+        providerName: () => 'openai',
+      }),
+    ).resolves.toBeDefined();
+  });
+
   it('ends an open run on shutdown(), once', async () => {
     const { client, resolution } = await start();
     resolution.startRun();
@@ -586,6 +662,34 @@ describe('the end-of-run fallback', () => {
     await shutdown();
     expect(tracked.mock.calls.filter((c) => c[0] === '$ld:ai:generation:error')).toHaveLength(1);
     expect(root().attributes['error.type']).toBe('run_unfinished');
+  });
+
+  it('ends a run as cancelled, or with a given type, at once and once', async () => {
+    const { client, resolution } = await start();
+    const cancelled = resolution.startRun();
+    cancelled.fail(new Error('aborted'), { cancelled: true });
+    cancelled.fail(new Error('again'));
+    const typed = resolution.startRun();
+    typed.fail(new Error('limit'), { type: 'error_max_turns' });
+    expect(names(client)).toEqual([
+      '$ld:ai:duration:total',
+      '$ld:ai:generation:error',
+      '$ld:ai:duration:total',
+      '$ld:ai:generation:error',
+    ]);
+    const [first, second] = exporter.getFinishedSpans().filter((s) => s.name === 'invoke_agent');
+    expect(first.attributes['error.type']).toBe('cancelled');
+    expect(first.attributes['launchdarkly.run.cancelled']).toBe(true);
+    expect(second.attributes['error.type']).toBe('error_max_turns');
+  });
+
+  it('ends open runs and flushes when the process is about to exit', async () => {
+    const { client, resolution } = await start();
+    resolution.startRun();
+    process.emit('beforeExit', 0);
+    expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+    expect(root().attributes['error.type']).toBe('run_unfinished');
+    expect(client.flush).toHaveBeenCalled();
   });
 
   it('ends an open run when the returned copy is released', async () => {
@@ -720,5 +824,19 @@ describe('ownership of the linked variation (_ldMeta.managedInCode)', () => {
     const value = variation('candidate');
     await initClient(makeClient({ 'prompt-key': { ...value, _ldMeta: { ...value._ldMeta, managedInCode: true } } }));
     expect((await resolvePrompt(CODE_PROMPT, ARGS)).source).toBe('variation');
+  });
+});
+
+describe('codeRunErrorType', () => {
+  it('names an error by its name, or by its constructor when the name is the generic Error', () => {
+    class AuthenticationError extends Error {}
+    const named = new Error('x');
+    named.name = 'AbortError';
+    expect(codeRunErrorType(new AuthenticationError('x'))).toBe('AuthenticationError');
+    expect(codeRunErrorType(named)).toBe('AbortError');
+    expect(codeRunErrorType(new TypeError('x'))).toBe('TypeError');
+    expect(codeRunErrorType(new Error('x'))).toBe('Error');
+    expect(codeRunErrorType('x')).toBe('Error');
+    expect(codeRunErrorType({ status: 500 })).toBe('_OTHER');
   });
 });

@@ -174,7 +174,10 @@ describe('resolveOpenAIAgent: what each served condition returns', () => {
     const copy = await resolveOpenAIAgent(agent, ARGS);
     expect(copy).not.toBe(agent);
     expect(copy.instructions).toBe(agent.instructions);
-    expect(copy.tools).toBe(agent.tools);
+    // Each function tool is a copy that records how its calls went; everything else is the code's.
+    expect(copy.tools.map((t) => t.name)).toEqual(agent.tools.map((t) => t.name));
+    expect(copy.tools[0]).not.toBe(agent.tools[0]);
+    expect({ ...copy.tools[0], invoke: undefined }).toEqual({ ...agent.tools[0], invoke: undefined });
     expect(copy.handoffs).toBe(agent.handoffs);
     expect(copy.name).toBe(agent.name);
     expect(copy.modelSettings).toEqual(agent.modelSettings);
@@ -369,29 +372,56 @@ describe('tracking the app runs', () => {
     expect(names(client).filter((n) => n === '$ld:ai:generation:success')).toHaveLength(2);
   });
 
-  it('ends a failed run once, after runTimeoutMs, as run_unfinished', async () => {
+  it('ends a failed model call run at once, with the error class, not through the fallback', async () => {
     await serve(variation('code'));
-    const copy = await resolveOpenAIAgent(codeAgent(), { ...ARGS, runTimeoutMs: 20 });
+    const copy = await resolveOpenAIAgent(codeAgent(), { ...ARGS, runTimeoutSeconds: 0.02 });
     script.push(() => {
       throw new Error('model down');
     });
     await expect(run(copy, 'hi')).rejects.toThrow('model down');
-    expect(names(client)).toEqual([]);
+    expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+    expect(roots()[0].attributes['error.type']).toBe('Error');
     await new Promise((r) => setTimeout(r, 40));
     expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
-    expect(roots()[0].attributes['error.type']).toBe('run_unfinished');
   });
 
-  it('ends a failed run once on shutdown()', async () => {
+  it('ends a run that stops reporting once, after runTimeoutSeconds, as run_unfinished', async () => {
     await serve(variation('code'));
-    const copy = await resolveOpenAIAgent(codeAgent(), ARGS);
-    script.push(() => {
-      throw new Error('model down');
+    const hang = tool({
+      name: 'lookup',
+      description: 'Never returns',
+      parameters: z.object({ q: z.string() }),
+      execute: () => new Promise<string>(() => {}),
     });
-    await expect(run(copy, 'hi')).rejects.toThrow('model down');
+    const agent = new Agent({ name: 'code-agent', instructions: CODE_PROMPT, model: 'gpt-4o', tools: [hang] });
+    const copy = await resolveOpenAIAgent(agent, { ...ARGS, runTimeoutSeconds: 0.02 });
+    script.push(() => call('lookup', '{"q":"x"}'));
+    void run(copy, 'hi');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(names(client)).toEqual(['$ld:ai:tool_call']);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(names(client)).toEqual(['$ld:ai:tool_call', '$ld:ai:duration:total', '$ld:ai:generation:error']);
+    expect(roots()[0].attributes['error.type']).toBe('run_unfinished');
+    expect(spans().find((s) => s.name === 'execute_tool lookup')?.attributes['error.type']).toBe('tool_error');
+  });
+
+  it('ends an open run once on shutdown()', async () => {
+    await serve(variation('code'));
+    const hang = tool({
+      name: 'lookup',
+      description: 'Never returns',
+      parameters: z.object({ q: z.string() }),
+      execute: () => new Promise<string>(() => {}),
+    });
+    const agent = new Agent({ name: 'code-agent', instructions: CODE_PROMPT, model: 'gpt-4o', tools: [hang] });
+    const copy = await resolveOpenAIAgent(agent, ARGS);
+    script.push(() => call('lookup', '{"q":"x"}'));
+    void run(copy, 'hi');
+    await new Promise((r) => setTimeout(r, 10));
     const tracked = client.track;
     await shutdown();
     expect(tracked.mock.calls.filter((c) => c[0] === '$ld:ai:generation:error')).toHaveLength(1);
+    expect(roots()[0].attributes['error.type']).toBe('run_unfinished');
   });
 
   it('hands the app the framework result, and its error, when the client track throws', async () => {
