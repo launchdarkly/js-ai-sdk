@@ -218,8 +218,10 @@ function buildTasks(
 
 /** @internal {@link runShadow} without the `$ld:ai:sdk:usage` report. */
 export async function runShadowInternal(task: ShadowTask, handlers: ProviderHandler[]): Promise<ShadowResult> {
-  let trackData = { ...task.trackData } as ShadowResult['trackData'];
+  // Everything that reads `task` is inside the try, so a null or malformed task resolves with an error.
+  let trackData = {} as ShadowResult['trackData'];
   try {
+    trackData = { ...task.trackData } as ShadowResult['trackData'];
     const { runId, ...extraTrackData } = task.trackData;
     trackData = {
       ...makeRunTrackData({ configKey: task.configKey, config: task.config, meta: task.meta }),

@@ -984,6 +984,15 @@ describe('failure edges', () => {
     expect(result.error).toBeTruthy();
   });
 
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+  ])('runShadow resolves with an error for a %s task', async (_name, task) => {
+    const result = await runShadow(task as unknown as ShadowTask, [recorder('ShadowProvider').handler]);
+    expect(result.error).toBeTruthy();
+    expect(result.usage).toEqual({ total: 0, input: 0, output: 0 });
+  });
+
   it('uses the error name when the error has no message', async () => {
     const task = await deferredTask(makeClient(variationA()));
     const result = await runShadow(task, [recorder('ShadowProvider', 'x', { error: new Error() }).handler]);
