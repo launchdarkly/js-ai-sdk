@@ -155,9 +155,9 @@ function setOpenLLMetryMessages(span: Span, prefix: string, messages: SpanMessag
  * Every provider spelling this SDK actually serves, mapped onto semconv's finish-reason vocabulary.
  *
  * The vocabulary is `stop`, `length`, `content_filter`, `tool_calls` and `error`. Anthropic,
- * OpenAI and Gemini (through the LangChain handlers) are the vendors behind these handlers, so
- * they are the only rows here. A spelling from a vendor nothing in this SDK talks to is a guess,
- * and the passthrough below is already the right answer for one.
+ * AWS Bedrock, OpenAI and Gemini (through the LangChain handlers) are the vendors behind these
+ * handlers, so they are the only rows here. A spelling from a vendor nothing in this SDK talks to
+ * is a guess, and the passthrough below is already the right answer for one.
  *
  * Keys are compared lower-cased. Not for any vendor's sake: it costs one `toLowerCase()` and means
  * a provider that shouts its enum is mapped rather than passed through as a stray value.
@@ -173,6 +173,11 @@ const SEMCONV_FINISH_REASONS: Record<string, string> = {
   max_tokens: 'length',
   tool_use: 'tool_calls',
   refusal: 'content_filter',
+  // Bedrock stop reasons as camelCased by Strands, for the `bedrock-agents` handler
+  endturn: 'stop',
+  stopsequence: 'stop',
+  maxtokens: 'length',
+  tooluse: 'tool_calls',
   // OpenAI Chat Completions `finish_reason` — mostly already the vocabulary
   stop: 'stop',
   length: 'length',
@@ -445,7 +450,15 @@ export function toolResultString(value: unknown): string {
   }
 }
 
-/** A string passes through unchanged; anything else becomes JSON. */
+/**
+ * A string passes through unchanged; anything else becomes JSON, falling back for a value JSON
+ * cannot encode (a cycle, a BigInt) rather than failing the tool span.
+ */
 function stringifyToolValue(value: unknown): string {
-  return typeof value === 'string' ? value : JSON.stringify(value ?? null);
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value ?? null);
+  } catch {
+    return String(value);
+  }
 }
