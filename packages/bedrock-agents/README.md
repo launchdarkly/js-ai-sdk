@@ -37,7 +37,7 @@ const result = await bedrockAgents('bedrock-agent-config', 'Research this topic'
 });
 ```
 
-Like `config()`, `bedrockAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutMs`. It has only this package's Bedrock agent handler, so a shadow on another provider or in messages mode is skipped. To run those shadows too, call `config()` with a handler for each.
+Like `config()`, `bedrockAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It has only this package's Bedrock agent handler, so a shadow on another provider or in messages mode is skipped. To run those shadows too, call `config()` with a handler for each.
 
 ### Graph wrapper
 

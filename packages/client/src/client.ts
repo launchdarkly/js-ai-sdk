@@ -6,7 +6,7 @@ import { resolveHandlers, resolveTools } from './registry.js';
 import { reportUsage } from './sdk-usage.js';
 import {
   assertShadowTimeout,
-  DEFAULT_SHADOW_TIMEOUT_MS,
+  DEFAULT_SHADOW_TIMEOUT_SECONDS,
   evaluateWithShadows,
   prepareShadowTasks,
   type ShadowEvaluation,
@@ -68,8 +68,8 @@ function selectHandler(
  * call {@link config}.
  */
 export const configInternal = (input: ConfigArgs) => {
-  const { skipShadows = false, shadowTimeoutMs = DEFAULT_SHADOW_TIMEOUT_MS } = input;
-  assertShadowTimeout(shadowTimeoutMs);
+  const { skipShadows = false, shadowTimeoutSeconds = DEFAULT_SHADOW_TIMEOUT_SECONDS } = input;
+  assertShadowTimeout(shadowTimeoutSeconds);
   const localHandlers = input.handler === undefined ? undefined : [input.handler].flat();
 
   /** One served call: its run, and the shadows of the variation it evaluated. */
@@ -83,7 +83,7 @@ export const configInternal = (input: ConfigArgs) => {
     const shadows = (request: ShadowRequest): ShadowTask[] => {
       if (!state.evaluation) return [];
       const handlers = resolveHandlers(input.registry, localHandlers) ?? [];
-      const tasks = prepareShadowTasks(input.key, state.evaluation, request, handlers, shadowTimeoutMs);
+      const tasks = prepareShadowTasks(input.key, state.evaluation, request, handlers, shadowTimeoutSeconds);
       if (skipShadows) return tasks;
       for (const task of tasks) startShadow(task, handlers);
       return [];

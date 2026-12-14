@@ -72,7 +72,7 @@ const result = await langchainAgents(
 );
 ```
 
-Like `config()`, `langchainAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutMs`. It has only this package's handler, which serves any provider in agent mode, so a shadow in messages mode is skipped. To run those shadows too, call `config()` with a handler for each.
+Like `config()`, `langchainAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It has only this package's handler, which serves any provider in agent mode, so a shadow in messages mode is skipped. To run those shadows too, call `config()` with a handler for each.
 
 ### Native graph adapter — `toLangGraph()`
 

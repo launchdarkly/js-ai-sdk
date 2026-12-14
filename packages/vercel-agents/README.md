@@ -27,7 +27,7 @@ const result = await vercelAgents('research-agent', 'Research feature flags', {
 });
 ```
 
-Like `config()`, `vercelAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutMs`. It has only this package's handler, which serves any provider in agent mode, so a shadow in messages mode is skipped. To run those shadows too, call `config()` with a handler for each.
+Like `config()`, `vercelAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It has only this package's handler, which serves any provider in agent mode, so a shadow in messages mode is skipped. To run those shadows too, call `config()` with a handler for each.
 
 The handler advertises `['*', 'agent']`. Register only one wildcard agent adapter at a time.
 

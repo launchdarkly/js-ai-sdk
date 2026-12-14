@@ -31,9 +31,12 @@ import { contextIdentityFromLdContext, normalizeMode, resolveOutputFormatRespons
 
 export type { ShadowResult, ShadowTask };
 
-/** @internal The default `shadowTimeoutMs`. */
-export const DEFAULT_SHADOW_TIMEOUT_MS = 30_000;
+/** @internal The default `shadowTimeoutSeconds`. */
+export const DEFAULT_SHADOW_TIMEOUT_SECONDS = 30;
+/** The longest delay a timer can hold, 2147483647 ms. */
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+/** @internal {@link MAX_TIMEOUT_MS} in seconds, the largest `shadowTimeoutSeconds`. */
+export const MAX_SHADOW_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
 const NO_USAGE: TokenUsage = { total: 0, input: 0, output: 0 };
 const AI_EVENT_PREFIX = '$ld:ai:';
 const SHADOW_EVENT_PREFIX = '$ld:ai-shadow:';
@@ -69,11 +72,32 @@ const running = new Set<Promise<ShadowResult>>();
 
 registerShutdownHook('Shadow requests', () => running.clear());
 
-/** @internal Throws a `RangeError` for a `shadowTimeoutMs` a timer cannot hold. */
-export function assertShadowTimeout(shadowTimeoutMs: number): void {
-  if (!(Number.isFinite(shadowTimeoutMs) && shadowTimeoutMs > 0 && shadowTimeoutMs <= MAX_TIMEOUT_MS)) {
-    throw new RangeError(`shadowTimeoutMs must be greater than 0 and at most ${MAX_TIMEOUT_MS}`);
+/** @internal Throws a `RangeError` for a `shadowTimeoutSeconds` a timer cannot hold. */
+export function assertShadowTimeout(shadowTimeoutSeconds: number): void {
+  if (
+    !(
+      Number.isFinite(shadowTimeoutSeconds) &&
+      shadowTimeoutSeconds > 0 &&
+      shadowTimeoutSeconds <= MAX_SHADOW_TIMEOUT_SECONDS
+    )
+  ) {
+    throw new RangeError(
+      `shadowTimeoutSeconds must be greater than 0 and at most ${MAX_SHADOW_TIMEOUT_SECONDS}, got ${shadowTimeoutSeconds}`,
+    );
   }
+}
+
+/**
+ * A task's `timeoutSeconds` as timer milliseconds. A task built by `config()` always has a valid
+ * value; one that is missing, not finite or not positive (for example a task queued by an older
+ * version, which carried `timeoutMs`) falls back to the 30 second default.
+ */
+function timerMs(timeoutSeconds: unknown): number {
+  const seconds =
+    typeof timeoutSeconds === 'number' && Number.isFinite(timeoutSeconds) && timeoutSeconds > 0
+      ? timeoutSeconds
+      : DEFAULT_SHADOW_TIMEOUT_SECONDS;
+  return Math.min(seconds * 1000, MAX_TIMEOUT_MS);
 }
 
 /**
@@ -93,10 +117,10 @@ export function prepareShadowTasks(
   evaluation: ShadowEvaluation,
   request: ShadowRequest,
   handlers: ProviderHandler[],
-  timeoutMs: number,
+  timeoutSeconds: number,
 ): ShadowTask[] {
   try {
-    return buildTasks(configKey, evaluation, request, handlers, timeoutMs);
+    return buildTasks(configKey, evaluation, request, handlers, timeoutSeconds);
   } catch (err) {
     // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction; a skipped shadow must be visible
     console.warn('[LaunchDarkly] Skipping shadow requests: they could not be prepared.', err);
@@ -161,7 +185,7 @@ function buildTasks(
   evaluation: ShadowEvaluation,
   request: ShadowRequest,
   handlers: ProviderHandler[],
-  timeoutMs: number,
+  timeoutSeconds: number,
 ): ShadowTask[] {
   const configuration = asRecord(evaluation.shadowConfiguration);
   const variations = asRecord(configuration?.variations) ?? {};
@@ -196,7 +220,7 @@ function buildTasks(
       history: request.history ? [...request.history] : undefined,
       variables: request.variables ? { ...request.variables } : undefined,
       context: structuredClone(request.context),
-      timeoutMs,
+      timeoutSeconds,
       trackData: {
         runId: evaluation.runId,
         isShadow: true,
@@ -237,7 +261,7 @@ export async function runShadowInternal(task: ShadowTask, handlers: ProviderHand
         config: task.config,
         meta: task.meta,
         userContext: task.context,
-        handler: withDeadline(handler, task.timeoutMs),
+        handler: withDeadline(handler, timerMs(task.timeoutSeconds)),
         userInput: task.userInput,
         variables: task.variables,
         history: task.history ? [...task.history] : undefined,
@@ -314,7 +338,7 @@ function errorText(err: unknown): string {
   return String(err) || 'Error';
 }
 
-/** The handler rejects with `timeout` once `timeoutMs` passes. A promise cannot be cancelled, so a late result is ignored. */
+/** The handler rejects with `timeout` once `timeoutMs` milliseconds pass. A promise cannot be cancelled, so a late result is ignored. */
 function withDeadline(handler: ProviderHandler, timeoutMs: number): ProviderHandler {
   const timed = (async (...args: Parameters<ProviderHandler>) => {
     let timer: ReturnType<typeof setTimeout> | undefined;

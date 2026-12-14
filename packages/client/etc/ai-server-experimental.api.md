@@ -19,6 +19,7 @@ export function shadowConfig(input: ShadowConfigArgs): {
 //
 // @public @deprecated (undocumented)
 export type ShadowConfigArgs = ConfigArgs & {
+    shadowTimeoutMs?: number;
     onTask?: (task: ShadowTask) => void;
 };
 
@@ -34,10 +35,10 @@ export type ShadowTask = ShadowTask_2;
 
 // Warnings were encountered during analysis:
 //
-// temp/dts/shadow-requests-deprecated.d.ts:23:5 - (ae-forgotten-export) The symbol "LDContext" needs to be exported by the entry point experimental.d.ts
-// temp/dts/shadow-requests-deprecated.d.ts:23:5 - (ae-forgotten-export) The symbol "Message" needs to be exported by the entry point experimental.d.ts
-// temp/dts/shadow-requests-deprecated.d.ts:23:5 - (ae-forgotten-export) The symbol "ProviderResponse" needs to be exported by the entry point experimental.d.ts
-// temp/dts/shadow-requests-deprecated.d.ts:24:5 - (ae-forgotten-export) The symbol "StreamEvent" needs to be exported by the entry point experimental.d.ts
+// temp/dts/shadow-requests-deprecated.d.ts:31:5 - (ae-forgotten-export) The symbol "LDContext" needs to be exported by the entry point experimental.d.ts
+// temp/dts/shadow-requests-deprecated.d.ts:31:5 - (ae-forgotten-export) The symbol "Message" needs to be exported by the entry point experimental.d.ts
+// temp/dts/shadow-requests-deprecated.d.ts:31:5 - (ae-forgotten-export) The symbol "ProviderResponse" needs to be exported by the entry point experimental.d.ts
+// temp/dts/shadow-requests-deprecated.d.ts:32:5 - (ae-forgotten-export) The symbol "StreamEvent" needs to be exported by the entry point experimental.d.ts
 
 // (No @packageDocumentation comment for this package)
 

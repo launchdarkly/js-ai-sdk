@@ -22,7 +22,7 @@ const result = await vercelMessages(key, input, context, {
 });
 ```
 
-Like `config()`, `vercelMessages` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutMs`. It has only this package's handler, which serves any provider in messages mode, so a shadow in agent mode is skipped. To run those shadows too, call `config()` with a handler for each.
+Like `config()`, `vercelMessages` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It has only this package's handler, which serves any provider in messages mode, so a shadow in agent mode is skipped. To run those shadows too, call `config()` with a handler for each.
 
 All LaunchDarkly providers are handled explicitly. Anthropic, OpenAI, Azure, Gemini, Cohere, DeepSeek, Meta, Mistral, Perplexity, and Vertex map directly. Bedrock, Cortex, Cursor, Databricks, and Fireworks AI infer the creator from a dotted id or known model family and fail locally if ambiguous. AI21 Labs and IBM Watson fail locally because Vercel's current catalog has no corresponding creator; inject a direct model for those providers.
 

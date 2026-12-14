@@ -858,8 +858,12 @@ export type ConfigArgs = {
    * each one with `runShadow(task, handlers)`, for example on a queue or a worker.
    */
   skipShadows?: boolean;
-  /** How long a shadow request may run before it is tracked as an error with `error: 'timeout'`. Default 30000. */
-  shadowTimeoutMs?: number;
+  /**
+   * How long, in seconds, a shadow request may run before it is tracked as an error with
+   * `error: 'timeout'`. Default 30. Fractions are allowed (`0.5` is 500 ms). `config()` throws a
+   * `RangeError` unless it is finite, greater than 0 and at most 2147483.647.
+   */
+  shadowTimeoutSeconds?: number;
 };
 
 /**
@@ -877,7 +881,8 @@ export type ShadowTask = {
   history: Message[] | undefined;
   variables: Record<string, unknown> | undefined;
   context: LDContext;
-  timeoutMs: number;
+  /** How long, in seconds, the shadow may run before it is tracked as a timeout. */
+  timeoutSeconds: number;
   trackData: {
     runId: string;
     isShadow: true;

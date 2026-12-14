@@ -1,7 +1,7 @@
 // ─── Shadow requests through openaiMessages ─────────────────────────────────
 //
 // `openaiMessages` goes through the same path as `config()`, so it runs the shadow requests on
-// the served rule by default and takes `skipShadows` and `shadowTimeoutMs`. It has only its own
+// the served rule by default and takes `skipShadows` and `shadowTimeoutSeconds`. It has only its own
 // handler, so only shadows on OpenAI in messages mode run; a shadow on any other provider is
 // skipped. The real OpenAI SDK runs against a stubbed `fetch`.
 
@@ -117,15 +117,15 @@ describe('openaiMessages shadow requests', () => {
 
   it('returns only the OpenAI shadow as a task with skipShadows', async () => {
     const { openaiMessages } = await import('../handler.js');
-    const response = await openaiMessages('flag', 'hello', CONTEXT, { skipShadows: true, shadowTimeoutMs: 5_000 });
+    const response = await openaiMessages('flag', 'hello', CONTEXT, { skipShadows: true, shadowTimeoutSeconds: 5 });
 
     expect(response.shadowTasks?.map((task) => task.shadowRequestId)).toEqual(['openai-shadow']);
-    expect(response.shadowTasks?.[0]?.timeoutMs).toBe(5_000);
+    expect(response.shadowTasks?.[0]?.timeoutSeconds).toBe(5);
     expect(models).toEqual(['gpt-4o']);
   });
 
-  it('rejects an invalid shadowTimeoutMs', async () => {
+  it('rejects an invalid shadowTimeoutSeconds', async () => {
     const { openaiMessages } = await import('../handler.js');
-    expect(() => openaiMessages('flag', 'hello', CONTEXT, { shadowTimeoutMs: 0 })).toThrow();
+    expect(() => openaiMessages('flag', 'hello', CONTEXT, { shadowTimeoutSeconds: 0 })).toThrow(RangeError);
   });
 });

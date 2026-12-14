@@ -25,6 +25,6 @@
 - RunSummary
 - Scorer
 - shadowConfig  # deprecated: config() runs shadow requests
-- ShadowConfigArgs  # deprecated: ConfigArgs takes skipShadows and shadowTimeoutMs
+- ShadowConfigArgs  # deprecated: ConfigArgs takes skipShadows and shadowTimeoutSeconds
 - ShadowResult  # deprecated: moved to the package root
 - ShadowTask  # deprecated: moved to the package root

@@ -212,7 +212,7 @@ function shadowTask(): ShadowTask {
     history: undefined,
     variables: undefined,
     context: ctx,
-    timeoutMs: 1000,
+    timeoutSeconds: 1,
     trackData: {
       runId: 'r',
       isShadow: true,

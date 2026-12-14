@@ -22,8 +22,16 @@ export type ShadowTask = CoreShadowTask;
 /** @deprecated Import `ShadowResult` from `@launchdarkly/ai-server`. Kept until the next major release. */
 export type ShadowResult = CoreShadowResult;
 
-/** @deprecated Use `ConfigArgs` with `config()`, which takes `shadowTimeoutMs` and `skipShadows`. Kept until the next major release. */
+/** @deprecated Use `ConfigArgs` with `config()`, which takes `shadowTimeoutSeconds` and `skipShadows`. Kept until the next major release. */
 export type ShadowConfigArgs = ConfigArgs & {
+  /**
+   * How long, in milliseconds, a shadow request may run before it is tracked as a timeout.
+   * Default 30000. Must be finite, greater than 0 and at most 2147483647.
+   *
+   * @deprecated Pass `shadowTimeoutSeconds` to `config()`. This value is divided by 1000 and
+   * passed as `shadowTimeoutSeconds`; when both are set, this one wins.
+   */
+  shadowTimeoutMs?: number;
   /**
    * Run shadows yourself: called once per sampled shadow, instead of running it in the background.
    *
@@ -39,7 +47,8 @@ export type ShadowConfigArgs = ConfigArgs & {
  * pass `skipShadows: true` and run each of the returned `shadowTasks` with `runShadow()`.
  * Kept until the next major release.
  */
-export function shadowConfig({ onTask, ...args }: ShadowConfigArgs) {
+export function shadowConfig({ onTask, shadowTimeoutMs, ...rest }: ShadowConfigArgs) {
+  const args = withTimeoutSeconds(rest, shadowTimeoutMs);
   if (!onTask) {
     return config(args);
   }
@@ -87,6 +96,21 @@ export function shadowConfig({ onTask, ...args }: ShadowConfigArgs) {
   }
 
   return { invoke, stream };
+}
+
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
+/** The deprecated `shadowTimeoutMs`, checked under its own name and passed to `config()` in seconds. */
+function withTimeoutSeconds(args: ConfigArgs, shadowTimeoutMs: number | undefined): ConfigArgs {
+  if (shadowTimeoutMs === undefined) {
+    return args;
+  }
+  if (!(Number.isFinite(shadowTimeoutMs) && shadowTimeoutMs > 0 && shadowTimeoutMs <= MAX_TIMEOUT_MS)) {
+    throw new RangeError(
+      `shadowTimeoutMs must be greater than 0 and at most ${MAX_TIMEOUT_MS}, got ${shadowTimeoutMs}`,
+    );
+  }
+  return { ...args, shadowTimeoutSeconds: shadowTimeoutMs / 1000 };
 }
 
 /**

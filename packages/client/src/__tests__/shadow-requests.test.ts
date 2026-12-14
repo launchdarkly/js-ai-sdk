@@ -187,7 +187,7 @@ async function invoke(
   opts: {
     userInput?: string;
     history?: Message[];
-    shadowTimeoutMs?: number;
+    shadowTimeoutSeconds?: number;
     onTask?: (task: ShadowTask) => void;
     a?: ReturnType<typeof recorder>;
     b?: ReturnType<typeof recorder>;
@@ -196,7 +196,7 @@ async function invoke(
   await use(client);
   const a = opts.a ?? recorder('TestProvider', 'primary answer');
   const b = opts.b ?? recorder('ShadowProvider', 'shadow answer');
-  const args = { key: 'flag', handler: [a.handler, b.handler], shadowTimeoutMs: opts.shadowTimeoutMs };
+  const args = { key: 'flag', handler: [a.handler, b.handler], shadowTimeoutSeconds: opts.shadowTimeoutSeconds };
   const response = await (opts.onTask
     ? experimental.shadowConfig({ ...args, onTask: opts.onTask })
     : config(args)
@@ -221,10 +221,10 @@ async function collect(stream: AsyncGenerator<StreamEvent>): Promise<StreamEvent
   return seen;
 }
 
-async function deferredTask(client: FakeClient, shadowTimeoutMs?: number): Promise<ShadowTask> {
+async function deferredTask(client: FakeClient, shadowTimeoutSeconds?: number): Promise<ShadowTask> {
   await use(client);
   const handler = [recorder('TestProvider', 'primary answer').handler, recorder('ShadowProvider').handler];
-  const { shadowTasks = [] } = await config({ key: 'flag', handler, shadowTimeoutMs, skipShadows: true }).invoke(
+  const { shadowTasks = [] } = await config({ key: 'flag', handler, shadowTimeoutSeconds, skipShadows: true }).invoke(
     'hi',
     CONTEXT,
     { topic: 'x' },
@@ -294,7 +294,7 @@ describe('skipShadows', () => {
     expect(response.shadowTasks?.[0]).toMatchObject({
       configKey: 'flag',
       shadowRequestId: 'shadow-1',
-      timeoutMs: 30_000,
+      timeoutSeconds: 30,
     });
     expect(b.calls).toHaveLength(0);
     expect(shadowEvents(client)).toEqual([]);
@@ -308,7 +308,7 @@ describe('skipShadows', () => {
         key: 'flag',
         handler: [recorder('TestProvider', 'primary answer').handler, b.handler],
         skipShadows: true,
-        shadowTimeoutMs: 1234,
+        shadowTimeoutSeconds: 1.234,
       }).stream('hi', CONTEXT),
     );
     await waitForShadowsForTesting();
@@ -316,7 +316,7 @@ describe('skipShadows', () => {
     expect(done?.type).toBe('done');
     const tasks = done?.type === 'done' ? (done.shadowTasks ?? []) : [];
     expect(tasks).toHaveLength(1);
-    expect(tasks[0].timeoutMs).toBe(1234);
+    expect(tasks[0].timeoutSeconds).toBe(1.234);
     expect(b.calls).toHaveLength(0);
     expect(shadowEvents(client)).toEqual([]);
   });
@@ -386,6 +386,62 @@ describe('deprecated experimental names', () => {
     expect(result.error).toBeUndefined();
     expect(b.calls).toHaveLength(1);
     expect(usageHelpers(client)).toEqual(['client.runShadow']);
+  });
+
+  it('shadowConfig takes the deprecated shadowTimeoutMs and passes it to config() in seconds', async () => {
+    await use(makeClient(variationA()));
+    const tasks: ShadowTask[] = [];
+    await experimental
+      .shadowConfig({
+        key: 'flag',
+        handler: [recorder('TestProvider').handler, recorder('ShadowProvider').handler],
+        shadowTimeoutMs: 1234,
+        onTask: (task) => tasks.push(task),
+      })
+      .invoke('hi', CONTEXT);
+    expect(tasks.map((task) => task.timeoutSeconds)).toEqual([1.234]);
+  });
+
+  it.each([
+    0,
+    -1,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    2 ** 31,
+  ])('shadowConfig rejects the deprecated shadowTimeoutMs %s under its own name', (shadowTimeoutMs) => {
+    expect(() => experimental.shadowConfig({ key: 'flag', shadowTimeoutMs })).toThrow(/^shadowTimeoutMs must be/);
+  });
+
+  it('shadowConfig with shadowTimeoutMs and config() with shadowTimeoutSeconds time out at the same instant', async () => {
+    await use(makeClient(variationA()));
+    const handler = [recorder('TestProvider').handler, recorder('ShadowProvider').handler];
+    const fromWrapper: ShadowTask[] = [];
+    await experimental
+      .shadowConfig({ key: 'flag', handler, shadowTimeoutMs: 50, onTask: (task) => fromWrapper.push(task) })
+      .invoke('hi', CONTEXT);
+    const { shadowTasks: fromConfig = [] } = await config({
+      key: 'flag',
+      handler,
+      shadowTimeoutSeconds: 0.05,
+      skipShadows: true,
+    }).invoke('hi', CONTEXT);
+    expect(fromWrapper).toHaveLength(1);
+    expect(fromConfig).toHaveLength(1);
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const settled: string[] = [];
+      const slow = () => [recorder('ShadowProvider', 'late', { sleepMs: 10_000 }).handler];
+      const wrapper = runShadow(fromWrapper[0], slow()).then((r) => settled.push(`wrapper:${r.error}`));
+      const core = runShadow(fromConfig[0], slow()).then((r) => settled.push(`config:${r.error}`));
+      await vi.advanceTimersByTimeAsync(49);
+      expect(settled).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await Promise.all([wrapper, core]);
+      expect(settled.sort()).toEqual(['config:timeout', 'wrapper:timeout']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -467,12 +523,33 @@ describe('config() with shadows', () => {
     expect(b.calls).toHaveLength(0);
   });
 
-  it.each([0, -1, Number.POSITIVE_INFINITY, Number.NaN, 2 ** 31])('rejects shadowTimeoutMs %s', (shadowTimeoutMs) => {
-    expect(() => config({ key: 'flag', shadowTimeoutMs })).toThrow(RangeError);
+  it.each([
+    0,
+    -1,
+    -0.001,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    Number.NaN,
+    2147483.648,
+  ])('rejects shadowTimeoutSeconds %s', (shadowTimeoutSeconds) => {
+    expect(() => config({ key: 'flag', shadowTimeoutSeconds })).toThrow(RangeError);
   });
 
-  it('accepts the largest shadowTimeoutMs', () => {
-    expect(() => config({ key: 'flag', shadowTimeoutMs: 2 ** 31 - 1 })).not.toThrow();
+  it('accepts the largest shadowTimeoutSeconds, and a fraction of a second', () => {
+    expect(() => config({ key: 'flag', shadowTimeoutSeconds: 2147483.647 })).not.toThrow();
+    expect(() => config({ key: 'flag', shadowTimeoutSeconds: 0.001 })).not.toThrow();
+  });
+
+  it('reads shadowTimeoutSeconds as seconds: 0.05 times out a slow handler after about 50 ms', async () => {
+    const client = makeClient(variationA());
+    const task = await deferredTask(client, 0.05);
+    expect(task.timeoutSeconds).toBe(0.05);
+    const started = performance.now();
+    const result = await runShadow(task, [recorder('ShadowProvider', 'late', { sleepMs: 1_000 }).handler]);
+    const elapsed = performance.now() - started;
+    expect(result.error).toBe('timeout');
+    expect(elapsed).toBeGreaterThanOrEqual(45);
+    expect(elapsed).toBeLessThan(500);
   });
 
   it('gives the shadow the same input and a stripped config', async () => {
@@ -505,7 +582,7 @@ describe('config() with shadows', () => {
 
   it('tracks a timeout once and ignores the late result', async () => {
     const client = makeClient(variationA());
-    await invoke(client, { shadowTimeoutMs: 20, b: recorder('ShadowProvider', 'late', { sleepMs: 100 }) });
+    await invoke(client, { shadowTimeoutSeconds: 0.02, b: recorder('ShadowProvider', 'late', { sleepMs: 100 }) });
     await new Promise((r) => setTimeout(r, 150));
     const names = shadowEvents(client).map((e) => e[0]);
     expect(count(names, '$ld:ai-shadow:generation:error')).toBe(1);
@@ -797,7 +874,7 @@ describe('deferred shadows', () => {
 
   it('runShadow returns a timeout error', async () => {
     const client = makeClient(variationA());
-    const task = await deferredTask(client, 20);
+    const task = await deferredTask(client, 0.02);
     const result = await runShadow(task, [recorder('ShadowProvider', 'late', { sleepMs: 100 }).handler]);
     await new Promise((r) => setTimeout(r, 150));
     expect(result.error).toBe('timeout');
@@ -975,6 +1052,19 @@ describe('failure edges', () => {
     expect(inSample('shadow-1', CONTEXT, 1)).toBe(true);
     expect(inSample('shadow-1', CONTEXT, 1.5)).toBe(true);
     expect(inSample('shadow-1', CONTEXT, 0.999)).toBe(false);
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['zero', 0],
+    ['negative', -1],
+    ['not finite', Number.NaN],
+  ])('runShadow falls back to 30 seconds for a %s timeoutSeconds', async (_name, timeoutSeconds) => {
+    const task = await deferredTask(makeClient(variationA()));
+    const result = await runShadow({ ...task, timeoutSeconds } as unknown as ShadowTask, [
+      recorder('ShadowProvider', 'x', { sleepMs: 20 }).handler,
+    ]);
+    expect(result.error).toBeUndefined();
   });
 
   it('runShadow resolves with an error for a malformed task', async () => {
@@ -1254,7 +1344,7 @@ describe('judges on a shadow', () => {
     await config({
       key: 'flag',
       handler: [recorder('TestProvider').handler, recorder('ShadowProvider').handler],
-      shadowTimeoutMs: 5,
+      shadowTimeoutSeconds: 0.005,
       skipShadows: true,
     })
       .invoke('question', CONTEXT)
@@ -1320,14 +1410,14 @@ describe('judges on a shadow', () => {
     error.mockRestore();
   });
 
-  it('runs the judges outside shadowTimeoutMs', async () => {
+  it('runs the judges outside shadowTimeoutSeconds', async () => {
     const tasks: ShadowTask[] = [];
     const client = judgingClient(variationA(undefined, { b: withJudge(variationB()) }));
     await use(client);
     await config({
       key: 'flag',
       handler: [recorder('TestProvider').handler, recorder('ShadowProvider').handler],
-      shadowTimeoutMs: 20,
+      shadowTimeoutSeconds: 0.02,
       skipShadows: true,
     })
       .invoke('question', CONTEXT)
@@ -1480,7 +1570,7 @@ describe('shadow event keys', () => {
     const response = await config({
       key: 'flag',
       handler: [a.handler, b.handler, judge.handler],
-      shadowTimeoutMs: outcome === 'timeout' ? 20 : undefined,
+      shadowTimeoutSeconds: outcome === 'timeout' ? 0.02 : undefined,
       skipShadows: mode === 'deferred',
     })
       .invoke('question', CONTEXT)

@@ -365,7 +365,9 @@ export {
 `config()` evaluates the served variation with its reason and keeps its `shadowConfiguration` apart.
 After the served variation succeeds, it runs each sampled shadow variation of the matched rule or
 fallthrough in the background on the same input, or, with `skipShadows: true`, returns them as
-`shadowTasks` (on the `done` event for `stream()`).
+`shadowTasks` (on the `done` event for `stream()`). `shadowTimeoutSeconds` (default 30) and a
+task's `timeoutSeconds` are in seconds; they become milliseconds only at the `setTimeout` in
+`withDeadline`. The deprecated `shadowConfig` keeps `shadowTimeoutMs` and divides it by 1000.
 A shadow's events use the `$ld:ai-shadow:*` keys instead of `$ld:ai:*` (a key already under
 `$ld:ai-shadow:` is unchanged), and they carry `isShadow: true` plus the served call's `runId`. The
 shadow variation's judges score the shadow's answer, and their scores and judge model calls are also
@@ -636,6 +638,10 @@ It is in **seconds**, defaulting to `10`. The signature is a cross-language cont
 ### 4a. Passing `debounceMs` and `timeout` in the same unit
 
 `WatchSkillsOptions` is `WriteSkillsOptions` plus two fields, so one options bag carries `debounceMs` in **milliseconds** (the TypeScript convention) beside `timeout` in **seconds** (the cross-language contract from pitfall 4). `{ debounceMs: 500, timeout: 10 }` is the sane pair; `{ debounceMs: 0.5, timeout: 10_000 }` is a 1 ms coalescing window and a nearly three-hour reconcile budget. Both are guarded for sign and finiteness, not for plausibility.
+
+### 4a2. Assuming `shadowTimeoutSeconds` is in milliseconds
+
+It is in **seconds**, defaulting to `30`, and so is `ShadowTask.timeoutSeconds`. This is the cross-language name, so `shadowTimeoutSeconds: 30000` is more than eight hours, not 30 seconds. Convert to milliseconds only at the timer. Only the deprecated experimental `shadowConfig` takes `shadowTimeoutMs`.
 
 ### 4b. Reading "no `removed` action" as "nothing is stale"
 
