@@ -182,6 +182,45 @@ describe('bedrock-messages span tree against a real tracer', () => {
       expect(tool.attributes['error.type']).toBe('tool_error');
     });
 
+    it('keeps the succeeding call OK when another call in the same run fails', async () => {
+      mockSend.mockResolvedValueOnce({
+        output: {
+          message: {
+            role: 'assistant',
+            content: [
+              { toolUse: { toolUseId: 'tu_ok', name: 'goodTool', input: { q: 1 } } },
+              { toolUse: { toolUseId: 'tu_bad', name: 'badTool', input: { q: 2 } } },
+            ],
+          },
+        },
+        stopReason: 'tool_use',
+        usage: { inputTokens: 4, outputTokens: 2, totalTokens: 6 },
+      });
+      const both = {
+        ...baseConfig,
+        tools: {
+          goodTool: { name: 'goodTool', type: 'function' as const, parameters: {} },
+          badTool: { name: 'badTool', type: 'function' as const, parameters: {} },
+        },
+      };
+      await expect(
+        createBedrockMessagesHandler({ captureContent: true })(both as never, 'q', {
+          goodTool: vi.fn().mockResolvedValue('fine'),
+          badTool: vi.fn().mockRejectedValue(new Error('tool broke')),
+        }),
+      ).rejects.toThrow('tool broke');
+
+      const byName = (n: string) => named('execute_tool').find((s) => s.name === `execute_tool ${n}`);
+      const ok = byName('goodTool');
+      const bad = byName('badTool');
+      expect(ok?.status.code).toBe(SpanStatusCode.OK);
+      expect(ok?.attributes['gen_ai.tool.call.result']).toBeDefined();
+      expect(ok?.attributes['error.type']).toBeUndefined();
+      expect(bad?.status.code).toBe(SpanStatusCode.ERROR);
+      expect(bad?.attributes['error.type']).toBe('tool_error');
+      expect(bad?.attributes['gen_ai.tool.call.result']).toBeUndefined();
+    });
+
     it('ends an aborted tool call ERROR without tool_error', async () => {
       await expect(run('badTool', new DOMException('aborted', 'AbortError'))).rejects.toThrow('aborted');
 

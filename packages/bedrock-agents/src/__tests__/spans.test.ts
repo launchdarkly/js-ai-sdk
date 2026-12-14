@@ -193,6 +193,48 @@ describe('bedrock-agents span tree against a real tracer', () => {
       expect(tool.events.map((e) => e.name)).toContain('exception');
     });
 
+    // Strands answers a tool the model asked for but that was not offered, and a hook-cancelled call,
+    // with an error result and no `event.error`.
+    const errorResultEnds = (text: string, agent?: unknown) => (fire: (type: unknown, event: unknown) => void) => {
+      fire(BeforeToolCallEvent, { toolUse });
+      fire(AfterToolCallEvent, { toolUse, agent, result: { status: 'error', content: [{ text }] } });
+    };
+
+    it('marks a Strands error result without event.error tool_error, with no result', async () => {
+      invokeScript.run = errorResultEnds("Tool 'lookup' not found in registry");
+      await expect(run()).rejects.toThrow('provider down');
+
+      const [tool] = named('execute_tool');
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
+      expect(tool.attributes['error.type']).toBe('tool_error');
+      expect(tool.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(tool.events.map((e) => e.name)).toContain('exception');
+    });
+
+    it('ends an error result from an aborted run ERROR without tool_error', async () => {
+      invokeScript.run = errorResultEnds('Tool execution cancelled', { cancelSignal: { aborted: true } });
+      await expect(run()).rejects.toThrow('provider down');
+
+      const [tool] = named('execute_tool');
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
+      expect(tool.attributes['error.type']).toBeUndefined();
+      expect(tool.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(tool.events.map((e) => e.name)).toContain('exception');
+    });
+
+    it('still ends a successful result OK with its result', async () => {
+      invokeScript.run = (fire) => {
+        fire(BeforeToolCallEvent, { toolUse });
+        fire(AfterToolCallEvent, { toolUse, result: { status: 'success', content: [{ text: 'fine' }] } });
+      };
+      await expect(run()).rejects.toThrow('provider down');
+
+      const [tool] = named('execute_tool');
+      expect(tool.status.code).toBe(SpanStatusCode.OK);
+      expect(tool.attributes['error.type']).toBeUndefined();
+      expect(tool.attributes['gen_ai.tool.call.result']).toBeDefined();
+    });
+
     it('marks a tool span still open when the run fails tool_error', async () => {
       invokeScript.run = (fire) => fire(BeforeToolCallEvent, { toolUse });
       await expect(run()).rejects.toThrow('provider down');

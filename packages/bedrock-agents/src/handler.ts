@@ -375,6 +375,13 @@ function markToolError(span: Span, error: unknown): void {
   }
 }
 
+function toolResultError(result: { content?: ReadonlyArray<unknown> }): Error {
+  const text = (result.content ?? [])
+    .map((block) => (block as { text?: unknown }).text)
+    .find((t) => typeof t === 'string');
+  return new Error(typeof text === 'string' && text ? text : 'Tool call failed');
+}
+
 function attachSpans(
   agent: Agent,
   modelId: string,
@@ -434,9 +441,13 @@ function attachSpans(
     const span = toolSpans.get(event.toolUse.toolUseId);
     if (!span) return;
     toolSpans.delete(event.toolUse.toolUseId);
-    if (event.error) {
-      markToolError(span, event.error);
-      failSpan(span, event.error);
+    // Strands reports a tool it could not run (not offered, hook-cancelled, aborted) as an error
+    // result with no `event.error`, so the result status is the failure signal too.
+    const failed = event.error ?? (event.result?.status === 'error' ? toolResultError(event.result) : undefined);
+    if (failed) {
+      // An aborted run is a cancellation, not a tool failure: the span still ends ERROR, unlabelled.
+      if (event.error || !event.agent?.cancelSignal?.aborted) markToolError(span, failed);
+      failSpan(span, failed);
       return;
     }
     setToolCallContentAttributes(span, captureContent, { result: event.result });
