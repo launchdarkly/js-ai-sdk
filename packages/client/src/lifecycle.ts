@@ -1,5 +1,5 @@
 import { context, propagation, trace } from '@opentelemetry/api';
-import { ConversationIdSpanProcessor } from './conversation.js';
+import { ConversationIdSpanProcessor, contextManagerStoresValues } from './conversation.js';
 import {
   describeImportFailure,
   isEsmInteropError,
@@ -58,6 +58,89 @@ let ownedOtelGlobals: OtelGlobals = NO_OTEL_GLOBALS;
  */
 let telemetryTeardowns = 0;
 
+/** Where every copy of `@opentelemetry/api` 1.x in the process keeps the globals it registers. */
+const OTEL_API_REGISTRY = Symbol.for('opentelemetry.js.api.1');
+
+/** Reset by `shutdownTelemetry`, so each init/shutdown cycle can report it once. */
+let warnedAboutUnreadableOtelApi = false;
+
+/**
+ * Whether config evaluations can stop checking the OTel globals: this SDK has warned, or both the
+ * tracer provider and the context manager are registered and usable. Each global is one-shot, so
+ * neither can change until it is disabled. Reset by `shutdownTelemetry`.
+ */
+let otelApiCheckSettled = false;
+
+/** Which OTel globals this SDK's copy of `@opentelemetry/api` cannot use, and who registered them. */
+interface OtelApiSkew {
+  /** The version of the API that holds the OTel registry. */
+  version: string;
+  /** This SDK's spans are no-ops, and every `feature_flag` event on them is dropped. */
+  tracer: boolean;
+  /** `context.active()` is always the root, so nothing this SDK keeps in the context survives. */
+  context: boolean;
+}
+
+/**
+ * Which OTel globals this SDK's copy of `@opentelemetry/api` cannot use, when
+ * another copy holds the OTel registry; `undefined` when it can use them all.
+ *
+ * Every copy shares the registry, but a copy reads it only when the copy that
+ * created it is the same minor version or newer, and registers into it only
+ * when the versions match exactly. Neither refusal logs anywhere a user would
+ * see. An unreadable tracer provider drops every span and `feature_flag` event
+ * this SDK emits; a context manager it can neither read nor register leaves
+ * `context.active()` always the root, so spans stop nesting and lose the
+ * conversation ID, even while a readable provider still exports them.
+ *
+ * Only a version mismatch counts, not a global nobody registered. A registered
+ * global is unusable when this copy resolves something else in its place. With
+ * `owned` (the registrations this SDK just attempted), a refused one is unusable
+ * too when nothing held it, since only a version mismatch refuses that.
+ */
+function otelApiSkew(owned?: OtelGlobals): OtelApiSkew | undefined {
+  // biome-ignore lint/suspicious/noExplicitAny: the registry is an untyped, process-global object
+  const registry = (globalThis as any)[OTEL_API_REGISTRY];
+  if (registry?.version == null) return undefined;
+  const tracerUnusable =
+    registry.trace != null ? trace.getTracerProvider() !== registry.trace : owned !== undefined && !owned.trace;
+  const contextUnusable =
+    registry.context != null ? !owned?.context && !contextManagerStoresValues() : owned !== undefined && !owned.context;
+  return tracerUnusable || contextUnusable
+    ? { version: String(registry.version), tracer: tracerUnusable, context: contextUnusable }
+    : undefined;
+}
+
+/**
+ * Warns, once per init/shutdown cycle, when this SDK cannot use the OTel
+ * globals; see {@link otelApiSkew}. Returns what it found, so the caller can
+ * skip a warning that would misdirect.
+ */
+function warnIfOtelApiUnreadable(owned?: OtelGlobals): OtelApiSkew | undefined {
+  const skew = otelApiSkew(owned);
+  if (skew === undefined) return undefined;
+  if (!warnedAboutUnreadableOtelApi) {
+    warnedAboutUnreadableOtelApi = true;
+    const effect = skew.tracer
+      ? "and this SDK's copy of the API cannot use them, so its spans and their feature_flag events " +
+        'are dropped and AI Configs will show no traces from this process.'
+      : "and this SDK's copy of the API cannot use a context manager there. " +
+        'Its spans still reach the tracer provider, if one is registered, but the active context is ' +
+        'always empty: they do not nest under the active span or one another, and they lose the ' +
+        'conversation ID and other attributes this SDK keeps in the context.';
+    // biome-ignore lint/suspicious/noConsole: OTel reports neither refusal anywhere a user would see
+    console.warn(
+      `[LaunchDarkly] The OpenTelemetry globals were registered by @opentelemetry/api ${skew.version}, ` +
+        effect +
+        ' A copy of the API reads the globals only when they were registered by the same minor ' +
+        'version or newer, and adds its own only when the versions match exactly. Run ' +
+        '`npm ls @opentelemetry/api` to find the other copy, and make the application resolve a ' +
+        'single version.',
+    );
+  }
+  return skew;
+}
+
 const LD_OTEL_PEER_DEPS = [
   '@opentelemetry/sdk-trace-node',
   '@opentelemetry/sdk-trace-base',
@@ -112,6 +195,10 @@ async function setupTelemetry(options: InitBaseClientOptions, sdkKey: string): P
       warnEsmExternalizationOnce(moduleNameFromError(err, 'an OpenTelemetry SDK package'), err);
       return;
     }
+    // Another library's tracing is the only way this SDK's spans can leave the process, and when
+    // it is unusable, installing these packages would not help: under API 1.10 they cannot even
+    // install, since OTel SDK 2.x peers on `@opentelemetry/api <1.10.0`.
+    if (warnIfOtelApiUnreadable()) return null;
     // biome-ignore lint/suspicious/noConsole: intentional warning when optional OTel peer deps are missing
     console.warn(
       '[LaunchDarkly] Telemetry is disabled because one or more OpenTelemetry SDK ' +
@@ -172,7 +259,8 @@ async function setupTelemetry(options: InitBaseClientOptions, sdkKey: string): P
     ),
   };
   if (!owned.context) contextManager.disable();
-  if (!owned.trace) {
+  // Spans do reach that provider unless this SDK cannot read it, which the skew warning reports.
+  if (!warnIfOtelApiUnreadable(owned)?.tracer && !owned.trace) {
     // biome-ignore lint/suspicious/noConsole: OTel's own refusal goes to its diag logger, which is unset by default
     console.warn(
       '[LaunchDarkly] An OpenTelemetry tracer provider was already registered by something ' +
@@ -216,6 +304,8 @@ export async function waitForTelemetry(timeoutMs = 5000): Promise<void> {
  */
 export async function shutdownTelemetry(): Promise<void> {
   resetEsmExternalizationWarning();
+  warnedAboutUnreadableOtelApi = false;
+  otelApiCheckSettled = false;
   // Counted even with no provider yet: see `telemetryTeardowns`.
   telemetryTeardowns++;
   const provider = tracerProvider;
@@ -706,6 +796,16 @@ export async function fetchVariation(
     if (!existingClient()) throw new Error('No live LaunchDarkly client.');
   } else {
     await initClient();
+  }
+  // `setupTelemetry` can only check the globals that exist when it runs. Checked again here, ahead
+  // of the spans this evaluation leads to, so a library that registers its tracing later is
+  // reported too, until the check settles (see `otelApiCheckSettled`).
+  if (!otelApiCheckSettled) {
+    // biome-ignore lint/suspicious/noExplicitAny: the registry is an untyped, process-global object
+    const registry = (globalThis as any)[OTEL_API_REGISTRY];
+    otelApiCheckSettled =
+      warnIfOtelApiUnreadable(tracerProvider ? ownedOtelGlobals : undefined) !== undefined ||
+      (registry?.trace != null && registry?.context != null);
   }
   const client = getClient() as DetailClient;
   if (withReason && client.variationDetail) {

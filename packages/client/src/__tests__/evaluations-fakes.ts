@@ -169,6 +169,8 @@ export function makeModule(api: FakeApi, internals: Partial<EvaluationsModuleInt
     sdkKey: 'sdk-key',
     api: { apiKey: 'api-token', transport: api.transport, sleep: async () => {} },
     sleep: async () => {},
+    // Isolated from the real environment: CI itself runs in GitHub Actions.
+    env: {},
     ...internals,
   });
 }

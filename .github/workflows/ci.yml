@@ -193,6 +193,24 @@ jobs:
       - name: Run tests
         run: yarn test
 
+      # Evaluations detect GitHub Actions from GITHUB_* and stamp runs with the
+      # repository, commit and pull request. Rerun the suite with fake values, so a
+      # test that reads the real environment fails here rather than passing only on
+      # some events. GITHUB_REF is a branch, not refs/pull/N/merge, so detection
+      # falls back to the event file for the pull request number. The values are
+      # exported in the script because a step's `env:` cannot override GitHub's
+      # default variables.
+      - name: Run tests with a fake GitHub Actions environment
+        run: |
+          event_path="$RUNNER_TEMP/fake-github-event.json"
+          echo '{"pull_request":{"number":456}}' > "$event_path"
+          export GITHUB_ACTIONS=true
+          export GITHUB_REPOSITORY=fake-owner/fake-repo
+          export GITHUB_SHA=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef
+          export GITHUB_REF=refs/heads/fake-branch
+          export GITHUB_EVENT_PATH="$event_path"
+          yarn test
+
   # ─── CommonJS/Webpack integration ───────────────────────────────────────────
   # Packs the workspaces, installs the tarballs into an isolated CommonJS consumer,
   # bundles it with Webpack + webpack-node-externals, and invokes the bundle. Node 22

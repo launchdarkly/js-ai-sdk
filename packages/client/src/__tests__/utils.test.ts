@@ -6,6 +6,7 @@ import {
   camelizeModelParameters,
   createHandler,
   isFunctionTool,
+  NO_FEATURE_FLAG_EVENT_KEY,
   normalizeMode,
   normalizeModelParameters,
   numberOrZero,
@@ -533,6 +534,45 @@ describe('setLdSpanAttributes', () => {
     setLdSpanAttributes(span as any, { __ld: ldFixture });
     const eventCall = span.addEvent.mock.calls.find((c: any[]) => c[0] === 'feature_flag');
     expect(eventCall?.[1]).not.toHaveProperty('feature_flag.set.id');
+  });
+
+  it('sets launchdarkly.environment.id to the same value as feature_flag.set.id', () => {
+    const span = makeMockSpan();
+    setLdSpanAttributes(span as any, { __ld: { ...ldFixture, environmentId: 'env-123' } });
+    expect(span.setAttribute).toHaveBeenCalledWith('launchdarkly.environment.id', 'env-123');
+    expect(span.addEvent).toHaveBeenCalledWith(
+      'feature_flag',
+      expect.objectContaining({ 'feature_flag.set.id': 'env-123' }),
+    );
+  });
+
+  it('keeps launchdarkly.environment.id when the feature_flag event is left off', () => {
+    const span = makeMockSpan();
+    setLdSpanAttributes(
+      span as any,
+      {
+        __ld: { ...ldFixture, environmentId: 'env-123' },
+        [NO_FEATURE_FLAG_EVENT_KEY]: true,
+      } as Record<string, unknown>,
+    );
+    expect(span.setAttribute).toHaveBeenCalledWith('launchdarkly.environment.id', 'env-123');
+    expect(span.addEvent).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['absent', undefined, true],
+    ['empty', '', true],
+    ['absent, without the event', undefined, false],
+    ['empty, without the event', '', false],
+  ])('omits launchdarkly.environment.id and feature_flag.set.id when environmentId is %s', (_, environmentId, event) => {
+    const span = makeMockSpan();
+    const variables: Record<string | symbol, unknown> = {
+      __ld: environmentId === undefined ? ldFixture : { ...ldFixture, environmentId },
+    };
+    if (!event) variables[NO_FEATURE_FLAG_EVENT_KEY] = true;
+    expect(() => setLdSpanAttributes(span as any, variables as Record<string, unknown>)).not.toThrow();
+    expect(span.setAttribute.mock.calls.map((c: any[]) => c[0])).not.toContain('launchdarkly.environment.id');
+    for (const call of span.addEvent.mock.calls) expect(call[1]).not.toHaveProperty('feature_flag.set.id');
   });
 
   it('includes feature_flag.result.variant in the event from variationKey', () => {
