@@ -45,6 +45,8 @@ const result = await claudeMessages(
 );
 ```
 
+Like `config()`, `claudeMessages` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutMs`. It has only this package's Anthropic messages handler, so a shadow on another provider or in agent mode is skipped. To run those shadows too, call `config()` with a handler for each.
+
 ## How It Works
 
 - Uses the system prompt and conversation history defined in your LaunchDarkly flag config.

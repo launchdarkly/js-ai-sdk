@@ -71,6 +71,8 @@ claudeGraph('support-graph', { settingSources: ['user'] });
 toClaudeAgents(resolveGraph('support-graph', { context }), { context, settingSources: ['user'] });
 ```
 
+Like `config()`, `claudeAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutMs`. It has only this package's Anthropic agent handler, so a shadow on another provider or in messages mode is skipped. To run those shadows too, call `config()` with a handler for each.
+
 ### Output limit and thinking
 
 - `max_tokens` in the config's model parameters sets the output-token limit for each model request. The Agent SDK has no option for it, so the handler sets `CLAUDE_CODE_MAX_OUTPUT_TOKENS` in the environment of the Claude Code process. Without `max_tokens`, Claude Code uses its own default. A `CLAUDE_CODE_MAX_OUTPUT_TOKENS` in the `env` of a Claude Code settings file, including `~/.claude.json`, wins over `max_tokens`.

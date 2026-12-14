@@ -72,6 +72,8 @@ const result = await langchainAgents(
 );
 ```
 
+Like `config()`, `langchainAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutMs`. It has only this package's handler, which serves any provider in agent mode, so a shadow in messages mode is skipped. To run those shadows too, call `config()` with a handler for each.
+
 ### Native graph adapter — `toLangGraph()`
 
 Converts a `resolveGraph()` result into a framework-native LangGraph `StateGraph`. Pre-order traversal (root → leaves) builds a compiled `StateGraph`. Single-child edges become direct edges after a tool loop; multi-child edges use `Command`-returning handoff tools (bound with `parallel_tool_calls: false`) so the model picks exactly one target.
