@@ -45,6 +45,8 @@ const result = await openaiAgents(
 );
 ```
 
+Like `config()`, `openaiAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It has only this package's OpenAI agent handler, so a shadow on another provider or in messages mode is skipped. To run those shadows too, call `config()` with a handler for each.
+
 ### Code-defined agents — `resolveOpenAIAgent()`
 
 Keep your agent in code, link its instructions to an AI Config variation with `ldcli sync prompts link`, and pass it through `resolveOpenAIAgent` to get runtime control over it. You keep running it with your own `Runner`.

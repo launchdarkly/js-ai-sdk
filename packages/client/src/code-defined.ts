@@ -13,7 +13,13 @@ import { type SpanMessage, setInputContentAttributes, setOutputContentAttributes
 import { buildJudgeTasksInternal, runJudges } from './judges.js';
 import { fetchVariation, getClient, parseVariation } from './lifecycle.js';
 import { effectiveCaptureContent, noteAiInvocation } from './sdk-options.js';
-import { prepareShadowTasks, type ShadowEvaluation, startShadow } from './shadow-requests.js';
+import {
+  assertShadowTimeout,
+  DEFAULT_SHADOW_TIMEOUT_SECONDS,
+  prepareShadowTasks,
+  type ShadowEvaluation,
+  startShadow,
+} from './shadow-requests.js';
 import { registerShutdownHook } from './shutdown-hooks.js';
 import { makeRunTrackData } from './tracking.js';
 import { renderTrajectory, TrajectoryRecorder } from './trajectory.js';
@@ -83,8 +89,6 @@ export interface ResolveOptions {
 
 /** @internal The default `runTimeoutSeconds`. */
 export const DEFAULT_RUN_TIMEOUT_SECONDS = 600;
-/** @internal The default `shadowTimeoutSeconds`. */
-export const DEFAULT_SHADOW_TIMEOUT_SECONDS = 30;
 /** The longest timer JavaScript can set, 2^31 - 1 ms, in seconds. */
 const MAX_TIMEOUT_SECONDS = (2 ** 31 - 1) / 1000;
 
@@ -291,7 +295,7 @@ export function assertResolveOptions(options: ResolveOptions): void {
   if (options.skipShadows && typeof options.onShadowTask !== 'function') {
     throw new TypeError('skipShadows requires onShadowTask, which receives each shadow task');
   }
-  assertSeconds('shadowTimeoutSeconds', options.shadowTimeoutSeconds ?? DEFAULT_SHADOW_TIMEOUT_SECONDS);
+  assertShadowTimeout(options.shadowTimeoutSeconds ?? DEFAULT_SHADOW_TIMEOUT_SECONDS);
   assertSeconds('runTimeoutSeconds', options.runTimeoutSeconds ?? DEFAULT_RUN_TIMEOUT_SECONDS);
 }
 
@@ -683,8 +687,7 @@ function startRun(
         evaluation,
         { userInput, context: userContext, variables: options.variables, history },
         handlers,
-        // Converted to milliseconds only here, at the timer the shadow runner sets.
-        (options.shadowTimeoutSeconds ?? DEFAULT_SHADOW_TIMEOUT_SECONDS) * 1000,
+        options.shadowTimeoutSeconds ?? DEFAULT_SHADOW_TIMEOUT_SECONDS,
       );
       for (const task of tasks) {
         if (options.skipShadows) safely('onShadowTask', () => options.onShadowTask?.(task));

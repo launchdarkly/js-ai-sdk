@@ -35,6 +35,8 @@ const result = await config({
 }).invoke('Research this', { kind: 'user', key: 'user-123' });
 ```
 
+Like `config()`, `litellmAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It has only this package's handler, which serves any provider in agent mode, so a shadow in messages mode is skipped. To run those shadows too, call `config()` with a handler for each.
+
 The package exports `litellmAgents`, `litellmGraph`, and `toLiteLLMAgents`
 convenience adapters. The handler advertises `['*', 'agent']`. `baseURL` (or
 `LITELLM_BASE_URL`) is mandatory unless `client` or `clientFactory` is supplied,

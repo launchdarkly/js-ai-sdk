@@ -102,7 +102,7 @@ export type ConfigArgs = {
     registry?: RegistryInput;
     skipJudges?: boolean;
     skipShadows?: boolean;
-    shadowTimeoutMs?: number;
+    shadowTimeoutSeconds?: number;
 };
 
 // Warning: (ae-internal-missing-underscore) The name "configInternal" should be prefixed with an underscore because the declaration is marked as @internal
@@ -1028,7 +1028,7 @@ export type ShadowTask = {
     history: Message[] | undefined;
     variables: Record<string, unknown> | undefined;
     context: LDContext;
-    timeoutMs: number;
+    timeoutSeconds: number;
     trackData: {
         runId: string;
         isShadow: true;
