@@ -26,6 +26,7 @@ import { SpanStatusCode, trace } from '@opentelemetry/api';
 import { z } from 'zod';
 import { toLangChainMessages } from './messages.js';
 import { modelConstructorParameters } from './model-parameters.js';
+import { libraryToolKeys, novaToolAliases } from './tool-names.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
@@ -51,7 +52,10 @@ const contentText = (content: unknown): string =>
  * (spec §2.x.3). Human and system messages pass through. Exported for tests only; the
  * package index does not re-export it.
  */
-export const toNeutralHistory = (messages: BaseMessage[]): BaseMessage[] => {
+export const toNeutralHistory = (
+  messages: BaseMessage[],
+  toolKeysByCallId: ReadonlyMap<string, string> = new Map(),
+): BaseMessage[] => {
   const out: BaseMessage[] = [];
   let calls: { name: string; id?: string }[] = [];
   let results: ToolMessage[] = [];
@@ -63,7 +67,10 @@ export const toNeutralHistory = (messages: BaseMessage[]): BaseMessage[] => {
     };
     const lines = [...results]
       .sort((a, b) => order(a) - order(b))
-      .map((r) => `[Tool result] ${calls[order(r)]?.name ?? r.name ?? ''}: ${contentText(r.content)}`);
+      .map(
+        (r) =>
+          `[Tool result] ${toolKeysByCallId.get(r.tool_call_id) ?? calls[order(r)]?.name ?? r.name ?? ''}: ${contentText(r.content)}`,
+      );
     out.push(new HumanMessage(lines.join('\n')));
     results = [];
   };
@@ -81,7 +88,10 @@ export const toNeutralHistory = (messages: BaseMessage[]): BaseMessage[] => {
     const text = contentText(m.content);
     const lines = [
       ...(text ? [text] : []),
-      ...calls.map((c) => `[Tool call] ${c.name} ${JSON.stringify((c as { args?: unknown }).args ?? {})}`),
+      ...calls.map(
+        (c) =>
+          `[Tool call] ${toolKeysByCallId.get(c.id ?? '') ?? c.name} ${JSON.stringify((c as { args?: unknown }).args ?? {})}`,
+      ),
     ];
     if (lines.length > 0) out.push(new AIMessage(lines.join('\n')));
   }
@@ -110,7 +120,11 @@ const buildSystemPrompt = (node: GraphNode, variables: Record<string, unknown>):
   return undefined;
 };
 
-const buildNodeTools = (node: GraphNode, toolHandlers: Record<string, ToolHandlerFn | NativeTool>) => {
+const buildNodeTools = (
+  node: GraphNode,
+  toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
+  aliases: ReadonlyMap<string, string>,
+) => {
   if (!node.config.tools) return [];
   return Object.entries(node.config.tools)
     .filter(([name]) => Object.hasOwn(toolHandlers, name) && isFunctionTool(name, toolHandlers[name]))
@@ -121,7 +135,7 @@ const buildNodeTools = (node: GraphNode, toolHandlers: Record<string, ToolHandle
           return toolResultString(result);
         },
         {
-          name,
+          name: aliases.get(name) ?? name,
           description: toolConfig.description ?? '',
           // biome-ignore lint/suspicious/noExplicitAny: LangChain tool schema type does not accept Record<string, unknown>
           schema: toolConfig.parameters as any,
@@ -220,6 +234,7 @@ export const toLangGraph = (
         setLdSpanAttributes(span, { __ld: makeGraphTrackData(def.key, runId), ldContext });
 
         const path: string[] = [];
+        const toolKeysByCallId = new Map<string, string>();
         const totalUsage = { input: 0, output: 0, total: 0 };
 
         const builder = new StateGraph(StateAnnotation);
@@ -232,7 +247,12 @@ export const toLangGraph = (
           const isMultiChild = outgoing.length > 1;
 
           const chatModel = modelFactory(node);
-          const regularTools = buildNodeTools(node, toolHandlers);
+          const handoffKeys = outgoing.map((edge) => `transfer_to_${sanitizeName(edge.targetKey)}`);
+          const handoffAliases = novaToolAliases(node.config, [], handoffKeys);
+          const handoffNames = new Set(handoffKeys.map((key) => handoffAliases.get(key) ?? key));
+          const aliases = novaToolAliases(node.config, handoffNames);
+          const toolKeys = new Map([...libraryToolKeys(aliases), ...libraryToolKeys(handoffAliases)]);
+          const regularTools = buildNodeTools(node, toolHandlers, aliases);
 
           // The node's last model call sets `first` (its first hand-off call id);
           // the tools step sets `handedOff` when that call routes.
@@ -254,8 +274,10 @@ export const toLangGraph = (
           };
 
           // Handoff tools for each child edge — returning Command routes the graph
-          const handoffTools = outgoing.map((edge) =>
-            tool(
+          const handoffTools = outgoing.map((edge, index) => {
+            const key = handoffKeys[index];
+            const name = handoffAliases.get(key) ?? key;
+            return tool(
               async (_input, config): Promise<Command | string> => {
                 const toolCallId = config.toolCall?.id;
                 // Only the first hand-off in a model message routes, as in graph().
@@ -276,19 +298,19 @@ export const toLangGraph = (
                       new ToolMessage({
                         content: `Handed off to ${edge.targetKey}.`,
                         tool_call_id: toolCallId ?? '',
-                        name: `transfer_to_${targetKey}`,
+                        name,
                       }),
                     ],
                   },
                 });
               },
               {
-                name: `transfer_to_${sanitizeName(edge.targetKey)}`,
+                name,
                 description: `Transfer control to the ${edge.targetKey} agent`,
                 schema: z.object({}),
               },
-            ),
-          );
+            );
+          });
 
           const allTools = [...regularTools, ...handoffTools];
 
@@ -313,7 +335,7 @@ export const toLangGraph = (
               routing.runId = crypto.randomUUID();
             }
             const conversationMessages = [
-              ...toNeutralHistory(state.messages.slice(0, routing.start)),
+              ...toNeutralHistory(state.messages.slice(0, routing.start), toolKeysByCallId),
               ...state.messages.slice(routing.start),
             ];
             const fullMessages: BaseMessage[] = [
@@ -330,7 +352,13 @@ export const toLangGraph = (
                 : chatModel;
 
             const result = (await boundModel.invoke(fullMessages)) as AIMessage;
-            routing.first = result.tool_calls?.find((tc) => tc.name.startsWith('transfer_to_'))?.id;
+            for (const call of result.tool_calls ?? []) {
+              if (!call.id) continue;
+              const key = toolKeys.get(call.name);
+              if (key === undefined) toolKeysByCallId.delete(call.id);
+              else toolKeysByCallId.set(call.id, key);
+            }
+            routing.first = result.tool_calls?.find((tc) => handoffNames.has(tc.name))?.id;
             routing.handedOff = false;
             routing.callIds = new Set(result.tool_calls?.map((tc) => tc.id));
             const usage = extractUsage(result);
