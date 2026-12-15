@@ -13,7 +13,6 @@ import {
   setUsageSpanAttributes,
 } from '@launchdarkly/ai-server';
 import { type Span, SpanStatusCode, trace } from '@opentelemetry/api';
-import * as builtins from './builtins.js';
 import { createClaudeAgentsHandlerInternal, failSpan, toSpanParts } from './handler.js';
 import { buildModelParameterQueryOptions, MAX_OUTPUT_TOKENS_ENV, requestModel } from './model-parameters.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
@@ -82,10 +81,15 @@ export function mapVariationOntoOptions(
     else {
       // No list (unset, or a preset): Claude Code would offer its default built-in tools, which the
       // selection could not otherwise remove. The built-ins offered become the selected ones: those
-      // in `allowedTools`, and each Claude Code built-in the variation selects by name, which the
-      // code had by default. MCP tools come from the code's MCP servers, which are kept.
+      // in `allowedTools`, and every other key the variation selects that names none of the code's
+      // MCP tools, since the code had its built-ins by default. Claude Code ignores a name in
+      // `tools` that is not one of its built-ins. MCP tools come from the code's MCP servers, which
+      // are kept.
+      const mcpKeys = new Set(
+        [...(options.allowedTools ?? []), ...listed].filter((name) => name.startsWith('mcp__')).map(toolKey),
+      );
       const fromAllowed = (options.allowedTools ?? []).filter((name) => selected(name) && !name.startsWith('mcp__'));
-      const byName = [...keys].filter((key) => CLAUDE_BUILTIN_NAMES.has(key));
+      const byName = [...keys].filter((key) => !mcpKeys.has(key));
       changes.tools = [...new Set([...fromAllowed, ...byName])];
     }
     if (unselected.length > 0) {
@@ -95,9 +99,6 @@ export function mapVariationOntoOptions(
   }
   return changes;
 }
-
-/** The names of Claude Code's built-in tools that `@launchdarkly/ai-claude-agents` knows. */
-const CLAUDE_BUILTIN_NAMES = new Set(Object.values(builtins).map((tool) => (tool as { toolName: string }).toolName));
 
 /** The reason a call to a tool the served variation does not select is denied with. */
 export const UNSELECTED_TOOL_REASON = 'This tool is not enabled for this configuration.';

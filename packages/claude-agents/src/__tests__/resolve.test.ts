@@ -753,10 +753,20 @@ describe('mapVariationOntoOptions', () => {
 
   it('keeps a selected built-in the code had by default but did not pre-approve', () => {
     const selecting = config({
-      tools: { Read: { name: 'Read', type: 'function' }, WebSearch: { name: 'WebSearch', type: 'function' } },
+      tools: {
+        Read: { name: 'Read', type: 'function' },
+        WebSearch: { name: 'WebSearch', type: 'function' },
+        Task: { name: 'Task', type: 'function' },
+        lookup: { name: 'lookup', type: 'function' },
+      },
     });
-    const changes = mapVariationOntoOptions({ allowedTools: ['Read', 'Bash'] }, selecting, undefined);
-    expect(changes.tools).toEqual(['Read', 'WebSearch']);
+    const changes = mapVariationOntoOptions(
+      { allowedTools: ['Read', 'Bash', 'mcp__tools__lookup'] },
+      selecting,
+      undefined,
+    );
+    // Every selected default built-in stays; the code's MCP tool comes from its server, not `tools`.
+    expect(changes.tools).toEqual(['Read', 'WebSearch', 'Task']);
     expect(changes.disallowedTools).toEqual(['Bash']);
   });
 
