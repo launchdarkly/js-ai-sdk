@@ -326,7 +326,8 @@ describe('openai-messages span tree against a real tracer', () => {
       expect(ok.attributes['error.type']).toBeUndefined();
       expect(ok.attributes['gen_ai.tool.call.result']).toBe('fine');
       expect(bad.status.code).toBe(SpanStatusCode.ERROR);
-      expect(bad.attributes['error.type']).toBe(aborted ? undefined : 'tool_error');
+      expect(bad.attributes['error.type']).toBe(aborted ? 'cancelled' : 'tool_error');
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(aborted ? true : undefined);
       expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
       expect(bad.events.map((e) => e.name)).toContain('exception');
     };
@@ -343,7 +344,7 @@ describe('openai-messages span tree against a real tracer', () => {
       assertToolSpans();
     });
 
-    it('ends an aborted tool call ERROR without tool_error', async () => {
+    it('ends an aborted tool call ERROR cancelled, not tool_error', async () => {
       mockResponsesCreate
         .mockResolvedValueOnce(toolTurn('call_ok', 'okTool'))
         .mockResolvedValueOnce(toolTurn('call_bad', 'badTool'));

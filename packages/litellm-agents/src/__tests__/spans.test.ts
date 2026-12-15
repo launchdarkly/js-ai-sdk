@@ -120,7 +120,7 @@ describe('litellm-agents span tree against the real Runner', () => {
       expect(bad.events.map((e) => e.name)).toContain('exception');
     });
 
-    it('ends an aborted tool call ERROR without tool_error', async () => {
+    it('ends an aborted tool call ERROR cancelled, not tool_error', async () => {
       completionQueue.push(toolTurn('call_ok', 'okTool'), toolTurn('call_bad', 'badTool'));
 
       await expect(
@@ -136,7 +136,8 @@ describe('litellm-agents span tree against the real Runner', () => {
       expect(ok.attributes['error.type']).toBeUndefined();
       expect(ok.attributes['gen_ai.tool.call.result']).toBe('fine');
       expect(bad.status.code).toBe(SpanStatusCode.ERROR);
-      expect(bad.attributes['error.type']).toBeUndefined();
+      expect(bad.attributes['error.type']).toBe('cancelled');
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(true);
       expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
       expect(bad.events.map((e) => e.name)).toContain('exception');
     });
@@ -191,7 +192,7 @@ describe('litellm-agents span tree against the real Runner', () => {
       expect(slow.events.map((e) => e.name)).toContain('exception');
     });
 
-    it('leaves tool_error off a sibling span when a parallel call aborts', async () => {
+    it('ends a sibling span open when a parallel call aborts ERROR cancelled, not tool_error', async () => {
       completionQueue.push(parallelTurn(['call_slow', 'okTool'], ['call_bad', 'badTool']));
 
       const { error, slow, bad } = await parallelFailure(new DOMException('aborted', 'AbortError'), (handlers) =>
@@ -204,9 +205,11 @@ describe('litellm-agents span tree against the real Runner', () => {
 
       expect((error as { name?: string }).name).toBe('ToolCallError');
       expect(bad.status.code).toBe(SpanStatusCode.ERROR);
-      expect(bad.attributes['error.type']).toBeUndefined();
+      expect(bad.attributes['error.type']).toBe('cancelled');
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(true);
       expect(slow.status.code).toBe(SpanStatusCode.ERROR);
-      expect(slow.attributes['error.type']).toBeUndefined();
+      expect(slow.attributes['error.type']).toBe('cancelled');
+      expect(slow.attributes['launchdarkly.run.cancelled']).toBe(true);
       expect(slow.attributes['gen_ai.tool.call.result']).toBeUndefined();
     });
 
@@ -214,7 +217,7 @@ describe('litellm-agents span tree against the real Runner', () => {
     // `handler.test.ts`, because the stream handler only forwards `response.output_text.delta`
     // events, which the real chat-completions model never emits; the tool span still comes from
     // the real Agent's `agent_tool_start` emission.
-    it('ends a tool span open at abandonment UNSET and marked abandoned', async () => {
+    it('ends a tool span open at abandonment ERROR cancelled and marked abandoned', async () => {
       vi.spyOn(Runner.prototype, 'run').mockImplementation((async (agent: Agent) => ({
         state: { usage: {} },
         async *[Symbol.asyncIterator]() {
@@ -240,14 +243,15 @@ describe('litellm-agents span tree against the real Runner', () => {
       for await (const _event of gen) break;
 
       const [tool] = named('execute_tool okTool');
-      expect(tool.status.code).toBe(SpanStatusCode.UNSET);
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
       expect(tool.attributes['launchdarkly.stream.abandoned']).toBe(true);
-      expect(tool.attributes['error.type']).toBeUndefined();
+      expect(tool.attributes['error.type']).toBe('cancelled');
+      expect(tool.attributes['launchdarkly.run.cancelled']).toBe(true);
     });
     // The handler awaits `run.cancel()` on abandonment. A tool that rejects while the run winds
     // down reports its end then, exactly as the SDK does (end event with the error text, then
     // rethrow); it is still part of the abandonment, not a tool failure.
-    it('keeps a tool that rejects during the cancel UNSET and marked abandoned', async () => {
+    it('ends a tool that rejects during the cancel ERROR cancelled and marked abandoned', async () => {
       const toolCall = { callId: 'call_slow', name: 'okTool', arguments: '{"q":"test"}' };
       vi.spyOn(Runner.prototype, 'run').mockImplementation((async (agent: Agent) => ({
         state: { usage: {} },
@@ -279,12 +283,13 @@ describe('litellm-agents span tree against the real Runner', () => {
 
       expect(okTool).toHaveBeenCalled();
       const [tool] = named('execute_tool okTool');
-      expect(tool.status.code).toBe(SpanStatusCode.UNSET);
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
       expect(tool.attributes['launchdarkly.stream.abandoned']).toBe(true);
-      expect(tool.attributes['error.type']).toBeUndefined();
-      expect(tool.events.map((e) => e.name)).not.toContain('exception');
+      expect(tool.attributes['error.type']).toBe('cancelled');
+      expect(tool.attributes['launchdarkly.run.cancelled']).toBe(true);
+      expect(tool.events.map((e) => e.name)).toContain('exception');
       const root = spans().find((s) => s.name === 'invoke_agent');
-      expect(root?.status.code).toBe(SpanStatusCode.UNSET);
+      expect(root?.status.code).toBe(SpanStatusCode.ERROR);
       expect(root?.attributes['launchdarkly.stream.abandoned']).toBe(true);
     });
   });

@@ -213,15 +213,45 @@ describe('bedrock-agents span tree against a real tracer', () => {
       expect(tool.events.map((e) => e.name)).toContain('exception');
     });
 
-    it('ends an error result from an aborted run ERROR without tool_error', async () => {
+    it('ends an error result from an aborted run ERROR cancelled, not tool_error', async () => {
       invokeScript.run = errorResultEnds('Tool execution cancelled', { cancelSignal: { aborted: true } });
       await expect(run()).rejects.toThrow('provider down');
 
       const [tool] = named('execute_tool');
       expect(tool.status.code).toBe(SpanStatusCode.ERROR);
-      expect(tool.attributes['error.type']).toBeUndefined();
+      expect(tool.attributes['error.type']).toBe('cancelled');
+      expect(tool.attributes['launchdarkly.run.cancelled']).toBe(true);
       expect(tool.attributes['gen_ai.tool.call.result']).toBeUndefined();
       expect(tool.events.map((e) => e.name)).toContain('exception');
+    });
+
+    it('ends a tool that failed on its own cancelled when the run was cancelled too', async () => {
+      const error = new Error('tool broke');
+      invokeScript.run = (fire) => {
+        fire(BeforeToolCallEvent, { toolUse });
+        fire(AfterToolCallEvent, {
+          toolUse,
+          error,
+          agent: { cancelSignal: { aborted: true } },
+          result: { status: 'error', content: [{ text: error.message }] },
+        });
+      };
+      await expect(run()).rejects.toThrow('provider down');
+
+      const [tool] = named('execute_tool');
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
+      expect(tool.attributes['error.type']).toBe('cancelled');
+      expect(tool.attributes['launchdarkly.run.cancelled']).toBe(true);
+      expect(tool.attributes['gen_ai.tool.call.result']).toBeUndefined();
+    });
+
+    it('keeps a hook-cancelled call tool_error while the run goes on', async () => {
+      invokeScript.run = errorResultEnds('Tool cancelled by hook', { cancelSignal: { aborted: false } });
+      await expect(run()).rejects.toThrow('provider down');
+
+      const [tool] = named('execute_tool');
+      expect(tool.attributes['error.type']).toBe('tool_error');
+      expect(tool.attributes['launchdarkly.run.cancelled']).toBeUndefined();
     });
 
     it('still ends a successful result OK with its result', async () => {
@@ -248,18 +278,19 @@ describe('bedrock-agents span tree against a real tracer', () => {
       expect(tool.events.map((e) => e.name)).toContain('exception');
     });
 
-    it('ends an aborted tool call ERROR without tool_error', async () => {
+    it('ends an aborted tool call ERROR cancelled, not tool_error', async () => {
       invokeScript.run = toolEnds(new DOMException('aborted', 'AbortError') as Error);
       await expect(run()).rejects.toThrow('provider down');
 
       const [tool] = named('execute_tool');
       expect(tool.status.code).toBe(SpanStatusCode.ERROR);
-      expect(tool.attributes['error.type']).toBeUndefined();
+      expect(tool.attributes['error.type']).toBe('cancelled');
+      expect(tool.attributes['launchdarkly.run.cancelled']).toBe(true);
       expect(tool.attributes['gen_ai.tool.call.result']).toBeUndefined();
       expect(tool.events.map((e) => e.name)).toContain('exception');
     });
 
-    it('leaves an abandoned tool span UNSET without error.type', async () => {
+    it('ends an abandoned tool span ERROR cancelled and marked abandoned', async () => {
       const gen = createBedrockAgentsHandler({ captureContent: true }).stream?.(
         baseConfig as never,
         'q',
@@ -269,9 +300,10 @@ describe('bedrock-agents span tree against a real tracer', () => {
       for await (const _chunk of gen) break;
 
       const [tool] = named('execute_tool');
-      expect(tool.status.code).toBe(SpanStatusCode.UNSET);
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
       expect(tool.attributes['launchdarkly.stream.abandoned']).toBe(true);
-      expect(tool.attributes['error.type']).toBeUndefined();
+      expect(tool.attributes['error.type']).toBe('cancelled');
+      expect(tool.attributes['launchdarkly.run.cancelled']).toBe(true);
     });
   });
 });

@@ -291,8 +291,7 @@ function attachToolSpans(agent: AgentEventSink, parentContext: Context, captureC
     spans.delete(id);
     if (details?.toolCall && toolCallErrors.has(details.toolCall)) {
       const error = toolCallErrors.get(details.toolCall);
-      markToolError(span, error);
-      failSpan(span, error);
+      failToolSpan(span, error);
       return;
     }
     setToolCallContentAttributes(span, captureContent, { result });
@@ -303,18 +302,14 @@ function attachToolSpans(agent: AgentEventSink, parentContext: Context, captureC
     close(error: unknown) {
       closed = true;
       for (const span of spans.values()) {
-        markToolError(span, error);
-        failSpan(span, error);
+        failToolSpan(span, error);
       }
       spans.clear();
     },
-    // Consumer abandonment is not a failure: open tool spans end UNSET, marked abandoned.
+    // Abandoning the stream cancels the call: open tool spans end ERROR `cancelled`, marked abandoned.
     abandon() {
       closed = true;
-      for (const span of spans.values()) {
-        span.setAttribute('launchdarkly.stream.abandoned', true);
-        span.end();
-      }
+      for (const span of spans.values()) endSpanOnce(span, new Set(), true);
       spans.clear();
     },
   };
@@ -465,11 +460,13 @@ function usageOf(result: AgentRunUsage) {
 }
 
 /**
- * Labels a failed tool call's span `tool_error`. An `AbortError` (a `DOMException` or an `Error`) is
- * left unlabelled: it is a cancellation, not a tool failure, though the span still ends ERROR.
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
  */
-function markToolError(span: Span, error: unknown): void {
-  if (!isAbortError(error)) span.setAttribute('error.type', 'tool_error');
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted || isAbortError(error) ? 'cancelled' : 'tool_error');
+  span.end();
 }
 
 /**

@@ -206,13 +206,22 @@ function messageText(message: ModelMessage): string {
 }
 
 /**
- * Labels a failed tool call's span `tool_error`. An `AbortError` (a `DOMException` or an `Error`) is
- * left unlabelled: it is a cancellation, not a tool failure, though the span still ends ERROR.
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
  */
-function markToolError(span: Span, error: unknown): void {
-  if ((error as { name?: unknown } | null | undefined)?.name !== 'AbortError') {
-    span.setAttribute('error.type', 'tool_error');
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted || isAbortError(error) ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+/** Whether `error`, or its `cause`, is an abort: an `AbortError`, or the OpenAI and Anthropic SDKs' `APIUserAbortError`. */
+function isAbortError(error: unknown): boolean {
+  for (let e = error as { name?: unknown; cause?: unknown } | null | undefined, depth = 0; e && depth < 3; depth++) {
+    if (e.name === 'AbortError' || e.name === 'APIUserAbortError') return true;
+    e = e.cause as typeof e;
   }
+  return false;
 }
 
 function failSpan(span: Span, error: unknown): void {
@@ -269,8 +278,7 @@ function buildTools(
             toolSpan.end();
             return result;
           } catch (error) {
-            markToolError(toolSpan, error);
-            failSpan(toolSpan, error);
+            failToolSpan(toolSpan, error);
             throw error;
           }
         },

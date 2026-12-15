@@ -223,12 +223,13 @@ describe('bedrock-messages span tree against a real tracer', () => {
       expect(bad?.attributes['gen_ai.tool.call.result']).toBeUndefined();
     });
 
-    it('ends an aborted tool call ERROR without tool_error', async () => {
+    it('ends an aborted tool call ERROR cancelled, not tool_error', async () => {
       await expect(run('badTool', new DOMException('aborted', 'AbortError'))).rejects.toThrow('aborted');
 
       const [tool] = named('execute_tool');
       expect(tool.status.code).toBe(SpanStatusCode.ERROR);
-      expect(tool.attributes['error.type']).toBeUndefined();
+      expect(tool.attributes['error.type']).toBe('cancelled');
+      expect(tool.attributes['launchdarkly.run.cancelled']).toBe(true);
       expect(tool.attributes['gen_ai.tool.call.result']).toBeUndefined();
       expect(tool.events.map((e) => e.name)).toContain('exception');
     });

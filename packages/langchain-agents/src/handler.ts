@@ -125,13 +125,22 @@ function startToolSpan(toolName: string, toolCallId: string, parentContext: Cont
 }
 
 /**
- * Labels a failed tool call's span `tool_error`. An `AbortError` (a `DOMException` or an `Error`) is
- * left unlabelled: it is a cancellation, not a tool failure, though the span still ends ERROR.
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
  */
-function markToolError(span: Span, error: unknown): void {
-  if ((error as { name?: unknown } | null | undefined)?.name !== 'AbortError') {
-    span.setAttribute('error.type', 'tool_error');
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted || isAbortError(error) ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+/** Whether `error`, or its `cause`, is an abort: an `AbortError`, or the OpenAI and Anthropic SDKs' `APIUserAbortError`. */
+function isAbortError(error: unknown): boolean {
+  for (let e = error as { name?: unknown; cause?: unknown } | null | undefined, depth = 0; e && depth < 3; depth++) {
+    if (e.name === 'AbortError' || e.name === 'APIUserAbortError') return true;
+    e = e.cause as typeof e;
   }
+  return false;
 }
 
 /**
@@ -273,26 +282,21 @@ export function buildSpanCallbacks(
           const span = toolSpans.get(runId);
           if (!span) return;
           toolSpans.delete(runId);
-          markToolError(span, err);
-          failSpan(span, err);
+          failToolSpan(span, err, signal?.aborted);
         },
       },
     ],
     closeOpenSpans(error: unknown) {
       for (const span of modelSpans.values()) failSpan(span, error);
       for (const span of toolSpans.values()) {
-        markToolError(span, error);
-        failSpan(span, error);
+        failToolSpan(span, error, signal?.aborted);
       }
       modelSpans.clear();
       toolSpans.clear();
     },
-    // Consumer abandonment is not a failure: every open span ends UNSET, marked abandoned.
+    // Abandoning the stream cancels the call: every open span ends ERROR `cancelled`, marked abandoned.
     abandonOpenSpans() {
-      for (const span of [...modelSpans.values(), ...toolSpans.values()]) {
-        span.setAttribute('launchdarkly.stream.abandoned', true);
-        span.end();
-      }
+      for (const span of [...modelSpans.values(), ...toolSpans.values()]) endSpanOnce(span, new Set(), true);
       modelSpans.clear();
       toolSpans.clear();
     },

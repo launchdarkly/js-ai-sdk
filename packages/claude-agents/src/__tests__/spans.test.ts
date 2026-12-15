@@ -1133,7 +1133,7 @@ describe('claude-agents span tree against a real tracer', () => {
       expect(bad.events.map((e) => e.name)).toContain('exception');
     });
 
-    it('ends a tool span open when the run aborts ERROR without tool_error', async () => {
+    it('ends a tool span open when the run aborts ERROR cancelled, not tool_error', async () => {
       mockQuery.mockImplementation(async function* ({ options }: any) {
         yield assistantMessage();
         await preToolUse(options.hooks, 'tu_bad', 'badTool');
@@ -1146,13 +1146,14 @@ describe('claude-agents span tree against a real tracer', () => {
 
       const [bad] = named('execute_tool badTool');
       expect(bad.status.code).toBe(SpanStatusCode.ERROR);
-      expect(bad.attributes['error.type']).toBeUndefined();
+      expect(bad.attributes['error.type']).toBe('cancelled');
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(true);
       expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
       expect(bad.events.map((e) => e.name)).toContain('exception');
     });
 
     // Abandonment is the consumer's choice, not a tool failure.
-    it('ends a tool span open at abandonment UNSET and marked abandoned', async () => {
+    it('ends a tool span open at abandonment ERROR cancelled and marked abandoned', async () => {
       mockQuery.mockImplementation(async function* ({ options }: any) {
         yield assistantMessage();
         await preToolUse(options.hooks, 'tu_bad', 'badTool');
@@ -1172,9 +1173,10 @@ describe('claude-agents span tree against a real tracer', () => {
       for await (const _event of gen) break;
 
       const [tool] = named('execute_tool badTool');
-      expect(tool.status.code).toBe(SpanStatusCode.UNSET);
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
       expect(tool.attributes['launchdarkly.stream.abandoned']).toBe(true);
-      expect(tool.attributes['error.type']).toBeUndefined();
+      expect(tool.attributes['error.type']).toBe('cancelled');
+      expect(tool.attributes['launchdarkly.run.cancelled']).toBe(true);
     });
   });
 });

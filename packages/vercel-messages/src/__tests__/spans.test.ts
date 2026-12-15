@@ -105,7 +105,7 @@ describe('vercel-messages tool spans against a real tracer and the real AI SDK',
   afterEach(() => shutdown());
 
   describe('a failed tool call', () => {
-    it('ends an aborted tool call ERROR without tool_error', async () => {
+    it('ends an aborted tool call ERROR cancelled, not tool_error', async () => {
       const model = twoTurnModel();
       const result = await createVercelMessagesHandler({ model, captureContent: true })(
         config as never,
@@ -117,7 +117,8 @@ describe('vercel-messages tool spans against a real tracer and the real AI SDK',
       expect(result.output).toBe('done');
       const [bad] = named('execute_tool badTool');
       expect(bad.status.code).toBe(SpanStatusCode.ERROR);
-      expect(bad.attributes['error.type']).toBeUndefined();
+      expect(bad.attributes['error.type']).toBe('cancelled');
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(true);
       expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
       expect(bad.events.map((e) => e.name)).toContain('exception');
       expect(named('execute_tool okTool')[0].attributes['error.type']).toBeUndefined();

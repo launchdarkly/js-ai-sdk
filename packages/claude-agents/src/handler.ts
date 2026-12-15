@@ -562,13 +562,22 @@ function recordNativeTools(span: Span, message: { type: string }, capture: boole
 }
 
 /**
- * Labels a failed tool call's span `tool_error`. An `AbortError` (a `DOMException` or an `Error`) is
- * left unlabelled: it is a cancellation, not a tool failure, though the span still ends ERROR.
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
  */
-function markToolError(span: Span, error: unknown): void {
-  if ((error as { name?: unknown } | null | undefined)?.name !== 'AbortError') {
-    span.setAttribute('error.type', 'tool_error');
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted || isAbortError(error) ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+/** Whether `error`, or its `cause`, is an abort: an `AbortError`, or the OpenAI and Anthropic SDKs' `APIUserAbortError`. */
+function isAbortError(error: unknown): boolean {
+  for (let e = error as { name?: unknown; cause?: unknown } | null | undefined, depth = 0; e && depth < 3; depth++) {
+    if (e.name === 'AbortError' || e.name === 'APIUserAbortError') return true;
+    e = e.cause as typeof e;
   }
+  return false;
 }
 
 /**
@@ -678,8 +687,7 @@ function buildToolHooks(nativeToolMap: Map<string, ToolHandlerFn>, parentContext
       span.setStatus({ code: SpanStatusCode.OK });
       span.end();
     } else {
-      markToolError(span, error);
-      failSpan(span, error);
+      failToolSpan(span, error);
     }
   };
 
@@ -732,19 +740,14 @@ function buildToolHooks(nativeToolMap: Map<string, ToolHandlerFn>, parentContext
         },
       ],
     },
-    closeOpenSpans(error: unknown) {
-      for (const span of toolSpans.values()) {
-        markToolError(span, error);
-        failSpan(span, error);
-      }
+    // `runAborted`: the run's signal aborted, so a tool still open was stopped, not failed.
+    closeOpenSpans(error: unknown, runAborted = false) {
+      for (const span of toolSpans.values()) failToolSpan(span, error, runAborted);
       toolSpans.clear();
     },
-    // Consumer abandonment is not a failure: open tool spans end UNSET, marked abandoned.
+    // Abandoning the stream cancels the call: open tool spans end ERROR `cancelled`, marked abandoned.
     abandonOpenSpans() {
-      for (const span of toolSpans.values()) {
-        span.setAttribute('launchdarkly.stream.abandoned', true);
-        span.end();
-      }
+      for (const span of toolSpans.values()) endSpanOnce(span, new Set(), true);
       toolSpans.clear();
     },
   };
@@ -1229,7 +1232,7 @@ export function createClaudeAgentsHandlerInternal(
           // Before the root: the exporter only receives ended spans, so a chat span left open by
           // the throw would never reach the trace.
           inference.finish();
-          toolTelemetry?.closeOpenSpans(failure);
+          toolTelemetry?.closeOpenSpans(failure, signal?.aborted);
           // No `result` message ever arrived, so the run's spend was only ever visible per
           // response. Those tokens were billed, and the root is the only span a config-scoped
           // cost query can find them on.

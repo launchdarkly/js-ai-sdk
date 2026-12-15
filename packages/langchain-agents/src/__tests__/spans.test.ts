@@ -376,7 +376,8 @@ describe('langchain-agents span tree against a real tracer', () => {
       // handleToolEnd receives the ToolMessage LangChain wrapped the result in, not the bare value.
       expect(ok.attributes['gen_ai.tool.call.result']).toContain('fine');
       expect(bad.status.code).toBe(SpanStatusCode.ERROR);
-      expect(bad.attributes['error.type']).toBe(aborted ? undefined : 'tool_error');
+      expect(bad.attributes['error.type']).toBe(aborted ? 'cancelled' : 'tool_error');
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(aborted ? true : undefined);
       expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
       expect(bad.events.map((e) => e.name)).toContain('exception');
       expect(llm.calls).toBe(2);
@@ -396,7 +397,7 @@ describe('langchain-agents span tree against a real tracer', () => {
       assertToolSpans(llm);
     });
 
-    it('ends an aborted tool call ERROR without tool_error', async () => {
+    it('ends an aborted tool call ERROR cancelled, not tool_error', async () => {
       const llm = new BothToolsModel();
 
       const result = await createLangChainAgentsHandler(llm as never, { captureContent: true })(
@@ -426,7 +427,7 @@ describe('langchain-agents span tree against a real tracer', () => {
     });
   });
 
-  it('ends an open tool span UNSET and marked abandoned when the consumer abandons the stream', async () => {
+  it('ends an open tool span ERROR cancelled and marked abandoned when the consumer abandons the stream', async () => {
     let toolStarted!: () => void;
     const started = new Promise<void>((resolve) => {
       toolStarted = resolve;
@@ -460,9 +461,10 @@ describe('langchain-agents span tree against a real tracer', () => {
 
     const [tool] = named('execute_tool search');
     expect(tool).toBeDefined();
-    expect(tool.status.code).toBe(SpanStatusCode.UNSET);
+    expect(tool.status.code).toBe(SpanStatusCode.ERROR);
     expect(tool.attributes['launchdarkly.stream.abandoned']).toBe(true);
-    expect(tool.attributes['error.type']).toBeUndefined();
-    expect(tool.events.map((e) => e.name)).not.toContain('exception');
+    expect(tool.attributes['error.type']).toBe('cancelled');
+    expect(tool.attributes['launchdarkly.run.cancelled']).toBe(true);
+    expect(tool.events.map((e) => e.name)).toContain('exception');
   });
 });

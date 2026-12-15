@@ -374,13 +374,22 @@ function failSpan(span: Span, error: unknown, ended?: Set<Span>): void {
 }
 
 /**
- * Labels a failed tool call's span `tool_error`. An `AbortError` (a `DOMException` or an `Error`) is
- * left unlabelled: it is a cancellation, not a tool failure, though the span still ends ERROR.
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
  */
-function markToolError(span: Span, error: unknown): void {
-  if ((error as { name?: unknown } | null | undefined)?.name !== 'AbortError') {
-    span.setAttribute('error.type', 'tool_error');
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted || isAbortError(error) ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+/** Whether `error`, or its `cause`, is an abort: an `AbortError`, or the OpenAI and Anthropic SDKs' `APIUserAbortError`. */
+function isAbortError(error: unknown): boolean {
+  for (let e = error as { name?: unknown; cause?: unknown } | null | undefined, depth = 0; e && depth < 3; depth++) {
+    if (e.name === 'AbortError' || e.name === 'APIUserAbortError') return true;
+    e = e.cause as typeof e;
   }
+  return false;
 }
 
 function toolResultError(result: { content?: ReadonlyArray<unknown> }): Error {
@@ -460,9 +469,10 @@ function attachSpans(
     // result with no `event.error`, so the result status is the failure signal too.
     const failed = event.error ?? (event.result?.status === 'error' ? toolResultError(event.result) : undefined);
     if (failed) {
-      // An aborted run is a cancellation, not a tool failure: the span still ends ERROR, unlabelled.
-      if (event.error || !event.agent?.cancelSignal?.aborted) markToolError(span, failed);
-      failSpan(span, failed);
+      // Strands gives an aborted run's tool the same error result as a tool it could not run, so the
+      // agent's cancel signal tells them apart: aborted is `cancelled`, anything else `tool_error`.
+      // A hook that vetoes one call is a policy decision, not a cancelled run: it stays `tool_error`.
+      failToolSpan(span, failed, event.agent?.cancelSignal?.aborted === true);
       return;
     }
     setToolCallContentAttributes(span, captureContent, { result: event.result });
@@ -477,10 +487,7 @@ function attachSpans(
   return {
     close(error) {
       for (const span of modelSpans) failSpan(span, error);
-      for (const span of toolSpans.values()) {
-        markToolError(span, error);
-        failSpan(span, error);
-      }
+      for (const span of toolSpans.values()) failToolSpan(span, error, agent.cancelSignal?.aborted === true);
       drain();
     },
     // Early `break`/`return` from `for await` runs `finally` without `catch`. Ending these

@@ -442,7 +442,7 @@ describe('openai-agents span tree against the real Runner', () => {
       expect(bad.events.map((e) => e.name)).toContain('exception');
     });
 
-    it('ends an aborted tool call ERROR without tool_error', async () => {
+    it('ends an aborted tool call ERROR cancelled, not tool_error', async () => {
       responseQueue.push(toolTurn('call_ok', 'okTool'), toolTurn('call_bad', 'badTool'));
 
       await expect(
@@ -458,7 +458,8 @@ describe('openai-agents span tree against the real Runner', () => {
       expect(ok.attributes['error.type']).toBeUndefined();
       expect(ok.attributes['gen_ai.tool.call.result']).toBe('fine');
       expect(bad.status.code).toBe(SpanStatusCode.ERROR);
-      expect(bad.attributes['error.type']).toBeUndefined();
+      expect(bad.attributes['error.type']).toBe('cancelled');
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(true);
       expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
       expect(bad.events.map((e) => e.name)).toContain('exception');
     });
@@ -513,7 +514,7 @@ describe('openai-agents span tree against the real Runner', () => {
       expect(slow.events.map((e) => e.name)).toContain('exception');
     });
 
-    it('leaves tool_error off a sibling span when a parallel call aborts', async () => {
+    it('ends a sibling span open when a parallel call aborts ERROR cancelled, not tool_error', async () => {
       responseQueue.push({
         usage: usage(),
         output: [functionCall('call_slow', 'okTool'), functionCall('call_bad', 'badTool')],
@@ -526,15 +527,17 @@ describe('openai-agents span tree against the real Runner', () => {
 
       expect((error as { name?: string }).name).toBe('ToolCallError');
       expect(bad.status.code).toBe(SpanStatusCode.ERROR);
-      expect(bad.attributes['error.type']).toBeUndefined();
+      expect(bad.attributes['error.type']).toBe('cancelled');
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(true);
       expect(slow.status.code).toBe(SpanStatusCode.ERROR);
-      expect(slow.attributes['error.type']).toBeUndefined();
+      expect(slow.attributes['error.type']).toBe('cancelled');
+      expect(slow.attributes['launchdarkly.run.cancelled']).toBe(true);
       expect(slow.attributes['gen_ai.tool.call.result']).toBeUndefined();
     });
 
     // Abandonment is the consumer's choice, not a tool failure. The Runner enqueues stream events
     // without waiting for the reader, so the tool starts while the first chunk is still unread.
-    it('ends a tool span open at abandonment UNSET and marked abandoned', async () => {
+    it('ends a tool span open at abandonment ERROR cancelled and marked abandoned', async () => {
       let toolStarted!: () => void;
       const started = new Promise<void>((resolve) => {
         toolStarted = resolve;
@@ -574,9 +577,10 @@ describe('openai-agents span tree against the real Runner', () => {
       releaseTool();
 
       const [tool] = named('execute_tool okTool');
-      expect(tool.status.code).toBe(SpanStatusCode.UNSET);
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
       expect(tool.attributes['launchdarkly.stream.abandoned']).toBe(true);
-      expect(tool.attributes['error.type']).toBeUndefined();
+      expect(tool.attributes['error.type']).toBe('cancelled');
+      expect(tool.attributes['launchdarkly.run.cancelled']).toBe(true);
     });
   });
 });

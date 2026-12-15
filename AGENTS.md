@@ -658,10 +658,12 @@ elsewhere.
 
 **Failed tool spans.** An `execute_tool` span that ends ERROR also carries
 `error.type` = `tool_error`, beside the recorded exception and never in place of it,
-and writes no `gen_ai.tool.call.result` even with content capture on. An
-`AbortError` is a cancellation, not a tool failure: the span still ends ERROR but
-gets no `error.type`. A consumer that abandons a stream is not a failure either:
-open spans end UNSET with `launchdarkly.stream.abandoned`.
+and writes no `gen_ai.tool.call.result` even with content capture on. `tool_error` is
+for a tool that failed on its own. A tool call a cancellation stopped (an `AbortError`
+or `APIUserAbortError`, a run whose signal aborted, a sibling still open when the run
+aborted, or a stream the consumer abandoned) ends ERROR with `error.type` `cancelled`
+and `launchdarkly.run.cancelled`, plus `launchdarkly.stream.abandoned` on abandonment;
+it is never left UNSET. When a tool failed and the run was cancelled, cancellation wins.
 
 **Content attributes** — written unless capture is off for the run. Each handler
 resolves its effective `captureContent` when it runs: an explicit `true` or
