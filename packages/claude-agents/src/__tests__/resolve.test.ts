@@ -896,15 +896,26 @@ describe('mapVariationOntoOptions', () => {
       expect(denied?.('mcp__tools__write')).toBe(true);
     });
 
-    it('matches an unlisted MCP tool only by its qualified key when the code has more than one server', () => {
+    it('detects at call time a short key two servers with unknown tool lists both define', () => {
       const servers = { a: { type: 'stdio' as const, command: 'x' }, b: { type: 'stdio' as const, command: 'y' } };
-      // Either server could define `search` without listing it, so the short key matches neither.
-      const short = unselectedToolCalls({ mcpServers: servers }, selecting('search'));
-      expect(short?.('mcp__a__search')).toBe(true);
+      const warn = vi.fn();
+      const short = unselectedToolCalls({ mcpServers: servers }, selecting('search'), [], warn);
+      // Only one server has been seen with `search` so far, so the short key matches it.
+      expect(short?.('mcp__a__search')).toBe(false);
+      // A second server calls a tool of the same short name: the short key now matches neither.
       expect(short?.('mcp__b__search')).toBe(true);
+      expect(short?.('mcp__a__search')).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(2);
+      expect(warn.mock.calls.every((c) => c[0] === 'ambiguous-tool\0search')).toBe(true);
+      // The qualified key matches its own tool only.
       const qualified = unselectedToolCalls({ mcpServers: servers }, selecting('mcp__b__search'));
       expect(qualified?.('mcp__b__search')).toBe(false);
       expect(qualified?.('mcp__a__search')).toBe(true);
+    });
+
+    it('treats a short name a listed tool shares as ambiguous for an unlisted call on another server', () => {
+      const denied = unselectedToolCalls({ allowedTools: ['mcp__a__search'] }, selecting('search'));
+      expect(denied?.('mcp__b__search')).toBe(true);
     });
 
     it('logs an ambiguous short key once per variation key through the resolved copy', async () => {
@@ -968,6 +979,59 @@ describe('mapVariationOntoOptions', () => {
       };
       expect(await decisions('mcp__files__write')).toContain('deny');
       expect(await decisions('mcp__files__search')).not.toContain('deny');
+    });
+
+    it.each([
+      ['has no registry field', () => ({ type: 'sdk' as const, name: 'files', instance: {} })],
+      [
+        'throws when its registry is read',
+        () => ({
+          type: 'sdk' as const,
+          name: 'files',
+          instance: Object.defineProperty({}, '_registeredTools', {
+            get() {
+              throw new Error('changed shape');
+            },
+          }),
+        }),
+      ],
+      [
+        'has a registry of another shape',
+        () => ({ type: 'sdk' as const, name: 'files', instance: { _registeredTools: 42 } }),
+      ],
+    ])('falls back to matching at call time when the server %s', async (_, make) => {
+      const files = make();
+      expect(() => sdkServerToolNames({ files } as never)).not.toThrow();
+      expect(sdkServerToolNames({ files } as never)).toEqual([]);
+      await serve(variation('candidate', { tools: { search: { name: 'search', type: 'function', parameters: {} } } }));
+      const copy = await resolveClaudeAgentOptions({ mcpServers: { files } } as never, ARGS);
+      const decide = async (toolName: string) => {
+        const out: unknown[] = [];
+        for (const matcher of copy.hooks?.PreToolUse ?? []) {
+          for (const hook of matcher.hooks) {
+            out.push(
+              await hook(
+                {
+                  session_id: 's1',
+                  transcript_path: transcript,
+                  cwd: '/',
+                  hook_event_name: 'PreToolUse',
+                  tool_name: toolName,
+                  tool_input: {},
+                  tool_use_id: 't1',
+                } as HookInput,
+                't1',
+                { signal: new AbortController().signal },
+              ),
+            );
+          }
+        }
+        return out.map(
+          (o) => (o as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision,
+        );
+      };
+      expect(await decide('mcp__files__search')).not.toContain('deny');
+      expect(await decide('mcp__files__write')).toContain('deny');
     });
 
     it('make a short key two servers define ambiguous, even when neither is listed', async () => {

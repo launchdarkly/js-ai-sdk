@@ -96,23 +96,49 @@ export function mapVariationOntoOptions(
 
 /**
  * The qualified names (`mcp__<server>__<tool>`) of the tools the code's in-process SDK MCP servers
- * (`createSdkMcpServer`) define, read from each server object, so a tool the code never lists is
- * still known for key matching and denied when unselected. The names come from the server's own
- * tool registry, which is what its `tools/list` answers with: reading it opens no connection, so it
- * never races a `query()` that uses the same server. Only names are read; the server is unchanged.
- * A server whose registry has another shape, and other server kinds, which expose no tool list
- * before `query()`, contribute nothing.
+ * (`createSdkMcpServer`) define, so a tool the code never lists is still known for key matching
+ * and denied when unselected. Read from each server's tool registry, the source its `tools/list`
+ * answers from, without opening a connection, so it never races a `query()` that uses the same
+ * server. Only names are read; the server is unchanged.
+ *
+ * Strictly best-effort: the registry is a private field of `@modelcontextprotocol/sdk` (see
+ * `registeredToolNames`). A missing field, a changed shape or a throw leaves that server's tool
+ * list unknown, and never fails the call. Its tools are then matched when they are called: the
+ * `PreToolUse` deny hook sees each call's qualified name (see `unselectedToolCalls`). Other server
+ * kinds expose no tool list before `query()` and are matched the same way.
  */
 export function sdkServerToolNames(servers: Options['mcpServers']): string[] {
   const names: string[] = [];
-  for (const [server, config] of Object.entries(servers ?? {})) {
-    if ((config as { type?: string }).type !== 'sdk') continue;
-    const registry = (config as { instance?: { _registeredTools?: unknown } }).instance?._registeredTools;
-    if (!registry || typeof registry !== 'object') continue;
-    for (const [tool, entry] of Object.entries(registry as Record<string, { enabled?: unknown }>)) {
-      // A tool the app disabled is not offered, so it is not one of the code's tools.
-      if (entry?.enabled !== false) names.push(`mcp__${server}__${tool}`);
+  let entries: Array<[string, unknown]>;
+  try {
+    entries = Object.entries(servers ?? {});
+  } catch {
+    return names;
+  }
+  for (const [server, config] of entries) {
+    try {
+      names.push(...registeredToolNames(server, config));
+    } catch {
+      // Strictly best-effort: a missing field, a changed shape or a throw leaves this server's tool
+      // list unknown, and its tools are matched when they are called instead.
     }
+  }
+  return names;
+}
+
+/**
+ * One server's tool names from its registry. Depends on a private field of
+ * `@modelcontextprotocol/sdk`'s `McpServer` (`_registeredTools`, as of 1.32), which an upgrade may
+ * rename or reshape; every caller treats a throw or an empty result as "tool list unknown".
+ */
+function registeredToolNames(server: string, config: unknown): string[] {
+  if ((config as { type?: unknown } | undefined)?.type !== 'sdk') return [];
+  const registry = (config as { instance?: { _registeredTools?: unknown } }).instance?._registeredTools;
+  if (!registry || typeof registry !== 'object') return [];
+  const names: string[] = [];
+  for (const [tool, entry] of Object.entries(registry as Record<string, unknown>)) {
+    // A tool the app disabled is not offered, so it is not one of the code's tools.
+    if ((entry as { enabled?: unknown } | undefined)?.enabled !== false) names.push(`mcp__${server}__${tool}`);
   }
   return names;
 }
@@ -128,6 +154,10 @@ type ToolSelection = {
   unselected: string[];
   /** The selected names for `tools`: each key, the qualified MCP names they matched, and `Skill`. */
   names: Set<string>;
+  /** The variation's tool keys. */
+  keys: string[];
+  /** The code's tools known before any call: listed, or read from an SDK MCP server. */
+  codeNames: string[];
 };
 
 /**
@@ -171,22 +201,11 @@ function toolSelection(
   const skills = options.skills;
   const skillsOn = skills === 'all' || (Array.isArray(skills) && skills.length > 0) || codeNames.includes('Skill');
   if (skillsOn) names.add('Skill');
-  const ambiguous = new Set(
-    [...qualifiedByShort].filter(([, qualified]) => qualified.length > 1).map(([short]) => short),
-  );
-  // With one MCP server at most, no other server can define the same short name.
-  const oneServer = Object.keys(options.mcpServers ?? {}).length <= 1;
-  const selected = (name: string) => {
-    if (names.has(name)) return true;
-    // An MCP tool the code did not list (one of an in-process server's tools, say) matches its
-    // short key only when that cannot be ambiguous: the code has one MCP server, and lists no
-    // tool of that short name on another. With more servers, the SDK cannot see their tool lists,
-    // so an unlisted tool matches only its qualified key.
-    if (!name.startsWith('mcp__') || codeNames.includes(name)) return false;
-    const short = toolKey(name);
-    return oneServer && keys.includes(short) && !ambiguous.has(short);
-  };
-  return { selected, unselected: codeNames.filter((name) => !selected(name)), names };
+  // A known tool is selected when the selection names it. A tool not known before the run (one
+  // on a server whose tool list could not be read) is matched when it is called; see
+  // `unselectedToolCalls`.
+  const selected = (name: string) => names.has(name);
+  return { selected, unselected: codeNames.filter((name) => !selected(name)), names, keys, codeNames };
 }
 
 /**
@@ -200,11 +219,43 @@ export function unselectedToolCalls(
   options: Options,
   config: AiConfigRep,
   serverTools: string[] = [],
+  warnOnce: (id: string, message: string) => void = () => {},
 ): ((toolName: string) => boolean) | undefined {
   const selection = toolSelection(options, config, undefined, serverTools);
   if (!selection) return undefined;
+  const { keys, codeNames } = selection;
   const unselected = new Set(selection.unselected);
-  return (name) => unselected.has(name) || (name.startsWith('mcp__') && !selection.selected(name));
+  const known = new Set(codeNames);
+  // The servers each short MCP tool name is on: known before the run, and seen in calls since.
+  const serversByShort = new Map<string, Set<string>>();
+  const noteServer = (name: string) => {
+    const short = toolKey(name);
+    const server = name.split('__')[1] ?? '';
+    const servers = serversByShort.get(short) ?? new Set<string>();
+    servers.add(server);
+    serversByShort.set(short, servers);
+    return { short, servers };
+  };
+  for (const name of codeNames) if (name.startsWith('mcp__') && toolKey(name) !== name) noteServer(name);
+  return (name) => {
+    if (unselected.has(name)) return true;
+    if (!name.startsWith('mcp__') || toolKey(name) === name) return false;
+    if (selection.selected(name)) return false;
+    if (known.has(name)) return true;
+    // A tool on a server whose tool list is unknown, matched now from its qualified name: the
+    // qualified key matches it (handled above), and the short key matches its `<tool>` unless
+    // another server is known, or has been seen, to have the same short name.
+    const { short, servers } = noteServer(name);
+    if (!keys.includes(short)) return true;
+    if (servers.size > 1) {
+      warnOnce(
+        `ambiguous-tool\0${short}`,
+        `The variation's tool "${short}" names a tool on more than one MCP server (${[...servers].map((server) => `mcp__${server}__${short}`).join(', ')}). It matches none of them; use the qualified name.`,
+      );
+      return true;
+    }
+    return false;
+  };
 }
 
 type Resolution = Awaited<ReturnType<typeof resolveCodeDefinedInternal>>;
@@ -298,7 +349,7 @@ export async function resolveClaudeAgentOptions(options: Options, args: ResolveO
           resolution.warnOnce,
           serverTools,
         );
-        denied = unselectedToolCalls(options, resolution.config, serverTools);
+        denied = unselectedToolCalls(options, resolution.config, serverTools, resolution.warnOnce);
       } catch (err) {
         if (err instanceof CannotRunError) {
           resolution.cannotRun(err.message);
