@@ -199,6 +199,8 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
   const roots = new Map<string, string>();
   const modelSpans = new Map<string, Span>();
   const toolSpans = new Map<string, { span: Span; settle: (outcome: { result?: unknown; error?: unknown }) => void }>();
+  // The root run each open span belongs to, so a run's cleanup ends only its own children.
+  const spanRoots = new Map<string, string>();
   const config = resolution.config;
   const captureContent = resolution.captureContent;
 
@@ -207,6 +209,7 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
     const root = roots.get(runId) ?? runId;
     return runs.get(root);
   };
+  const rootIdOf = (runId: string): string => roots.get(runId) ?? runId;
 
   const guard =
     <A extends unknown[]>(what: string, fn: (...args: A) => void) =>
@@ -252,6 +255,7 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
       });
     }
     modelSpans.set(runId, span);
+    spanRoots.set(runId, rootIdOf(runId));
   };
 
   return {
@@ -268,9 +272,20 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
       // the run was cancelled.
       run.onUnfinished((error, type) => {
         endRoot(runId);
-        for (const span of modelSpans.values()) failSpan(span, error, undefined, type);
-        for (const { span } of toolSpans.values())
-          failSpan(span, error, undefined, type === 'cancelled' ? 'cancelled' : 'tool_error');
+        for (const [id, root] of [...spanRoots]) {
+          if (root !== runId) continue;
+          spanRoots.delete(id);
+          const model = modelSpans.get(id);
+          if (model) {
+            modelSpans.delete(id);
+            failSpan(model, error, undefined, type);
+          }
+          const tool = toolSpans.get(id);
+          if (tool) {
+            toolSpans.delete(id);
+            failSpan(tool.span, error, undefined, type === 'cancelled' ? 'cancelled' : 'tool_error');
+          }
+        }
       });
       runs.set(runId, run);
     }) as CallbackHandlerMethods['handleChainStart'],
@@ -309,6 +324,7 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
       const run = rootOf(runId);
       if (!span || !config) return;
       modelSpans.delete(runId);
+      spanRoots.delete(runId);
       const generations = ((output as { generations?: unknown[][] })?.generations ?? []).flat();
       if (captureContent) {
         const messages = generations.map((g) => (g as { message?: unknown })?.message).filter(Boolean);
@@ -322,6 +338,7 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
       const span = modelSpans.get(runId);
       if (!span) return;
       modelSpans.delete(runId);
+      spanRoots.delete(runId);
       failSpan(span, err);
     }) as CallbackHandlerMethods['handleLLMError'],
     handleToolStart: guard(
@@ -342,12 +359,14 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
         const span = startToolSpan(name, toolCallId ?? runId, run.context);
         setToolCallContentAttributes(span, captureContent, { arguments: input });
         toolSpans.set(runId, { span, settle: run.toolCall(name, input) });
+        spanRoots.set(runId, rootIdOf(runId));
       },
     ) as CallbackHandlerMethods['handleToolStart'],
     handleToolEnd: guard('tool end', (output: unknown, runId: string) => {
       const open = toolSpans.get(runId);
       if (!open) return;
       toolSpans.delete(runId);
+      spanRoots.delete(runId);
       rootOf(runId)?.touch();
       setToolCallContentAttributes(open.span, captureContent, { result: output });
       open.span.setStatus({ code: SpanStatusCode.OK });
@@ -358,6 +377,7 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
       const open = toolSpans.get(runId);
       if (!open) return;
       toolSpans.delete(runId);
+      spanRoots.delete(runId);
       // A tool that failed on its own is `tool_error`; one ended by a cancellation is `cancelled`.
       failSpan(open.span, err, undefined, failureErrorType(err) === 'cancelled' ? 'cancelled' : 'tool_error');
       open.settle({ error: err });

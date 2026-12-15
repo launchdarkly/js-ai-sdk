@@ -576,11 +576,19 @@ function startRun(
     });
   });
 
-  const timer = setTimeout(
-    () => void state.unfinished(),
-    (options.runTimeoutSeconds ?? DEFAULT_RUN_TIMEOUT_SECONDS) * 1000,
-  );
-  (timer as { unref?: () => void }).unref?.();
+  // `runTimeoutSeconds` counts from the run's last signal, not its start: a run that keeps
+  // reporting stays open, and only one that stops reporting is ended as `run_unfinished`.
+  const timeoutMs = (options.runTimeoutSeconds ?? DEFAULT_RUN_TIMEOUT_SECONDS) * 1000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleTimeout = (delayMs: number) => {
+    timer = setTimeout(() => {
+      const idleMs = Date.now() - lastSignalAt;
+      if (idleMs >= timeoutMs) void state.unfinished();
+      else scheduleTimeout(timeoutMs - idleMs);
+    }, delayMs);
+    (timer as { unref?: () => void }).unref?.();
+  };
+  scheduleTimeout(timeoutMs);
 
   const finish = (): boolean => {
     if (ended) return false;

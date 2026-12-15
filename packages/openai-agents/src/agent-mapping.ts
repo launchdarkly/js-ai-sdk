@@ -58,7 +58,8 @@ export function mapVariationOntoAgent(
       const codeTool = codeTools.get(name);
       if (codeTool) {
         selected.push(variationTool.description ? { ...codeTool, description: variationTool.description } : codeTool);
-      } else if (typeof toolHandlers[name] === 'function') {
+      } else if (Object.hasOwn(toolHandlers, name) && typeof toolHandlers[name] === 'function') {
+        // Own entries only, so `constructor` or `toString` never resolves to `Object.prototype`.
         const handler = toolHandlers[name];
         selected.push(
           tool({

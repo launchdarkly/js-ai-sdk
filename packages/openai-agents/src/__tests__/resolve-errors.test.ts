@@ -27,6 +27,7 @@ import { AuthenticationError, InternalServerError, RateLimitError } from 'openai
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { resetCodeDefinedForTesting } from '../../../client/src/code-defined.js';
+import { SpanningModel } from '../handler.js';
 import { resolveOpenAIAgent } from '../resolve.js';
 
 process.env.OPENAI_API_KEY ??= 'test-key-not-used';
@@ -649,5 +650,20 @@ describe('the wrapped model keeps the Runner defaults', () => {
     await run(copy, 'hi');
     expect(requests[0].modelSettings.reasoning).toBeUndefined();
     expect(requests[0].modelSettings.text).toBeUndefined();
+  });
+});
+
+describe("a code agent's string model lookup", () => {
+  it('is tried again on the next turn after a lookup fails', async () => {
+    const response = { usage: { inputTokens: 1, outputTokens: 1 }, output: [], responseId: 'r' };
+    const model = { getResponse: vi.fn().mockResolvedValue(response), getStreamedResponse: vi.fn() };
+    const lookup = vi.fn().mockRejectedValueOnce(new Error('provider down')).mockResolvedValue(model);
+    const spanning = new SpanningModel(lookup, { model: { name: 'gpt-4o' } }, context.active(), false);
+    const request = { input: 'hi', modelSettings: {}, tools: [], handoffs: [], outputType: 'text' } as never;
+
+    await expect(spanning.getResponse(request)).rejects.toThrow('provider down');
+    await expect(spanning.getResponse(request)).resolves.toBe(response);
+    await expect(spanning.getResponse(request)).resolves.toBe(response);
+    expect(lookup).toHaveBeenCalledTimes(2);
   });
 });

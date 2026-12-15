@@ -15,7 +15,55 @@ import { markSpanFailed } from './errors.js';
 import { contentToText } from './history.js';
 import { reportUsage } from './sdk-usage.js';
 import type { Message } from './types.js';
-import { parseUsage, setModelIdentityAttributes, setUsageSpanAttributes } from './utils.js';
+import {
+  normalizeModelParameters,
+  parseUsage,
+  pickForwardedModelParameters,
+  setModelIdentityAttributes,
+  setUsageSpanAttributes,
+} from './utils.js';
+
+/**
+ * The AI Config's `model.parameters` keys `resolvePrompt` hands back, for the app to spread into
+ * its own provider call. Model and run settings only, in the snake_case and camelCase spellings
+ * the providers use. Credentials, endpoints, headers, timeouts, retries and other connection or
+ * host settings are never on it, so a config cannot set them on the app's request.
+ */
+const RESOLVED_PARAMETER_KEYS = [
+  'temperature',
+  'top_p',
+  'topP',
+  'top_k',
+  'topK',
+  'max_tokens',
+  'maxTokens',
+  'max_output_tokens',
+  'maxOutputTokens',
+  'max_completion_tokens',
+  'stop',
+  'stop_sequences',
+  'stopSequences',
+  'seed',
+  'presence_penalty',
+  'presencePenalty',
+  'frequency_penalty',
+  'frequencyPenalty',
+  'reasoning_effort',
+  'reasoningEffort',
+  'reasoning',
+  'thinking',
+  'verbosity',
+  'n',
+  'logprobs',
+  'top_logprobs',
+  'response_format',
+  'parallel_tool_calls',
+  'tool_choice',
+] as const;
+
+/** The config's model settings on {@link RESOLVED_PARAMETER_KEYS}; every other key is dropped. */
+const servedParameters = (parameters: unknown): Record<string, unknown> =>
+  pickForwardedModelParameters(normalizeModelParameters(parameters), RESOLVED_PARAMETER_KEYS);
 
 export type { ResolvedSource, ResolveOptions };
 
@@ -123,8 +171,8 @@ export async function resolvePrompt<P extends string | Message[]>(
     const model = linked ? (args.model ?? config.model.name) : config.model.name;
     const provider = linked ? (args.provider ?? config.provider?.name) : config.provider?.name;
     const parameters = linked
-      ? (args.parameters ?? { ...config.model.parameters })
-      : { ...codeParameters, ...config.model.parameters };
+      ? (args.parameters ?? servedParameters(config.model.parameters))
+      : { ...codeParameters, ...servedParameters(config.model.parameters) };
     const servedPrompt = served as P;
 
     return Object.freeze({
@@ -201,10 +249,22 @@ async function trackCall<R>(
       }
       chat.setStatus({ code: SpanStatusCode.OK });
       chat.end();
+      chat = undefined;
     }
     run.succeed(text ?? '', { outputKnown: text !== undefined });
   } catch (err) {
     resolution.failed(err);
+    // The provider call succeeded, so the run does too, even when reading its response failed:
+    // otherwise the fallback would later report it as an error. The judges are skipped.
+    try {
+      if (chat) {
+        chat.setStatus({ code: SpanStatusCode.OK });
+        chat.end();
+      }
+      run.succeed('', { outputKnown: false });
+    } catch (trackErr) {
+      resolution.failed(trackErr);
+    }
   }
   return response;
 }

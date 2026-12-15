@@ -91,6 +91,13 @@ type RunEntry = {
 /** How long the max-turns check waits for the transcript to catch up with the hooks. */
 const MAX_TURNS_POLL_MS = 2000;
 
+/**
+ * How long the max-turns condition must hold, with the transcript unchanged and no tool call
+ * started, before the run is ended. The CLI writes one transcript entry per content block, so a
+ * response can be partly written while its next sequential tool call has yet to start.
+ */
+const MAX_TURNS_SETTLE_MS = 250;
+
 /** The text Claude Code writes to the transcript when the user interrupts a turn. */
 const INTERRUPT_MARKER = '[Request interrupted by user';
 
@@ -213,7 +220,8 @@ function withTrackingHooks(
    * `maxTurns`-th model response have all run. Checked after each tool call settles: when the
    * transcript holds `maxTurns` responses and every tool call of the last one has settled, the run
    * is over. The CLI writes the transcript a little behind its hooks, so the check is repeated for
-   * up to {@link MAX_TURNS_POLL_MS} while the run stays open and no tool call starts.
+   * up to {@link MAX_TURNS_POLL_MS} while the run stays open and no tool call starts, and the
+   * condition must hold unchanged for {@link MAX_TURNS_SETTLE_MS} before the run is ended.
    */
   const checkMaxTurns = async (sessionId: string, entry: RunEntry) => {
     const maxTurns = copy.maxTurns;
@@ -221,6 +229,9 @@ function withTrackingHooks(
     const deadline = Date.now() + MAX_TURNS_POLL_MS;
     const check = entry.maxTurnsCheck + 1;
     entry.maxTurnsCheck = check;
+    // When the condition was first seen, and what the transcript held then.
+    let metSince: number | undefined;
+    let metKey = '';
     // Stops when the run ends, a tool call starts, or a later check takes over.
     while (runs.get(sessionId) === entry && entry.toolSpans.size === 0 && entry.maxTurnsCheck === check) {
       const turns = await readTurns(entry.transcriptPath, entry.transcriptOffset);
@@ -228,7 +239,13 @@ function withTrackingHooks(
         .map((block) => block as { type?: unknown; id?: unknown })
         .filter((block) => block.type === 'tool_use' && typeof block.id === 'string')
         .map((block) => block.id as string);
-      if (turns.length >= maxTurns && toolIds.length > 0 && toolIds.every((id) => entry.settledTools.has(id))) {
+      const met = turns.length >= maxTurns && toolIds.length > 0 && toolIds.every((id) => entry.settledTools.has(id));
+      const key = `${turns.length}\0${toolIds.join('\0')}`;
+      if (!met) metSince = undefined;
+      else if (metSince === undefined || key !== metKey) {
+        metSince = Date.now();
+        metKey = key;
+      } else if (Date.now() - metSince >= MAX_TURNS_SETTLE_MS) {
         if (runs.get(sessionId) !== entry || entry.toolSpans.size > 0) return;
         await failRun(
           sessionId,
@@ -238,7 +255,7 @@ function withTrackingHooks(
         );
         return;
       }
-      if (Date.now() >= deadline) return;
+      if (Date.now() >= deadline + (met ? MAX_TURNS_SETTLE_MS : 0)) return;
       await new Promise((resolve) => setTimeout(resolve, 50).unref?.());
     }
   };
@@ -264,8 +281,12 @@ function withTrackingHooks(
             const previous = runs.get(input.session_id);
             if (previous) {
               // A new prompt on a session whose last run never reported an end: that run is over.
-              const transcript = await readFile(previous.transcriptPath, 'utf8').catch(() => '');
-              const interrupted = transcript.slice(previous.transcriptOffset).includes(INTERRUPT_MARKER);
+              // The offset is a byte count, so the bytes are sliced before they are decoded.
+              const transcript = await readFile(previous.transcriptPath).catch(() => Buffer.alloc(0));
+              const interrupted = transcript
+                .subarray(previous.transcriptOffset)
+                .toString('utf8')
+                .includes(INTERRUPT_MARKER);
               await failRun(
                 input.session_id,
                 previous,

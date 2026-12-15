@@ -443,10 +443,19 @@ export class SpanningModel implements Model {
 
   private resolvedInner?: Promise<Model>;
 
-  /** The wrapped model, resolved once: a code agent's model name is resolved on its first turn. */
+  /**
+   * The wrapped model, resolved once: a code agent's model name is resolved on its first turn. A
+   * lookup that fails is not kept, so a later turn tries again.
+   */
   private resolveInner(): Promise<Model> {
     if (typeof this.inner !== 'function') return Promise.resolve(this.inner);
-    this.resolvedInner ??= this.inner();
+    if (!this.resolvedInner) {
+      const pending = this.inner();
+      this.resolvedInner = pending;
+      pending.catch(() => {
+        if (this.resolvedInner === pending) this.resolvedInner = undefined;
+      });
+    }
     return this.resolvedInner;
   }
 

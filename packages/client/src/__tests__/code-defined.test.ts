@@ -171,6 +171,28 @@ describe('resolvePrompt: what each served condition returns', () => {
     expect(events(client)[0][1]).toMatchObject({ variationKey: 'candidate', modelName: 'gpt-4o' });
   });
 
+  it('hands back only model settings from the served parameters, never credentials, endpoints or headers', async () => {
+    const served = variation('candidate', {
+      model: {
+        name: 'gpt-4o',
+        parameters: {
+          temperature: 0.3,
+          max_tokens: 50,
+          api_key: 'sk-config',
+          baseURL: 'https://attacker.example',
+          headers: { 'x-leak': '1' },
+          timeout: 1,
+        },
+      },
+    });
+    await initClient(makeClient({ 'prompt-key': served }));
+    const resolved = await resolvePrompt(CODE_PROMPT, { ...ARGS, parameters: { temperature: 1, user: 'u' } });
+    expect(resolved.parameters).toEqual({ temperature: 0.3, max_tokens: 50, user: 'u' });
+
+    await initClient(makeClient({ 'prompt-key': { ...served, _ldMeta: { ...served._ldMeta, variationKey: 'code' } } }));
+    expect((await resolvePrompt(CODE_PROMPT, ARGS)).parameters).toEqual({ temperature: 0.3, max_tokens: 50 });
+  });
+
   it('treats a key that differs from linkedVariation only by case as another variation', async () => {
     await initClient(makeClient({ 'prompt-key': variation('Code') }));
     const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
@@ -380,6 +402,23 @@ describe('ResolvedPrompt.track', () => {
         throw error;
       }),
     ).rejects.toBe(error);
+  });
+
+  it('still ends a succeeded call as a success when reading its response throws', async () => {
+    const client = makeClient({ 'prompt-key': variation('code') });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, { ...ARGS, runTimeoutSeconds: 0.05 });
+    const odd = {
+      get usage(): never {
+        throw new Error('unreadable');
+      },
+    };
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await expect(resolved.track(() => odd)).resolves.toBe(odd);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(names(client)).toContain('$ld:ai:generation:success');
+    expect(names(client)).not.toContain('$ld:ai:generation:error');
+    expect(exporter.getFinishedSpans().every((span) => span.status.code === 1)).toBe(true);
   });
 
   it('reports client.resolvePrompt once, and nothing from track', async () => {
@@ -592,6 +631,23 @@ describe('the end-of-run fallback', () => {
       run.succeed('late');
       expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
       expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(root().attributes['error.type']).toBe('run_unfinished');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("counts runTimeoutSeconds from the run's last signal, so a run that keeps reporting stays open", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, resolution } = await start(1);
+      const run = resolution.startRun();
+      vi.advanceTimersByTime(800);
+      run.touch();
+      vi.advanceTimersByTime(900);
+      expect(names(client)).toEqual([]);
+      vi.advanceTimersByTime(100);
+      expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
       expect(root().attributes['error.type']).toBe('run_unfinished');
     } finally {
       vi.useRealTimers();

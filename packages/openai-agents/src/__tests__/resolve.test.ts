@@ -578,6 +578,20 @@ describe('mapVariationOntoAgent', () => {
     expect(codeLogs('debug')).toHaveLength(1);
   });
 
+  it('never offers a variation tool named after an Object.prototype member', () => {
+    const changes = mapVariationOntoAgent(
+      new Agent({ name: 'a' }),
+      config({
+        tools: {
+          constructor: { name: 'constructor', type: 'function', parameters: {} },
+          toString: { name: 'toString', type: 'function', parameters: {} },
+        },
+      }),
+      { instructions: undefined },
+    );
+    expect(changes.tools ?? []).toEqual([]);
+  });
+
   it('selects code tools by name, replaces their description, and keeps their function', () => {
     const other = tool({ name: 'other', description: 'o', parameters: z.object({}), execute: async () => '' });
     const agent = new Agent({ name: 'a', tools: [lookup, other] });

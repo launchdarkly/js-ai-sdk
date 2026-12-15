@@ -316,7 +316,8 @@ describe('tracking a run', () => {
     await toolTurn(copy, 'm1');
     expect(names(client)).not.toContain('$ld:ai:generation:error');
     await toolTurn(copy, 'm2', 'PostToolUseFailure');
-    await new Promise((r) => setTimeout(r, 20));
+    // The condition must hold, with the transcript unchanged, for the settle window.
+    await new Promise((r) => setTimeout(r, 400));
     expect(names(client)).toEqual([
       '$ld:ai:tool_call',
       '$ld:ai:tool_call',
@@ -352,8 +353,36 @@ describe('tracking a run', () => {
       [{ type: 'tool_use', id: 't-m1', name: 'Read', input: {} }],
       '2026-01-01T00:00:01.000Z',
     );
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 450));
     expect(roots()[0].attributes['error.type']).toBe('error_max_turns');
+  });
+
+  it('does not end a run at maxTurns while its last response is still being written', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(
+      { ...codeOptions(), maxTurns: 1 },
+      { ...ARGS, runTimeoutSeconds: 600 },
+    );
+    writeFileSync(transcript, '');
+    await fire(copy, 'UserPromptSubmit', { prompt: 'hi' });
+    // The CLI has written only the first tool_use block of a response that asks for two tools.
+    assistant(
+      'm1',
+      'claude-haiku-4-5',
+      { input_tokens: 10, output_tokens: 2 },
+      [{ type: 'tool_use', id: 't-a', name: 'Read', input: {} }],
+      '2026-01-01T00:00:01.000Z',
+    );
+    await fire(copy, 'PreToolUse', { tool_name: 'Read', tool_input: {}, tool_use_id: 't-a' });
+    await fire(copy, 'PostToolUse', { tool_name: 'Read', tool_input: {}, tool_response: 'ok', tool_use_id: 't-a' });
+    // The second, sequential tool starts inside the settle window.
+    await new Promise((r) => setTimeout(r, 100));
+    await fire(copy, 'PreToolUse', { tool_name: 'Read', tool_input: {}, tool_use_id: 't-b' });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(names(client)).not.toContain('$ld:ai:generation:error');
+    await fire(copy, 'PostToolUse', { tool_name: 'Read', tool_input: {}, tool_response: 'ok', tool_use_id: 't-b' });
+    await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+    expect(names(client)).toContain('$ld:ai:generation:success');
   });
 
   it('does not end a run below maxTurns, or one whose last response asks for no tool', async () => {
@@ -417,6 +446,17 @@ describe('tracking a run', () => {
     expect(roots()[0].attributes['error.type']).toBe(type);
     await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Second.' });
     expect(names(client).filter((n) => n === '$ld:ai:generation:success')).toHaveLength(1);
+  });
+
+  it('finds the interrupt marker after non-ASCII text earlier in the session', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), { ...ARGS, runTimeoutSeconds: 600 });
+    // Two bytes per character, so the run's byte offset is past the marker's character index.
+    writeFileSync(transcript, `${JSON.stringify({ type: 'user', message: { content: 'é'.repeat(400) } })}\n`);
+    await fire(copy, 'UserPromptSubmit', { prompt: 'first' });
+    line({ type: 'user', message: { content: [{ type: 'text', text: '[Request interrupted by user]' }] } });
+    await fire(copy, 'UserPromptSubmit', { prompt: 'second' });
+    expect(roots()[0].attributes['error.type']).toBe('cancelled');
   });
 
   describe('a run ended by the fallback tracks the tokens in its transcript', () => {

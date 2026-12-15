@@ -287,6 +287,36 @@ describe('tracking a run through the callbacks', () => {
     }
   });
 
+  it("ends only the failing run's spans, leaving a concurrent run's open chat span to finish OK", async () => {
+    await serve(variation('code'));
+    let release: () => void = () => {};
+    let started: () => void = () => {};
+    const inFlight = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    class GatedModel extends ScriptedModel {
+      async _generate() {
+        started();
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return super._generate();
+      }
+    }
+    const slow = new GatedModel([reply('slow answer')]);
+    const failing = new ScriptedModel([new Error('model down')]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: slow as never });
+    const pending = runAgent(resolved, slow);
+    await inFlight;
+    await expect(runAgent(resolved, failing)).rejects.toThrow('model down');
+    expect(spans().filter((s) => s.name.startsWith('chat') && s.status.code !== 2)).toHaveLength(0);
+    release();
+    await pending;
+    const okChats = spans().filter((s) => s.name.startsWith('chat') && s.status.code === 1);
+    expect(okChats).toHaveLength(1);
+    expect(okChats[0].attributes['error.type']).toBeUndefined();
+  });
+
   it('hands the app the result when the client track throws', async () => {
     await serve(variation('code'));
     client.track.mockImplementation(() => {

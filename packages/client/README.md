@@ -930,7 +930,7 @@ const completion = await resolved.track(
 | --- | --- | --- |
 | `linkedVariation`, owned by code (`_ldMeta.managedInCode` is `true` or absent) | The code's prompt, unchanged, with `source: 'linked'`. LaunchDarkly's copy is never applied to it, even when the two differ | Yes, under the linked variation |
 | `linkedVariation`, owned by LaunchDarkly (`_ldMeta.managedInCode` is `false`, for example after `ldcli sync prompts detach`) | LaunchDarkly's content, exactly as for another variation, with `source: 'variation'`. Logged once at info per variation version | Yes, under the linked variation |
-| Another variation, such as an experiment arm or a guarded rollout's candidate | That variation's prompt, rendered with `variables` and `ldContext`, in the shape you passed, with its model, provider and parameters merged over yours, and `source: 'variation'` | Yes, under that variation |
+| Another variation, such as an experiment arm or a guarded rollout's candidate | That variation's prompt, rendered with `variables` and `ldContext`, in the shape you passed, with its model, provider and parameters merged over yours, and `source: 'variation'`. Only the config's model settings (temperature, token limits, stop sequences, reasoning and the like) are returned as parameters; credentials, endpoints and headers in the config never are | Yes, under that variation |
 | Nothing the code can run: the config is off, missing, invalid, or the client is unreachable | Your own values, with `source: 'fallback'` | No. The condition is logged once |
 
 - **`linkedVariation` is required.** It is the only argument that rejects: an empty value is a programming error. A served variation whose key differs only by case is another variation.
