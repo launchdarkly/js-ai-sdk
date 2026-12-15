@@ -994,7 +994,8 @@ describe('the end-of-run fallback', () => {
         variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
       },
     };
-    await initClient(makeClient({ 'prompt-key': served }));
+    const client = makeClient({ 'prompt-key': served });
+    await initClient(client);
     const resolution = await resolveCodeDefinedInternal({
       options: { ...ARGS, handlers: [shadow] },
       tracerName: 'test',
@@ -1005,10 +1006,18 @@ describe('the end-of-run fallback', () => {
     run.succeed('answer');
     await new Promise((r) => setTimeout(r, 20));
     expect(order).toEqual([]);
+    client.flush.mockClear();
     process.emit('beforeExit', 0);
     await waitForCodeRunsForTesting();
     while (!order.includes('shadow')) await new Promise((r) => setTimeout(r, 1));
     expect(order).toEqual(['shadow']);
+    // The work it started is flushed once it settles, and the shadow's events at the next exit.
+    await new Promise((r) => setTimeout(r, 10));
+    expect(client.flush).toHaveBeenCalledTimes(1);
+    process.emit('beforeExit', 0);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(client.flush).toHaveBeenCalledTimes(2);
+    expect(events(client).some(([n]) => n.startsWith('$ld:ai-shadow:'))).toBe(true);
   });
 
   it('ends open runs and flushes when the process is about to exit', async () => {

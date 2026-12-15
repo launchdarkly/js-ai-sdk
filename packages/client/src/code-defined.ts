@@ -115,6 +115,8 @@ type CodeDefinedState = {
   shutdownGeneration: number;
   /** Releases the judges and shadows held until a framework's runner returns, for `beforeExit`. */
   held: Set<() => void>;
+  /** Set when `beforeExit` started held work, so the next `beforeExit` flushes what it recorded. */
+  flushAtExit?: boolean;
 };
 const STATE_KEY = Symbol.for('@launchdarkly/ai-server:code-defined');
 function shared(): CodeDefinedState {
@@ -386,20 +388,34 @@ function watchProcessExit(): void {
   const key = Symbol.for('@launchdarkly/ai-server:code-defined:beforeExit');
   if (slot[key] || typeof g.process?.once !== 'function') return;
   slot[key] = true;
+  const flush = () => {
+    try {
+      return Promise.resolve(getClient().flush()).catch(() => {});
+    } catch {
+      // No client: nothing to flush.
+      return undefined;
+    }
+  };
   const onBeforeExit = () => {
     slot[key] = false;
     // Nothing is left running, so a framework's runner has returned: held judges and shadows start
-    // now, and their work keeps the process alive until it is done.
-    for (const release of [...processState.held]) release();
+    // now, and their work keeps the process alive. Once it settles the client is flushed, and the
+    // exit is watched again, so the events of shadows still running are flushed at the next one.
+    const held = [...processState.held];
+    for (const release of held) release();
+    if (held.length > 0) {
+      processState.flushAtExit = true;
+      void Promise.allSettled([...background]).then(() => {
+        watchProcessExit();
+        return flush();
+      });
+    } else if (processState.flushAtExit) {
+      processState.flushAtExit = false;
+      void flush();
+    }
     if (openRuns.size === 0) return;
     // The pending ends keep the event loop alive until they settle; then the client is flushed.
-    void Promise.allSettled([...openRuns].map((run) => run.unfinished())).then(() => {
-      try {
-        return Promise.resolve(getClient().flush()).catch(() => {});
-      } catch {
-        // No client: nothing to flush.
-      }
-    });
+    void Promise.allSettled([...openRuns].map((run) => run.unfinished())).then(flush);
   };
   g.process.once('beforeExit', onBeforeExit);
 }
