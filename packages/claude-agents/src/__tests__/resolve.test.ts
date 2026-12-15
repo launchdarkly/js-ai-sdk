@@ -189,6 +189,76 @@ describe('resolveClaudeAgentOptions: what each served condition returns', () => 
     expect(copy.allowedTools).toEqual(['mcp__tools__lookup']);
     // allowedTools only pre-approves: the unselected code tools are removed from the model's context.
     expect(copy.disallowedTools).toEqual(['mcp__tools__write', 'Read']);
+    // The code left `tools` unset, so Claude Code would offer its default built-ins: the built-ins
+    // offered become the selected ones, none here. The code's MCP servers are kept.
+    expect(copy.tools).toEqual([]);
+  });
+
+  it('denies calls to the tools the variation does not select, after the code PreToolUse hooks run', async () => {
+    await serve(
+      variation('candidate', {
+        tools: { lookup: { name: 'lookup', type: 'function', parameters: { type: 'object', properties: {} } } },
+      }),
+    );
+    const seen: string[] = [];
+    const codeDeny = vi.fn(async (input: HookInput) => {
+      const name = (input as { tool_name?: string }).tool_name ?? '';
+      seen.push(name);
+      return name === 'mcp__tools__lookup'
+        ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const } }
+        : { continue: true };
+    });
+    const options = { ...codeOptions(), hooks: { PreToolUse: [{ hooks: [codeDeny] }] } };
+    const copy = await resolveClaudeAgentOptions(options, ARGS);
+    const decisions = async (toolName: string) => {
+      const out: unknown[] = [];
+      for (const matcher of copy.hooks?.PreToolUse ?? []) {
+        for (const hook of matcher.hooks) {
+          out.push(
+            await hook(
+              {
+                session_id: 's1',
+                transcript_path: transcript,
+                cwd: '/',
+                hook_event_name: 'PreToolUse',
+                tool_name: toolName,
+                tool_input: {},
+                tool_use_id: 't1',
+              } as HookInput,
+              't1',
+              { signal: new AbortController().signal },
+            ),
+          );
+        }
+      }
+      return out;
+    };
+    const decisionOf = (out: unknown[]) =>
+      out.map(
+        (o) => (o as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision,
+      );
+
+    // The code's own hook runs first, every time, and its deny stands: the copy never allows.
+    expect(decisionOf(await decisions('mcp__tools__lookup'))).toEqual(['deny', undefined, undefined]);
+    const unselected = await decisions('mcp__tools__write');
+    expect(decisionOf(unselected)).toEqual([undefined, undefined, 'deny']);
+    expect(unselected[2]).toMatchObject({
+      hookSpecificOutput: { permissionDecisionReason: 'This tool is not enabled for this configuration.' },
+    });
+    expect(decisionOf(await decisions('Read'))).toEqual([undefined, undefined, 'deny']);
+    expect(seen).toEqual(['mcp__tools__lookup', 'mcp__tools__write', 'Read']);
+    // The code's options are unchanged.
+    expect(options.hooks.PreToolUse).toHaveLength(1);
+  });
+
+  it('adds no deny hook on the linked variation, or when the variation selects no tools', async () => {
+    await serve(variation('code'));
+    const linked = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    expect(linked.hooks?.PreToolUse).toHaveLength(1);
+    await shutdown();
+    await serve(variation('candidate'));
+    const unselecting = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    expect(unselecting.hooks?.PreToolUse).toHaveLength(1);
   });
 
   it('returns the code options, untracked, for a provider the Claude Agent SDK cannot reach, and warns once', async () => {
@@ -664,6 +734,21 @@ describe('mapVariationOntoOptions', () => {
     expect(changes.tools).toEqual(['Read']);
     expect(changes.allowedTools).toEqual(['mcp__tools__lookup', 'Read']);
     expect(changes.disallowedTools).toEqual(['Bash', 'Grep', 'mcp__tools__write', 'Glob']);
+  });
+
+  it('limits the default built-ins to the selected ones when the code sets no tools list or a preset', () => {
+    const selecting = config({
+      tools: { lookup: { name: 'lookup', type: 'function' }, Read: { name: 'Read', type: 'function' } },
+    });
+    const allowedTools = ['mcp__tools__lookup', 'Read', 'Bash'];
+    const servers = { tools: { type: 'stdio' as const, command: 'x' } };
+    for (const tools of [undefined, { type: 'preset' as const, preset: 'claude_code' as const }]) {
+      const changes = mapVariationOntoOptions({ allowedTools, tools, mcpServers: servers }, selecting, undefined);
+      expect(changes.tools).toEqual(['Read']);
+      expect(changes.allowedTools).toEqual(['mcp__tools__lookup', 'Read']);
+      expect(changes.disallowedTools).toEqual(['Bash']);
+      expect(changes).not.toHaveProperty('mcpServers');
+    }
   });
 
   it('adds no disallowedTools when the variation selects every code tool', () => {

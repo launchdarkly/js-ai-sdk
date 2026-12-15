@@ -78,12 +78,40 @@ export function mapVariationOntoOptions(
     const unselected = [...new Set([...(options.allowedTools ?? []), ...listed])].filter((name) => !selected(name));
     if (options.allowedTools) changes.allowedTools = options.allowedTools.filter(selected);
     if (Array.isArray(options.tools)) changes.tools = options.tools.filter(selected);
+    else {
+      // No list (unset, or a preset): Claude Code would offer its default built-in tools, which the
+      // selection could not otherwise remove. The built-ins offered become the selected ones from
+      // `allowedTools`; MCP tools come from the code's MCP servers, which are kept.
+      changes.tools = (options.allowedTools ?? []).filter((name) => selected(name) && !name.startsWith('mcp__'));
+    }
     if (unselected.length > 0) {
       const disallowed = options.disallowedTools ?? [];
       changes.disallowedTools = [...disallowed, ...unselected.filter((name) => !disallowed.includes(name))];
     }
   }
   return changes;
+}
+
+/** The reason a call to a tool the served variation does not select is denied with. */
+export const UNSELECTED_TOOL_REASON = 'This tool is not enabled for this configuration.';
+
+/**
+ * Which tool calls to deny when the served variation selects among the code's tools: a code tool
+ * it does not select (from `allowedTools` and a `tools` list), and any MCP tool it does not select.
+ * `disallowedTools` removes built-in and stdio MCP tools from the model's request, but the bundled
+ * CLI still offers a tool of an in-process SDK MCP server (`createSdkMcpServer`), so its calls are
+ * denied instead. `undefined` when the variation selects nothing.
+ */
+export function unselectedToolCalls(
+  options: Options,
+  config: AiConfigRep,
+): ((toolName: string) => boolean) | undefined {
+  if (!config.tools) return undefined;
+  const keys = new Set(Object.keys(config.tools));
+  const selected = (name: string) => keys.has(toolKey(name));
+  const listed = Array.isArray(options.tools) ? options.tools : [];
+  const unselected = new Set([...(options.allowedTools ?? []), ...listed].filter((name) => !selected(name)));
+  return (name) => unselected.has(name) || (name.startsWith('mcp__') && !selected(name));
 }
 
 type Resolution = Awaited<ReturnType<typeof resolveCodeDefinedInternal>>;
@@ -166,9 +194,11 @@ export async function resolveClaudeAgentOptions(options: Options, args: ResolveO
 
   try {
     let changes: Partial<Options> = {};
+    let denied: ((toolName: string) => boolean) | undefined;
     if (resolution.source === 'variation') {
       try {
         changes = mapVariationOntoOptions(options, resolution.config, resolution.instructions());
+        denied = unselectedToolCalls(options, resolution.config);
       } catch (err) {
         if (err instanceof CannotRunError) {
           resolution.cannotRun(err.message);
@@ -178,7 +208,7 @@ export async function resolveClaudeAgentOptions(options: Options, args: ResolveO
       }
     }
     const copy: Options = { ...options, ...changes };
-    copy.hooks = withTrackingHooks(options.hooks, resolution, copy);
+    copy.hooks = withTrackingHooks(options.hooks, resolution, copy, denied);
     resolution.watch(copy);
     return copy;
   } catch (err) {
@@ -192,6 +222,7 @@ function withTrackingHooks(
   codeHooks: Options['hooks'],
   resolution: Resolution,
   copy: Options,
+  denied?: (toolName: string) => boolean,
 ): NonNullable<Options['hooks']> {
   const runs = new Map<string, RunEntry>();
   const captureContent = resolution.captureContent;
@@ -348,6 +379,8 @@ function withTrackingHooks(
             if (input.hook_event_name !== 'PreToolUse') return;
             const entry = runs.get(input.session_id);
             if (!entry) return;
+            // A denied call never runs, so it gets no tool span.
+            if (denied?.(input.tool_name)) return;
             const name = toolKey(input.tool_name);
             const span = trace.getTracer(TRACER_NAME).startSpan(`execute_tool ${name}`, undefined, entry.run.context);
             span.setAttribute('gen_ai.operation.name', 'execute_tool');
@@ -439,6 +472,26 @@ function withTrackingHooks(
       },
     ],
   };
+
+  if (denied) {
+    // Appended after the code's own PreToolUse hooks, which still run. A deny only ever adds a
+    // denial: it never allows a call, so a call the code's hooks deny stays denied.
+    ours.PreToolUse = ours.PreToolUse ?? [];
+    ours.PreToolUse.push({
+      hooks: [
+        async (input) => {
+          if (input.hook_event_name !== 'PreToolUse' || !denied(input.tool_name)) return { continue: true };
+          return {
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: UNSELECTED_TOOL_REASON,
+            },
+          };
+        },
+      ],
+    });
+  }
 
   const merged: Partial<Record<HookEvent, HookCallbackMatcher[]>> = { ...codeHooks };
   for (const [event, matchers] of Object.entries(ours) as Array<[HookEvent, HookCallbackMatcher[]]>) {
