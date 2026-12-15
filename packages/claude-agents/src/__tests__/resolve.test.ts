@@ -187,6 +187,8 @@ describe('resolveClaudeAgentOptions: what each served condition returns', () => 
     expect(copy.systemPrompt).toBe('Served prompt for u1.');
     expect(copy.model).toBe('claude-sonnet-4-5');
     expect(copy.allowedTools).toEqual(['mcp__tools__lookup']);
+    // allowedTools only pre-approves: the unselected code tools are removed from the model's context.
+    expect(copy.disallowedTools).toEqual(['mcp__tools__write', 'Read']);
   });
 
   it('returns the code options, untracked, for a provider the Claude Agent SDK cannot reach, and warns once', async () => {
@@ -646,8 +648,38 @@ describe('mapVariationOntoOptions', () => {
     expect(changes.effort).toBe('high');
   });
 
+  it('removes every code tool the variation does not select, from a tools list too, keeping the code disallowedTools', () => {
+    const selecting = config({
+      tools: { lookup: { name: 'lookup', type: 'function' }, Read: { name: 'Read', type: 'function' } },
+    });
+    const changes = mapVariationOntoOptions(
+      {
+        tools: ['Read', 'Grep', 'Glob'],
+        allowedTools: ['mcp__tools__lookup', 'mcp__tools__write', 'Read'],
+        disallowedTools: ['Bash', 'Grep'],
+      },
+      selecting,
+      undefined,
+    );
+    expect(changes.tools).toEqual(['Read']);
+    expect(changes.allowedTools).toEqual(['mcp__tools__lookup', 'Read']);
+    expect(changes.disallowedTools).toEqual(['Bash', 'Grep', 'mcp__tools__write', 'Glob']);
+  });
+
+  it('adds no disallowedTools when the variation selects every code tool', () => {
+    const changes = mapVariationOntoOptions(
+      { allowedTools: ['Read'] },
+      config({ tools: { Read: { name: 'Read', type: 'function' } } }),
+      undefined,
+    );
+    expect(changes).not.toHaveProperty('disallowedTools');
+  });
+
   it('leaves the code allowedTools unchanged when the variation has no tools', () => {
-    expect(mapVariationOntoOptions({ allowedTools: ['Read'] }, config(), undefined)).not.toHaveProperty('allowedTools');
+    const changes = mapVariationOntoOptions({ allowedTools: ['Read'], tools: ['Read'] }, config(), undefined);
+    expect(changes).not.toHaveProperty('allowedTools');
+    expect(changes).not.toHaveProperty('tools');
+    expect(changes).not.toHaveProperty('disallowedTools');
   });
 
   it('accepts Bedrock and refuses other providers', () => {

@@ -67,9 +67,21 @@ export function mapVariationOntoOptions(
     changes.env = options.env ? { ...options.env, [MAX_OUTPUT_TOKENS_ENV]: env[MAX_OUTPUT_TOKENS_ENV] } : env;
   }
 
-  if (config.tools && options.allowedTools) {
+  if (config.tools) {
+    // The variation selects among the code's tools: the names in `allowedTools` and in a `tools`
+    // list. `allowedTools` only pre-approves a tool and does not take it out of the model's context,
+    // so a tool the variation does not select also goes into `disallowedTools`, which removes it,
+    // and out of a `tools` list.
     const keys = new Set(Object.keys(config.tools));
-    changes.allowedTools = options.allowedTools.filter((name) => keys.has(toolKey(name)));
+    const selected = (name: string) => keys.has(toolKey(name));
+    const listed = Array.isArray(options.tools) ? options.tools : [];
+    const unselected = [...new Set([...(options.allowedTools ?? []), ...listed])].filter((name) => !selected(name));
+    if (options.allowedTools) changes.allowedTools = options.allowedTools.filter(selected);
+    if (Array.isArray(options.tools)) changes.tools = options.tools.filter(selected);
+    if (unselected.length > 0) {
+      const disallowed = options.disallowedTools ?? [];
+      changes.disallowedTools = [...disallowed, ...unselected.filter((name) => !disallowed.includes(name))];
+    }
   }
   return changes;
 }
@@ -108,7 +120,8 @@ const INTERRUPT_MARKER = '[Request interrupted by user';
  * - When LaunchDarkly serves `linkedVariation`, the returned options are a copy with the code's own
  *   content, unchanged.
  * - When it serves another variation, the copy has that variation's system prompt (appended to a
- *   `preset`), model, model parameters and tool selection (`allowedTools` filtered to its tools).
+ *   `preset`), model, model parameters and tool selection (`allowedTools` and a `tools` list
+ *   filtered to its tools, and every code tool it does not select added to `disallowedTools`).
  * - When the config is off, missing or unreachable, or the variation's provider is not Anthropic or
  *   Bedrock, the code's own options are returned, untracked, and the condition is logged once.
  *
