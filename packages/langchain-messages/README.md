@@ -9,7 +9,7 @@ Pass `{ providers: ['Bedrock'] }` to `createLangChainMessagesHandler` (and to `l
 ## Installation
 
 ```bash
-yarn add @launchdarkly/ai-server @launchdarkly/ai-langchain-messages dotenv
+yarn add @launchdarkly/ai-server @launchdarkly/ai-langchain-messages @opentelemetry/api dotenv
 ```
 
 The default model is `ChatOpenAI`, so set `OPENAI_API_KEY` unless you pass a custom `BaseChatModel`.

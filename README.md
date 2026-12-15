@@ -106,7 +106,7 @@ Packages are versioned independently, so their version numbers can differ. Each 
 <!-- experimental-features:start (generated; do not edit by hand) -->
 ## Experimental features
 
-No feature is experimental now. Experimental features are imported from `@launchdarkly/ai-server/experimental`. Their names and behavior may change in a minor release, and every change is listed under **Experimental** in the changelog.
+No feature is experimental now. The `@launchdarkly/ai-server/experimental` subpath holds only the deprecated `shadowConfig()` and `runShadow()` wrappers, which delegate to the core shadow request support in `config()` and stay until the next major release. A feature added to that subpath later may change in a minor release, and the changelog lists its changes under **Experimental** once the feature has a row in `changelog-sections`.
 
 <!-- experimental-features:end -->
 
@@ -290,7 +290,7 @@ await shutdown();
 
 Orchestrates a multi-agent workflow defined in a LaunchDarkly agent graph flag (a root agent plus directed edges). The SDK uses a **model-driven router**: it starts at the root node, presents outgoing edges as handoff choices to the model, and follows whichever edge the model selects — threading both the original user request and the previous node's response into each subsequent node. The loop terminates when the model produces a final answer (no edge selected), a leaf node is reached, a cycle is detected, or the step cap is hit.
 
-Because each node runs through the same path as `config()`, every node emits its own telemetry and judges, tagged with the graph key. Graph-level `$ld:ai:graph:`* events wrap the full run.
+Because each node runs through the same path as `config()`, every node emits its own telemetry and judges, tagged with the graph key. Graph-level `$ld:ai:graph:`* events wrap the full run. Each node entry is its own run with its own run id, which its `$ld:ai:generation:*`, `$ld:ai:duration:total`, `$ld:ai:tokens:*` and `$ld:ai:tool_call` events carry, so a node reached twice counts as two runs. Only the `$ld:ai:graph:*` events and the `launchdarkly.graph` span carry the graph run's id. The native graph adapters (`toLangGraph`, `toOpenAIAgents`, `toLiteLLMAgents`, `toClaudeAgents`, `toVercelAgents`) work the same way. A failed or cancelled run sends `$ld:ai:graph:duration:total` and `$ld:ai:graph:invocation_failure` once.
 
 
 | Argument               | Type                                    | Required | Description                                                  |
@@ -578,7 +578,7 @@ const result2 = await config({
 
 Every handler wraps its provider call in an OpenTelemetry span following [Gen AI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/). The core client also emits LaunchDarkly AI telemetry events (duration, token counts, generation success/failure) automatically on every `config().invoke()` call. No extra instrumentation code is required.
 
-When running inside `graph()`, every node's events carry the graph key, tool invocations emit `$ld:ai:tool_call`, and the graph run itself emits graph-level events (`$ld:ai:graph:invocation_success`/`invocation_failure`, `duration:total`, `total_tokens`, `path`, `handoff_success`/`handoff_failure`, `redirect`).
+When running inside `graph()`, every node's events carry the graph key, tool invocations emit `$ld:ai:tool_call`, and the graph run itself emits graph-level events (`$ld:ai:graph:invocation_success`/`invocation_failure` (a cancelled run, or a stream you stop reading before `done`, is a failure), `duration:total`, `total_tokens`, `path`, `handoff_success`/`handoff_failure`, `redirect`).
 
 ### Optional peer dependencies
 
