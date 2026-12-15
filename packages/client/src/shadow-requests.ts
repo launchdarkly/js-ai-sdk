@@ -326,6 +326,7 @@ async function execute(task: ShadowTask, handlers: ProviderHandler[]): Promise<S
         spanAttributes: task.spanAttributes,
         featureFlagEvent: false,
         mapEventKey: shadowEventKey,
+        trackSpentOnFailure: true,
       }),
     );
     trackData = { ...result.trackData, ...task.trackData };

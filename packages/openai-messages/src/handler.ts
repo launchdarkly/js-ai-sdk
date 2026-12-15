@@ -8,12 +8,14 @@ import {
   contentToText,
   createHandlerInternal,
   createRunUsage,
+  endAbandonedRunSpan,
   endSpanOnce,
   imageBlockToUrl,
   isContentBlocks,
   isFunctionTool,
   type LDContext,
   type Message,
+  markSpanFailed,
   type NativeTool,
   normalizeModelParameters,
   type ProviderHandler,
@@ -115,9 +117,7 @@ function startToolSpan(toolName: string, callId: string, parentContext: Context)
  * same span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
 function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -537,7 +537,7 @@ function createOpenAIMessagesHandlerInternal({
         // Declared out here, not inside the `try`, so the failure path can still report the tokens
         // the run had already spent. Each turn is added by `runModelTurn` at the moment the provider
         // reports it, which is also the only place that can count a turn twice or forget one.
-        const runUsage = createRunUsage();
+        const runUsage = createRunUsage(variables);
 
         // Runs one provider turn under its own `chat` child span.
         const runModelTurn = async (
@@ -686,7 +686,7 @@ function createOpenAIMessagesHandlerInternal({
       let openModelSpan: Span | undefined;
       // Outside the `try` for the same reason as the non-streaming path: the failure path has to be
       // able to report the tokens the completed turns already spent, and the model that answered.
-      const runUsage = createRunUsage();
+      const runUsage = createRunUsage(variables);
       let lastResponseModel = config.model.name;
 
       try {
@@ -819,7 +819,7 @@ function createOpenAIMessagesHandlerInternal({
         if (!endedSpans.has(span) && runUsage.reported) {
           finishRootSpan(span, lastResponseModel, runUsage.total);
         }
-        endSpanOnce(span, endedSpans, true);
+        endAbandonedRunSpan(span, endedSpans, variables);
       }
     },
     captureContent,

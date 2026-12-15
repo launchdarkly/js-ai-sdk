@@ -19,14 +19,17 @@ import {
   configInternal,
   contentToText,
   createHandlerInternal,
+  endAbandonedRunSpan,
   endSpanOnce,
   type LDContext,
   type Message,
   type MessageContent,
+  markSpanFailed,
   NATIVE_TOOL_KEY,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  reportSpentUsage,
   reportUsage,
   type SpanMessage,
   type SpanMessagePart,
@@ -84,6 +87,24 @@ const MCP_TOOL_PREFIX = `mcp__${TOOL_MCP_NAME}__`;
  * what the root wants — and the root is the only span carrying `launchdarkly.*` and the
  * `feature_flag` event, so it is the span a config-scoped query finds.
  */
+/**
+ * Tells the run what it has spent, for a failure or a cancellation: the CLI's run-level total when
+ * a `result` message carried one (an error result still reports what the run cost), otherwise the
+ * per-response sum. The same figure the root reports on those paths.
+ */
+function reportRunSpend(
+  variables: Record<string, unknown>,
+  inference: { readonly runUsage: { total: Record<string, number>; reported: boolean } },
+  resultUsage: () => Record<string, unknown> | undefined,
+): void {
+  reportSpentUsage(variables, () => {
+    const result = resultUsage();
+    if (result) return addCachedTokensToInput(result);
+    const { total, reported } = inference.runUsage;
+    return reported ? addCachedTokensToInput(total) : undefined;
+  });
+}
+
 function finishRootSpan(span: Span, config: AiConfigRep, rawUsage: Record<string, unknown>): void {
   span.setAttribute('gen_ai.response.model', config.model.name);
   setUsageSpanAttributes(span, addCachedTokensToInput(rawUsage));
@@ -538,9 +559,7 @@ function recordNativeTools(span: Span, message: { type: string }, capture: boole
  * span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
 function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -1099,6 +1118,9 @@ export function createClaudeAgentsHandlerInternal(
         // already reported an authoritative run-level total and must not be overwritten.
         let rootUsageWritten = false;
         let prepared: QueryPreparation | undefined;
+        // The CLI's run-level total, once a `result` message carries it.
+        let resultUsage: Record<string, unknown> | undefined;
+        reportRunSpend(variables, inference, () => resultUsage);
         try {
           prepared = await prepare?.(config);
           const extraBuiltins = prepared?.extraBuiltins ?? [];
@@ -1134,6 +1156,7 @@ export function createClaudeAgentsHandlerInternal(
               // Before the root, so the children it parents are already closed.
               inference.finish();
               const rawUsage = (message.usage ?? {}) as Record<string, unknown>;
+              resultUsage = rawUsage;
               finishRootSpan(span, config, rawUsage);
               // The CLI's own run-level total is authoritative, so the catch below must not
               // overwrite it with the summed-per-response figure on the error-result path.
@@ -1232,6 +1255,9 @@ export function createClaudeAgentsHandlerInternal(
       // whether the CLI already reported an authoritative run-level total.
       let rootUsageWritten = false;
       let prepared: QueryPreparation | undefined;
+      // The CLI's run-level total, once a `result` message carries it.
+      let resultUsage: Record<string, unknown> | undefined;
+      reportRunSpend(variables, inference, () => resultUsage);
       try {
         prepared = await prepare?.(config);
         const extraBuiltins = prepared?.extraBuiltins ?? [];
@@ -1280,6 +1306,7 @@ export function createClaudeAgentsHandlerInternal(
             inference.finish();
             // biome-ignore lint/suspicious/noExplicitAny: Claude SDK result message usage field is not typed publicly
             const rawUsage = ((message as any).usage ?? {}) as Record<string, unknown>;
+            resultUsage = rawUsage;
             // Cumulative for the run, so it belongs on the root.
             finishRootSpan(span, config, rawUsage);
             // Authoritative: the paths below must not overwrite it with the per-response sum.
@@ -1333,7 +1360,7 @@ export function createClaudeAgentsHandlerInternal(
               finishRootSpan(span, config, inference.runUsage.total);
             }
           }
-          endSpanOnce(span, endedSpans, true);
+          endAbandonedRunSpan(span, endedSpans, variables);
         } finally {
           // Its own finally, after the span tree is closed: a throw while closing it (a span
           // processor's `onEnd`, say) still removes the run's skills directory.

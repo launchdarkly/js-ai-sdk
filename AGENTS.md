@@ -468,7 +468,7 @@ Returns:
 1. Fetches and validates the `AiConfigRep` variation from LaunchDarkly using `args.key` and the supplied `context`. Throws if the variation is disabled or invalid.
 2. Selects the handler by matching on `[config.provider.name, normalized mode]`. Selection priority: (a) exact provider match, ignoring any `providers` list; (b) a wildcard `['*', mode]` whose `providers` list contains the name, shortest list first and earlier registration on a tie; (c) an unscoped wildcard `['*', mode]`. Throws if no matching handler is found.
 3. Invokes the selected handler with the config, user input, tool handlers, variables, and history. The `context` passed to `.invoke()` is automatically merged into `variables` under the key `ldContext`, so templates can reference `{{ldContext.key}}`, `{{ldContext.email}}`, etc. Any caller-supplied `ldContext` variable is silently overwritten. If `history` is provided, it is passed to the handler as the 5th positional argument — messages-mode handlers splice it into the messages array; agent-mode handlers append it to the system prompt.
-4. Emits LaunchDarkly telemetry events: duration (`$ld:ai:duration:total`), outcome (`$ld:ai:generation:success` / `$ld:ai:generation:error`), and token counts (`$ld:ai:tokens:*`).
+4. Emits LaunchDarkly telemetry events: duration (`$ld:ai:duration:total`), outcome (`$ld:ai:generation:success` / `$ld:ai:generation:error`), and token counts (`$ld:ai:tokens:*`). A cancelled call (an abort the handler raises, or a `.stream()` the app stops reading before `done`) is a failure: one error, one duration, and the handler's root span ends ERROR with `error.type` `cancelled` and `launchdarkly.run.cancelled: true`. A failed or cancelled call also sends the token events, once, for what it spent before it ended; a failure before any usage sends none. Every failed root span carries `error.type` (the error's class name) and `http.response.status_code` when the error has one.
 5. If `judgeConfiguration` is present:
    - **Default (`skipJudges: false`):** runs each configured judge inline at its `samplingRate`. Results are returned in `ProviderResponse.judgeResults`.
    - **`skipJudges: true`:** builds serialisable `JudgeTask` objects for each judge (no AI calls). Returns them in `ProviderResponse.judgeTasks`. Pass each task to a worker thread calling `runJudge(task, handlers)` for background evaluation.
@@ -645,7 +645,7 @@ be.
 not an OTel semantic convention goes under it — `launchdarkly.config.key`,
 `launchdarkly.variation.key`, `launchdarkly.run.id`, `launchdarkly.graph.key`,
 `launchdarkly.environment.id`, `launchdarkly.graph.path`, `launchdarkly.operation.type`,
-`launchdarkly.stream.abandoned` — and so do span names this SDK invents, such as
+`launchdarkly.stream.abandoned`, `launchdarkly.run.cancelled` — and so do span names this SDK invents, such as
 `launchdarkly.graph`.
 
 `ld.ai.` is a different namespace with a different job: LaunchDarkly **metric and

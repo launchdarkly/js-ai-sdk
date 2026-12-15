@@ -11,6 +11,7 @@ import {
   configInternal,
   createHandlerInternal,
   createRunUsage,
+  endAbandonedRunSpan,
   endSpanOnce,
   isFunctionTool,
   type LDContext,
@@ -19,6 +20,7 @@ import {
   langChainSpanMessages,
   langChainSpanUsage,
   type Message,
+  markSpanFailed,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
@@ -127,9 +129,7 @@ function startToolSpan(toolName: string, toolCallId: string, parentContext: Cont
  * span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
 function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -163,6 +163,8 @@ export function buildSpanCallbacks(
   parentContext: Context,
   captureContent = false,
   toolDefinitions: ReadonlyArray<ToolDefinitionInput> = [],
+  /** The handler's variables, so a run that fails or is cancelled can report what its turns spent. */
+  variables?: Record<string, unknown>,
 ) {
   const modelSpans = new Map<string, Span>();
   const toolSpans = new Map<string, Span>();
@@ -174,7 +176,7 @@ export function buildSpanCallbacks(
    * `invoke()` throws, the turns that did complete were still billed, and `handleLLMEnd` is the only
    * place their usage was ever visible.
    */
-  const runUsage = createRunUsage();
+  const runUsage = createRunUsage(variables);
 
   const startModel = (runId: string, messages?: unknown) => {
     if (modelSpans.has(runId)) return;
@@ -477,6 +479,7 @@ export function createLangChainAgentsHandlerInternal(
           parentContext,
           captureContent,
           toToolDefinitions(config.tools),
+          variables,
         );
         try {
           // Inside the try so a missing provider package or key fails and ends the root span.
@@ -546,7 +549,13 @@ export function createLangChainAgentsHandlerInternal(
         });
       }
 
-      const spanCallbacks = buildSpanCallbacks(config, parentContext, captureContent, toToolDefinitions(config.tools));
+      const spanCallbacks = buildSpanCallbacks(
+        config,
+        parentContext,
+        captureContent,
+        toToolDefinitions(config.tools),
+        variables,
+      );
       try {
         const baseModel = await resolveBaseModel(config, llm);
         const tools = config.tools ? buildAgentTools(config.tools, toolHandlers) : [];
@@ -605,7 +614,7 @@ export function createLangChainAgentsHandlerInternal(
           spanCallbacks.closeOpenSpans(new Error('stream abandoned before completion'));
           if (spanCallbacks.runUsage.reported) finishRootSpan(span, config, spanCallbacks.runUsage.total);
         }
-        endSpanOnce(span, endedSpans, true);
+        endAbandonedRunSpan(span, endedSpans, variables);
       }
     },
     captureContent,

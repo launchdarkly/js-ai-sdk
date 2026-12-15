@@ -9,6 +9,7 @@ import {
   configInternal,
   createHandlerInternal,
   createRunUsage,
+  endAbandonedRunSpan,
   endSpanOnce,
   imageBlockToUrl,
   isContentBlocks,
@@ -20,6 +21,7 @@ import {
   langChainSpanUsage,
   type Message,
   type MessageContent,
+  markSpanFailed,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
@@ -147,9 +149,7 @@ function startToolSpan(toolName: string, toolCallId: string, parentContext: Cont
  * same span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
 function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -440,7 +440,7 @@ function createLangChainMessagesHandlerInternal(
           });
         }
 
-        const runUsage = createRunUsage();
+        const runUsage = createRunUsage(variables);
         try {
           // Resolved per-request so the correct provider/model from the AI config is used.
           const baseModel = await resolveBaseModel(config, llm, maxRetries);
@@ -613,7 +613,7 @@ function createLangChainMessagesHandlerInternal(
       // Monitoring along with the `feature_flag` event it carries.
       const endedSpans = new Set<Span>();
       let openModelSpan: Span | undefined;
-      const runUsage = createRunUsage();
+      const runUsage = createRunUsage(variables);
 
       const initialMessages = buildMessages(config, userInput, variables, history);
       if (captureContent) {
@@ -817,7 +817,7 @@ function createLangChainMessagesHandlerInternal(
         // close the tree — and to report what the completed turns already cost.
         if (openModelSpan) endSpanOnce(openModelSpan, endedSpans, true);
         if (!endedSpans.has(span) && runUsage.reported) finishRootSpan(span, config, runUsage.total);
-        endSpanOnce(span, endedSpans, true);
+        endAbandonedRunSpan(span, endedSpans, variables);
       }
     },
     captureContent,

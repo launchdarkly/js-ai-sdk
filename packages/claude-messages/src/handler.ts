@@ -14,17 +14,20 @@ import {
   type config,
   configInternal,
   createHandlerInternal,
+  endAbandonedRunSpan,
   endSpanOnce,
   isContentBlocks,
   isFunctionTool,
   type LDContext,
   type Message,
   type MessageContent,
+  markSpanFailed,
   type NativeTool,
   normalizeModelParameters,
   type ProviderHandler,
   parseTemplate,
   pickForwardedModelParameters,
+  reportSpentUsage,
   reportUsage,
   type SpanMessage,
   type SpanMessagePart,
@@ -170,9 +173,7 @@ function startToolSpan(toolName: string, toolUseId: string, parentContext: Conte
  * same span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
 function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -203,9 +204,22 @@ interface RawRunUsage {
   };
   readonly reported: boolean;
   addTurn(rawUsage: Record<string, unknown>): void;
+  /**
+   * Records the usage a streamed turn has reported so far (`message_start`, then each
+   * `message_delta`), before the turn completes. A turn that then fails still spent it.
+   */
+  notePartialTurn(rawUsage: Record<string, unknown> | undefined): void;
+  /** Whether any usage was reported, by a completed turn or a partial one. */
+  readonly spentAny: boolean;
+  /** The completed turns plus the partial turn in flight, unfolded like {@link total}. */
+  spent(): Record<string, number>;
 }
 
-function createRawRunUsage(): RawRunUsage {
+/**
+ * `variables` is the handler's, so a run that fails or is cancelled can report what it spent
+ * (see `reportSpentUsage`).
+ */
+function createRawRunUsage(variables?: Record<string, unknown>): RawRunUsage {
   const total = {
     input_tokens: 0,
     output_tokens: 0,
@@ -213,12 +227,35 @@ function createRawRunUsage(): RawRunUsage {
     cache_creation_input_tokens: 0,
   };
   let turns = 0;
+  let partial: Record<string, unknown> | undefined;
+  const spent = () => {
+    if (!partial) return { ...total };
+    return {
+      input_tokens: total.input_tokens + numberOrZero(partial.input_tokens),
+      output_tokens: total.output_tokens + numberOrZero(partial.output_tokens),
+      cache_read_input_tokens: total.cache_read_input_tokens + numberOrZero(partial.cache_read_input_tokens),
+      cache_creation_input_tokens:
+        total.cache_creation_input_tokens + numberOrZero(partial.cache_creation_input_tokens),
+    };
+  };
+  reportSpentUsage(variables, () => (turns > 0 || partial ? addCachedTokensToInput(spent()) : undefined));
   return {
     total,
     get reported() {
       return turns > 0;
     },
+    get spentAny() {
+      return turns > 0 || partial !== undefined;
+    },
+    spent,
+    notePartialTurn(rawUsage) {
+      if (!rawUsage) return;
+      // `message_delta` counts are cumulative for the turn, so later fields replace earlier ones.
+      const defined = Object.fromEntries(Object.entries(rawUsage).filter(([, v]) => typeof v === 'number'));
+      partial = { ...partial, ...defined };
+    },
     addTurn(rawUsage: Record<string, unknown>) {
+      partial = undefined;
       turns++;
       total.input_tokens += numberOrZero(rawUsage.input_tokens);
       total.output_tokens += numberOrZero(rawUsage.output_tokens);
@@ -639,7 +676,7 @@ function createClaudeMessagesHandlerInternal({
           messages: toSpanMessages(messages),
         });
 
-        const runUsage = createRawRunUsage();
+        const runUsage = createRawRunUsage(variables);
         try {
           const { output, usage } = await runToolLoop(
             config,
@@ -661,7 +698,7 @@ function createClaudeMessagesHandlerInternal({
         } catch (err) {
           // The turns that completed were billed, and the root is the only span a config-scoped
           // cost query can find them on.
-          if (runUsage.reported) finishRootSpan(span, config, runUsage.total);
+          if (runUsage.spentAny) finishRootSpan(span, config, runUsage.spent());
           failSpan(span, err);
           throw err;
         }
@@ -689,7 +726,7 @@ function createClaudeMessagesHandlerInternal({
       const endedSpans = new Set<Span>();
       let openModelSpan: Span | undefined;
       // Outside the `try`, so the failure and abandonment paths can still report the spend.
-      const runUsage = createRawRunUsage();
+      const runUsage = createRawRunUsage(variables);
 
       const { messages, system } = buildMessages(config, userInput, variables, history, { includeOutputFormat: false });
       setInputContentAttributes(span, captureContent, {
@@ -736,6 +773,10 @@ function createClaudeMessagesHandlerInternal({
               if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
                 yield { type: 'chunk' as const, text: event.delta.text };
                 fullOutput += event.delta.text;
+              } else if (event.type === 'message_start') {
+                runUsage.notePartialTurn(event.message.usage as unknown as Record<string, unknown>);
+              } else if (event.type === 'message_delta') {
+                runUsage.notePartialTurn(event.usage as unknown as Record<string, unknown>);
               }
             }
 
@@ -804,15 +845,15 @@ function createClaudeMessagesHandlerInternal({
         };
       } catch (err) {
         if (openModelSpan) failSpan(openModelSpan, err, endedSpans);
-        if (runUsage.reported) finishRootSpan(span, config, runUsage.total);
+        if (runUsage.spentAny) finishRootSpan(span, config, runUsage.spent());
         failSpan(span, err, endedSpans);
         throw err;
       } finally {
         // A no-op on the success and failure paths; on abandonment it is the only chance to
         // close the tree — and to report what the completed turns already cost.
         if (openModelSpan) endSpanOnce(openModelSpan, endedSpans, true);
-        if (!endedSpans.has(span) && runUsage.reported) finishRootSpan(span, config, runUsage.total);
-        endSpanOnce(span, endedSpans, true);
+        if (!endedSpans.has(span) && runUsage.spentAny) finishRootSpan(span, config, runUsage.spent());
+        endAbandonedRunSpan(span, endedSpans, variables);
       }
     },
     captureContent,

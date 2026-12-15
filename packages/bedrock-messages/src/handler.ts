@@ -19,13 +19,16 @@ import {
   type config,
   configInternal,
   createHandlerInternal,
+  endAbandonedRunSpan,
   endSpanOnce,
   isFunctionTool,
   type LDContext,
   type Message,
+  markSpanFailed,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  reportSpentUsage,
   reportUsage,
   type SpanMessage,
   type SpanMessagePart,
@@ -329,9 +332,7 @@ function finishModelSpan(
 }
 
 function failSpan(span: Span, error: unknown, ended?: Set<Span>) {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   if (ended) endSpanOnce(span, ended);
   else span.end();
 }
@@ -421,6 +422,8 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
         const totalUsage = emptyUsage();
         let usageReported = false;
         let output = '';
+        // A run that fails after a completed turn still spent that turn's tokens.
+        reportSpentUsage(variables, () => (usageReported ? addCachedTokensToInput(totalUsage) : undefined));
 
         try {
           for (let step = 0; step <= MAX_STEPS; step++) {
@@ -484,6 +487,7 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
       let usageReported = false;
       let output = '';
       let openModelSpan: Span | undefined;
+      reportSpentUsage(variables, () => (usageReported ? addCachedTokensToInput(totalUsage) : undefined));
 
       try {
         for (let step = 0; step <= MAX_STEPS; step++) {
@@ -567,7 +571,9 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
         throw error;
       } finally {
         if (openModelSpan) endSpanOnce(openModelSpan, ended, true);
-        endSpanOnce(root, ended, true);
+        // Abandoned: the completed turns were still billed, and the root is where a cost query looks.
+        if (!ended.has(root) && usageReported) setUsageSpanAttributes(root, addCachedTokensToInput(totalUsage));
+        endAbandonedRunSpan(root, ended, variables);
       }
     },
     options.captureContent,

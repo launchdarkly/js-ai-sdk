@@ -8,15 +8,20 @@ import {
   configInternal,
   contentToText,
   createHandlerInternal,
+  createRunUsage,
+  endAbandonedRunSpan,
   endSpanOnce,
   imageBlockToUrl,
   isFunctionTool,
   type LDContext,
   type Message,
   type MessageContent,
+  markSpanFailed,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  type RunUsage,
+  reportSpentUsage,
   reportUsage,
   type SpanMessage,
   type SpanMessagePart,
@@ -88,8 +93,34 @@ function startModelSpan(config: AiConfigRep, parentContext: Context): Span {
  * the run-level aggregate exists on no span — summing children requires already having found them.
  */
 function finishRootSpan(span: Span, config: AiConfigRep, usage: Record<string, unknown> | undefined): void {
+  finishRootSpanUsage(span, config, toSpanUsage(usage));
+}
+
+function finishRootSpanUsage(span: Span, config: AiConfigRep, usage: SpanUsage): void {
   span.setAttribute('gen_ai.response.model', config.model.name);
-  setUsageSpanAttributes(span, toSpanUsage(usage));
+  setUsageSpanAttributes(span, usage);
+}
+
+/**
+ * What one run has spent, for a run that fails or is cancelled. The Agents SDK's own aggregate
+ * wins when its error carries one (see {@link usageFromError}); otherwise the turns the model
+ * wrapper saw complete, which is the only record when a provider error propagates unwrapped. The
+ * same figure goes on the root and, through `reportSpentUsage`, into the run's token events.
+ */
+function trackSpend(variables: Record<string, unknown>) {
+  const runUsage = createRunUsage();
+  let fromError: SpanUsage | undefined;
+  const spent = (): SpanUsage | undefined => fromError ?? (runUsage.reported ? { ...runUsage.total } : undefined);
+  reportSpentUsage(variables, spent);
+  return {
+    runUsage,
+    spent,
+    failed(err: unknown): SpanUsage | undefined {
+      const usage = usageFromError(err);
+      if (usage) fromError = toSpanUsage(usage);
+      return spent();
+    },
+  };
 }
 
 /**
@@ -211,9 +242,7 @@ function startToolSpan(toolName: string, toolCallId: string, parentContext: Cont
  * there is exactly one end and the tracker is unnecessary.
  */
 function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -321,6 +350,8 @@ class SpanningModel implements Model {
     private readonly config: AiConfigRep,
     private readonly parentContext: Context,
     private readonly captureContent: boolean,
+    /** Sums each turn as it completes, so a run that fails or is cancelled later still knows what it spent. */
+    private readonly runUsage?: RunUsage,
   ) {}
 
   /** The request is the only place a `chat` span can learn what this turn actually saw. */
@@ -342,6 +373,7 @@ class SpanningModel implements Model {
         setOutputContentAttributes(span, this.captureContent, responseMessages(response.output ?? []));
       }
       finishModelSpan(span, this.config, response.usage as unknown as Record<string, unknown>, finishReasons(response));
+      this.runUsage?.add(toSpanUsage(response.usage as unknown as Record<string, unknown>));
       return response;
     } catch (err) {
       failSpan(span, err);
@@ -350,7 +382,7 @@ class SpanningModel implements Model {
   }
 
   getStreamedResponse(request: ModelRequest): AsyncIterable<StreamEvent> {
-    const { inner, config, parentContext, captureContent } = this;
+    const { inner, config, parentContext, captureContent, runUsage } = this;
     const recordRequest = (span: Span) => this.recordRequest(span, request);
     return (async function* () {
       const span = startModelSpan(config, parentContext);
@@ -373,6 +405,7 @@ class SpanningModel implements Model {
         if (captureContent) setOutputContentAttributes(span, captureContent, responseMessages(output ?? []));
         finishModelSpan(span, config, usage, reasons);
         endedSpans.add(span);
+        runUsage?.add(toSpanUsage(usage));
       } catch (err) {
         failSpan(span, err, endedSpans);
         throw err;
@@ -384,6 +417,8 @@ class SpanningModel implements Model {
         if (!endedSpans.has(span)) {
           if (captureContent) setOutputContentAttributes(span, captureContent, responseMessages(output ?? []));
           setUsageSpanAttributes(span, toSpanUsage(usage));
+          // `response_done` arrived before the stop, so the turn was billed.
+          if (usage) runUsage?.add(toSpanUsage(usage));
         }
         endSpanOnce(span, endedSpans, true);
       }
@@ -413,11 +448,12 @@ class SpanningModelProvider {
     private readonly config: AiConfigRep,
     private readonly parentContext: Context,
     private readonly captureContent: boolean,
+    private readonly runUsage?: RunUsage,
   ) {}
 
   async getModel(modelName?: string): Promise<Model> {
     const resolved = await this.inner.getModel(modelName);
-    return new SpanningModel(resolved, this.config, this.parentContext, this.captureContent);
+    return new SpanningModel(resolved, this.config, this.parentContext, this.captureContent, this.runUsage);
   }
 }
 
@@ -640,8 +676,15 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
         });
 
         const toolTelemetry = attachToolSpanHooks(agent, parentContext, captureContent);
+        const spend = trackSpend(variables);
         const runner = new Runner({
-          modelProvider: new SpanningModelProvider(defaultModelProvider(), config, parentContext, captureContent),
+          modelProvider: new SpanningModelProvider(
+            defaultModelProvider(),
+            config,
+            parentContext,
+            captureContent,
+            spend.runUsage,
+          ),
         });
         try {
           const maxTurns = buildMaxTurns(config.model.parameters);
@@ -662,8 +705,8 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
         } catch (err) {
           toolTelemetry.closeOpenSpans(err);
           // The tokens a failed run already spent are still owed to whoever reads its cost.
-          const spent = usageFromError(err);
-          if (spent) finishRootSpan(span, config, spent);
+          const spent = spend.failed(err);
+          if (spent) finishRootSpanUsage(span, config, spent);
           failSpan(span, err);
           throw err;
         }
@@ -709,8 +752,15 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
       });
 
       const toolTelemetry = attachToolSpanHooks(agent, parentContext, captureContent);
+      const spend = trackSpend(variables);
       const runner = new Runner({
-        modelProvider: new SpanningModelProvider(defaultModelProvider(), config, parentContext, captureContent),
+        modelProvider: new SpanningModelProvider(
+          defaultModelProvider(),
+          config,
+          parentContext,
+          captureContent,
+          spend.runUsage,
+        ),
       });
       try {
         const maxTurns = buildMaxTurns(config.model.parameters);
@@ -761,8 +811,8 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
       } catch (err) {
         toolTelemetry.closeOpenSpans(err);
         // Same as the non-streaming path: a throw does not un-bill the calls already made.
-        const spent = usageFromError(err);
-        if (spent) finishRootSpan(span, config, spent);
+        const spent = spend.failed(err);
+        if (spent) finishRootSpanUsage(span, config, spent);
         failSpan(span, err, endedSpans);
         throw err;
       } finally {
@@ -771,8 +821,11 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
         if (!endedSpans.has(span)) {
           abortRun.abort();
           toolTelemetry.closeOpenSpans(new Error('stream abandoned before completion'));
+          // The turns that completed before the stop were billed.
+          const spent = spend.spent();
+          if (spent) finishRootSpanUsage(span, config, spent);
         }
-        endSpanOnce(span, endedSpans, true);
+        endAbandonedRunSpan(span, endedSpans, variables);
       }
     },
     captureContent,

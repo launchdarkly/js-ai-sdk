@@ -164,7 +164,7 @@ export function createHandler(providesFor: [string, 'agent' | 'messages'], handl
 export function createHandlerInternal(providesFor: [string, 'agent' | 'messages'], handler: HandlerInput, streamHandler?: StreamHandlerInput, captureContent?: boolean, providers?: readonly string[]): ProviderHandler;
 
 // @public
-export function createRunUsage(): RunUsage;
+export function createRunUsage(variables?: Record<string, unknown>): RunUsage;
 
 // @public
 export function createSkill(init: {
@@ -223,6 +223,11 @@ export type DatasetRow = {
 // @internal
 export function effectiveCaptureContent(override: boolean | undefined): boolean;
 
+// Warning: (ae-internal-missing-underscore) The name "endAbandonedRunSpan" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function endAbandonedRunSpan(span: Span, tracker: Set<Span>, variables: Record<string, unknown> | undefined): void;
+
 // @public
 export function endSpanOnce(span: Span, tracker: Set<Span>, abandoned?: boolean): void;
 
@@ -269,6 +274,11 @@ export class EvaluationsModule {
 
 // @public
 export type EvalVerdict = 'pass' | 'fail';
+
+// Warning: (ae-internal-missing-underscore) The name "failureErrorType" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function failureErrorType(err: unknown): string;
 
 // @public @deprecated (undocumented)
 export type FDv2Mode = LaunchDarklySkillStoreMode;
@@ -688,6 +698,11 @@ export const MANIFEST_FILENAME = ".launchdarkly-skills.json";
 // @public
 export const MANIFEST_VERSION = 1;
 
+// Warning: (ae-internal-missing-underscore) The name "markSpanFailed" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function markSpanFailed(span: Span, error: unknown, type?: string): void;
+
 // @public
 export type Message = {
     role: 'user' | 'assistant' | 'system';
@@ -817,6 +832,11 @@ export class Registry {
 
 // @public (undocumented)
 export type RegistryInput = Registry;
+
+// Warning: (ae-internal-missing-underscore) The name "reportSpentUsage" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function reportSpentUsage(variables: Record<string, unknown> | undefined, spent: () => SpanUsage | undefined): void;
 
 // @public
 export function reportUsage(helper: string): void;

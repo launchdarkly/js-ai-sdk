@@ -1,4 +1,5 @@
 import type { Span } from '@opentelemetry/api';
+import { CANCELLED_ERROR_TYPE, cancelledError, markSpanFailed } from './errors.js';
 import { effectiveCaptureContent, noteAiInvocation } from './sdk-options.js';
 import { reportUsage } from './sdk-usage.js';
 import {
@@ -407,11 +408,16 @@ export interface RunUsage {
  * The two Anthropic handlers deliberately do not use it. Their run total has to stay in Anthropic's
  * own field names with the cache buckets *unfolded*, because it is also the handler's return value
  * and `parseUsage` folds it exactly once; handing back a `SpanUsage` there would count the cache
- * twice. Their accumulators are local for that reason and say so.
+ * twice. Their accumulators are local for that reason and say so, and report what they have
+ * spent with {@link reportSpentUsage}.
+ *
+ * Pass the handler's `variables` so a run that fails or is cancelled can still send token events
+ * for the turns that completed before it ended (see {@link reportSpentUsage}).
  */
-export function createRunUsage(): RunUsage {
+export function createRunUsage(variables?: Record<string, unknown>): RunUsage {
   const total: SpanUsage = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
   let turns = 0;
+  reportSpentUsage(variables, () => (turns > 0 ? { ...total } : undefined));
   return {
     total,
     get reported() {
@@ -525,18 +531,78 @@ export function setModelIdentityAttributes(
  * a diagnostic error, and double-ending would also hide a genuine leak, so the guard is
  * explicit.
  *
- * An abandoned span is marked with `launchdarkly.stream.abandoned` and deliberately left
- * at `UNSET` rather than `ERROR`. Stopping early is a normal thing for a consumer to do —
- * rendering enough of a response and moving on — and nothing failed. Marking it ERROR
- * would also put the trace at odds with LaunchDarkly's own metrics, which record neither
- * a success nor an error for an abandoned stream: two dashboards would disagree about the
- * same run. The attribute keeps abandonment findable without asserting a failure.
+ * An abandoned span is marked with `launchdarkly.stream.abandoned` and left at `UNSET`. That is
+ * right for a child span. A handler's root span uses {@link endAbandonedRunSpan} instead: a
+ * `config()` stream the app abandons is a cancelled call, reported as a failure, and its root
+ * must agree with the `$ld:ai:generation:error` event that reports it.
  */
 export function endSpanOnce(span: Span, tracker: Set<Span>, abandoned = false): void {
   if (tracker.has(span)) return;
   tracker.add(span);
   if (abandoned) span.setAttribute('launchdarkly.stream.abandoned', true);
   span.end();
+}
+
+/**
+ * Where a handler tells the run that called it what the run has spent so far. `executeAndTrack`
+ * and `executeAndStream` put one in the handler's variables under {@link RUN_REPORT_KEY} when the
+ * caller reports failures in full, which `config()` and shadow requests do: a failed or cancelled
+ * call still sends the token events for what it spent before it ended, and only the handler can
+ * know that.
+ *
+ * @internal Not part of the public API.
+ */
+export type RunReport = {
+  /** The tokens spent so far, or `undefined` when no model turn has reported usage yet. */
+  spentUsage?: () => SpanUsage | undefined;
+};
+
+/** @internal The variables key of a handler's {@link RunReport}. A symbol, so template variables cannot set it. */
+export const RUN_REPORT_KEY = Symbol.for('@launchdarkly/ai-server:run-report');
+
+/** @internal The {@link RunReport} in a handler's variables, or `undefined` when its caller asked for none. */
+export function runReportOf(variables: Record<string, unknown> | undefined): RunReport | undefined {
+  const report = (variables as Record<symbol, unknown> | undefined)?.[RUN_REPORT_KEY];
+  return report && typeof report === 'object' ? (report as RunReport) : undefined;
+}
+
+/**
+ * Tells the run that called this handler how to read what it has spent, so a failure or a
+ * cancellation can still send token events for it. `spent` is read once, when the run ends without
+ * succeeding; it returns `undefined` until a model turn has reported usage. A no-op when the
+ * caller asked for no report.
+ *
+ * Handlers that sum their turns with {@link createRunUsage} get this by passing it their
+ * variables. A handler with its own accumulator calls this directly.
+ *
+ * @internal Exported for the LaunchDarkly handler packages.
+ */
+export function reportSpentUsage(
+  variables: Record<string, unknown> | undefined,
+  spent: () => SpanUsage | undefined,
+): void {
+  const report = runReportOf(variables);
+  if (report) report.spentUsage = spent;
+}
+
+/**
+ * Ends a handler's root span when its stream was abandoned: the app stopped reading before the
+ * run finished. Under a caller that reports failures in full (see {@link RunReport}), which is
+ * `config().stream()`, that is a cancelled call, so the root ends ERROR with `error.type`
+ * `cancelled` and `launchdarkly.run.cancelled`, matching the `$ld:ai:generation:error` the client
+ * sends for it. Under any other caller it ends as {@link endSpanOnce} ends an abandoned span. A
+ * no-op when the span has already ended. `launchdarkly.stream.abandoned` is set either way.
+ *
+ * @internal Exported for the LaunchDarkly handler packages.
+ */
+export function endAbandonedRunSpan(
+  span: Span,
+  tracker: Set<Span>,
+  variables: Record<string, unknown> | undefined,
+): void {
+  if (tracker.has(span)) return;
+  if (runReportOf(variables)) markSpanFailed(span, cancelledError(), CANCELLED_ERROR_TYPE);
+  endSpanOnce(span, tracker, true);
 }
 
 /**
