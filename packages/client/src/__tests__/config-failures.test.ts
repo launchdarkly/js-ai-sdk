@@ -83,7 +83,7 @@ const abortError = () => {
 
 /**
  * A provider handler built the way the LaunchDarkly handler packages build theirs: a root span, a
- * `createRunUsage(variables)` run total, `markSpanFailed` on a throw, `endAbandonedRunSpan` when its
+ * `createRunUsage()` run total handed to `reportSpentUsage`, `markSpanFailed` on a throw, `endAbandonedRunSpan` when its
  * stream is abandoned. `turns` is what each model turn reports; `failAfter` throws after that many.
  */
 function agentHandler(
@@ -98,7 +98,8 @@ function agentHandler(
   const turns = opts.turns ?? [turn(10, 5)];
   const error = opts.error ?? Object.assign(new Error('provider down'), { status: 503 });
   const run = async (variables: Record<string, unknown>, onTurn?: (index: number) => Promise<void>) => {
-    const runUsage = createRunUsage(variables);
+    const runUsage = createRunUsage();
+    reportSpentUsage(variables, runUsage);
     for (let i = 0; i < turns.length; i++) {
       if (opts.failAfter === i) throw error;
       runUsage.add(turns[i]);
@@ -124,7 +125,8 @@ function agentHandler(
   handler.stream = async function* (_config, _input, _tools, variables = {}) {
     const span: Span = tracer.startSpan('invoke_agent');
     const ended = new Set<Span>();
-    const runUsage = createRunUsage(variables);
+    const runUsage = createRunUsage();
+    reportSpentUsage(variables, runUsage);
     try {
       for (let i = 0; i < turns.length; i++) {
         if (opts.failAfter === i) throw error;
@@ -498,7 +500,7 @@ describe('callers outside config() are unchanged', () => {
     expect(keys(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
   });
 
-  it('leaves an abandoned stream without the report (graph nodes) UNSET and sends no error', async () => {
+  it('leaves an abandoned stream without the report UNSET and sends no error', async () => {
     const handler = agentHandler({ turns: [turn(8, 2), turn(1, 1)] });
     const cfg = { model: { name: 'm' }, provider: { name: 'TestProvider' } };
 
@@ -508,7 +510,6 @@ describe('callers outside config() are unchanged', () => {
       meta: { enabled: true },
       userContext: CONTEXT,
       handler,
-      graphKey: 'g',
     })) {
       if (event.type === 'chunk') break;
     }

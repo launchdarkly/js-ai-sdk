@@ -408,16 +408,14 @@ export interface RunUsage {
  * The two Anthropic handlers deliberately do not use it. Their run total has to stay in Anthropic's
  * own field names with the cache buckets *unfolded*, because it is also the handler's return value
  * and `parseUsage` folds it exactly once; handing back a `SpanUsage` there would count the cache
- * twice. Their accumulators are local for that reason and say so, and report what they have
- * spent with {@link reportSpentUsage}.
+ * twice. Their accumulators are local for that reason and say so.
  *
- * Pass the handler's `variables` so a run that fails or is cancelled can still send token events
- * for the turns that completed before it ended (see {@link reportSpentUsage}).
+ * Hand it to {@link reportSpentUsage} so a run that fails or is cancelled can still send token
+ * events for the turns that completed before it ended.
  */
-export function createRunUsage(variables?: Record<string, unknown>): RunUsage {
+export function createRunUsage(): RunUsage {
   const total: SpanUsage = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
   let turns = 0;
-  reportSpentUsage(variables, () => (turns > 0 ? { ...total } : undefined));
   return {
     total,
     get reported() {
@@ -572,17 +570,17 @@ export function runReportOf(variables: Record<string, unknown> | undefined): Run
  * succeeding; it returns `undefined` until a model turn has reported usage. A no-op when the
  * caller asked for no report.
  *
- * Handlers that sum their turns with {@link createRunUsage} get this by passing it their
- * variables. A handler with its own accumulator calls this directly.
+ * `spent` is a {@link createRunUsage} total, or a function for a handler with its own accumulator.
  *
  * @internal Exported for the LaunchDarkly handler packages.
  */
 export function reportSpentUsage(
   variables: Record<string, unknown> | undefined,
-  spent: () => SpanUsage | undefined,
+  spent: RunUsage | (() => SpanUsage | undefined),
 ): void {
   const report = runReportOf(variables);
-  if (report) report.spentUsage = spent;
+  if (!report) return;
+  report.spentUsage = typeof spent === 'function' ? spent : () => (spent.reported ? { ...spent.total } : undefined);
 }
 
 /**

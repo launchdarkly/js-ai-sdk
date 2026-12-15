@@ -25,6 +25,7 @@ import {
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  reportSpentUsage,
   reportUsage,
   type SpanUsage,
   setInputContentAttributes,
@@ -440,7 +441,8 @@ function createLangChainMessagesHandlerInternal(
           });
         }
 
-        const runUsage = createRunUsage(variables);
+        const runUsage = createRunUsage();
+        reportSpentUsage(variables, runUsage);
         try {
           // Resolved per-request so the correct provider/model from the AI config is used.
           const baseModel = await resolveBaseModel(config, llm, maxRetries);
@@ -613,7 +615,8 @@ function createLangChainMessagesHandlerInternal(
       // Monitoring along with the `feature_flag` event it carries.
       const endedSpans = new Set<Span>();
       let openModelSpan: Span | undefined;
-      const runUsage = createRunUsage(variables);
+      const runUsage = createRunUsage();
+      reportSpentUsage(variables, runUsage);
 
       const initialMessages = buildMessages(config, userInput, variables, history);
       if (captureContent) {

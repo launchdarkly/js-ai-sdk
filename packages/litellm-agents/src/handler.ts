@@ -18,6 +18,7 @@ import {
   type ProviderHandler,
   parseTemplate,
   type RunUsage,
+  reportSpentUsage,
   reportUsage,
   setInputContentAttributes,
   setLdSpanAttributes,
@@ -404,13 +405,9 @@ function buildAgent(
 ) {
   const tools = configRep.tools ? buildTools(configRep.tools, handlers) : [];
   const instructions = instructionsFor(configRep, variables);
-  const model = new SpanningModel(
-    modelFor(client, configRep),
-    configRep,
-    parentContext,
-    captureContent,
-    createRunUsage(variables),
-  );
+  const model = new SpanningModel(modelFor(client, configRep), configRep, parentContext, captureContent);
+  // A run that fails or is cancelled later still sends what its completed turns spent.
+  reportSpentUsage(variables, model.runUsage);
   const settings = runSettings(configRep);
   const agent = new Agent({
     name: 'assistant',

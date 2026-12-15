@@ -921,4 +921,113 @@ describe('toClaudeAgents', () => {
     expect(eventNames).toContain('$ld:ai:tokens:input');
     expect(eventNames).toContain('$ld:ai:tokens:output');
   });
+  describe('a node that fails or is cancelled', () => {
+    const ctx = { kind: 'user' as const, key: 'user-1' };
+    const nodeEvents = (key: string) =>
+      mockTrack.mock.calls
+        .filter((c: unknown[]) => (c[2] as { configKey?: string }).configKey === key && NODE_EVENT.test(c[0] as string))
+        .map((c: unknown[]) => [c[0], c[3]]);
+
+    it('reports a root that fails after a response with what it spent, and the graph failure', async () => {
+      const def = makeGraphDef();
+      mockQuery.mockImplementation(async function* () {
+        const usage = { input_tokens: 40, output_tokens: 6 };
+        // Two blocks of one response repeat its usage; it counts once.
+        yield { type: 'assistant', message: { id: 'msg_1', usage, content: [] } };
+        yield { type: 'assistant', message: { id: 'msg_1', usage, content: [] } };
+        throw Object.assign(new Error('overloaded'), { status: 529 });
+      });
+
+      await expect(toClaudeAgents(Promise.resolve(def), { context: ctx }).invoke('hello')).rejects.toThrow(
+        'overloaded',
+      );
+
+      expect(nodeEvents('root')).toEqual([
+        ['$ld:ai:duration:total', expect.any(Number)],
+        ['$ld:ai:generation:error', 1],
+        ['$ld:ai:tokens:total', 46],
+        ['$ld:ai:tokens:input', 40],
+        ['$ld:ai:tokens:output', 6],
+      ]);
+      const graphEvents = mockTrack.mock.calls
+        .map((c: unknown[]) => c[0])
+        .filter((n: string) => n.startsWith('$ld:ai:graph:'));
+      expect(graphEvents.slice(-2)).toEqual(['$ld:ai:graph:duration:total', '$ld:ai:graph:invocation_failure']);
+      expect(mockGraphSpan.setAttribute).toHaveBeenCalledWith('error.type', 'Error');
+      expect(mockGraphSpan.setAttribute).toHaveBeenCalledWith('http.response.status_code', 529);
+    });
+
+    it('reports the run total of an error result as spent', async () => {
+      const def = makeGraphDef();
+      mockQuery.mockImplementation(async function* () {
+        yield {
+          type: 'result',
+          subtype: 'error_max_turns',
+          is_error: true,
+          errors: ['limit'],
+          usage: { input_tokens: 9, output_tokens: 2 },
+        };
+      });
+
+      await expect(toClaudeAgents(Promise.resolve(def), { context: ctx }).invoke('hello')).rejects.toThrow();
+
+      expect(nodeEvents('root').map(([name]) => name)).toEqual([
+        '$ld:ai:duration:total',
+        '$ld:ai:generation:error',
+        '$ld:ai:tokens:total',
+        '$ld:ai:tokens:input',
+        '$ld:ai:tokens:output',
+      ]);
+    });
+
+    it('sends no node token events for a node that fails before any response', async () => {
+      const def = makeGraphDef();
+      mockQuery.mockImplementation(async function* () {
+        throw new TypeError('spawn failed');
+      });
+
+      await expect(toClaudeAgents(Promise.resolve(def), { context: ctx }).invoke('hello')).rejects.toThrow();
+
+      expect(nodeEvents('root').map(([name]) => name)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+      expect(mockGraphSpan.setAttribute).toHaveBeenCalledWith('error.type', 'TypeError');
+    });
+
+    it('reports a failed sub-agent under its own run id and leaves the root alone', async () => {
+      const def = makeGraphDef();
+      await toClaudeAgents(Promise.resolve(def), { context: ctx }).invoke('hello');
+      mockTrack.mockClear();
+      mockQuery.mockImplementation(async function* () {
+        yield {
+          type: 'assistant',
+          message: { id: 'msg_2', usage: { input_tokens: 3, output_tokens: 1 }, content: [] },
+        };
+        throw new Error('sub-agent down');
+      });
+      const toolExecutor = mockTool.mock.calls[0][3] as (args: { input: string }) => Promise<unknown>;
+
+      await expect(toolExecutor({ input: 'subtask' })).rejects.toThrow('sub-agent down');
+
+      expect(nodeEvents('leaf').map(([name]) => name)).toEqual([
+        '$ld:ai:duration:total',
+        '$ld:ai:generation:error',
+        '$ld:ai:tokens:total',
+        '$ld:ai:tokens:input',
+        '$ld:ai:tokens:output',
+      ]);
+      expect(nodeEvents('root')).toEqual([]);
+    });
+
+    it('reports a cancelled run on the graph span', async () => {
+      const def = makeGraphDef();
+      mockQuery.mockImplementation(async function* () {
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      });
+
+      await expect(toClaudeAgents(Promise.resolve(def), { context: ctx }).invoke('hello')).rejects.toThrow('aborted');
+
+      expect(mockGraphSpan.setAttribute).toHaveBeenCalledWith('error.type', 'cancelled');
+      expect(mockGraphSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.run.cancelled', true);
+      expect(nodeEvents('root').map(([name]) => name)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+    });
+  });
 });

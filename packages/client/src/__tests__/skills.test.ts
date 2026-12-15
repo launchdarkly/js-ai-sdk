@@ -395,7 +395,6 @@ const ROOT_VALUES = [
   'effectiveCaptureContent',
   'endAbandonedRunSpan',
   'endSpanOnce',
-  'failureErrorType',
   'getClient',
   'globalRegistry',
   'graph',

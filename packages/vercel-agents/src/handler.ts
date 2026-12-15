@@ -17,6 +17,7 @@ import {
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  reportSpentUsage,
   reportUsage,
   setInputContentAttributes,
   setLdSpanAttributes,
@@ -72,7 +73,8 @@ function normalizeUsage(usage: unknown): Usage {
  * events. The AI SDK only reports a run total once the whole run succeeds.
  */
 function trackStepSpend(variables: Record<string, unknown>) {
-  const runUsage = createRunUsage(variables);
+  const runUsage = createRunUsage();
+  reportSpentUsage(variables, runUsage);
   return {
     runUsage,
     onStepEnd(step: { usage?: unknown }) {

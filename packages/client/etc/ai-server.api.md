@@ -164,7 +164,7 @@ export function createHandler(providesFor: [string, 'agent' | 'messages'], handl
 export function createHandlerInternal(providesFor: [string, 'agent' | 'messages'], handler: HandlerInput, streamHandler?: StreamHandlerInput, captureContent?: boolean, providers?: readonly string[]): ProviderHandler;
 
 // @public
-export function createRunUsage(variables?: Record<string, unknown>): RunUsage;
+export function createRunUsage(): RunUsage;
 
 // @public
 export function createSkill(init: {
@@ -274,11 +274,6 @@ export class EvaluationsModule {
 
 // @public
 export type EvalVerdict = 'pass' | 'fail';
-
-// Warning: (ae-internal-missing-underscore) The name "failureErrorType" should be prefixed with an underscore because the declaration is marked as @internal
-//
-// @internal
-export function failureErrorType(err: unknown): string;
 
 // @public @deprecated (undocumented)
 export type FDv2Mode = LaunchDarklySkillStoreMode;
@@ -836,7 +831,7 @@ export type RegistryInput = Registry;
 // Warning: (ae-internal-missing-underscore) The name "reportSpentUsage" should be prefixed with an underscore because the declaration is marked as @internal
 //
 // @internal
-export function reportSpentUsage(variables: Record<string, unknown> | undefined, spent: () => SpanUsage | undefined): void;
+export function reportSpentUsage(variables: Record<string, unknown> | undefined, spent: RunUsage | (() => SpanUsage | undefined)): void;
 
 // @public
 export function reportUsage(helper: string): void;

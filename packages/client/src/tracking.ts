@@ -444,7 +444,7 @@ export async function* executeAndStream({
    * `true` reports a stream the app abandons before it finishes as a cancelled call: the
    * duration and `$ld:ai:generation:error`, once, with the token events for what it spent, and the
    * handler's root span ends ERROR with `error.type` `cancelled`. A failure also sends the tokens
-   * it spent. `config().stream()` passes it; graph nodes do not.
+   * it spent. `config().stream()` and `graph()` nodes pass it.
    */
   reportCancellation?: boolean;
 }): AsyncGenerator<ExecuteStreamEvent> {

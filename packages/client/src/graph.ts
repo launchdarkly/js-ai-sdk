@@ -1,6 +1,7 @@
 import type { Context, Span } from '@opentelemetry/api';
 import { context as otelContext, SpanStatusCode, trace } from '@opentelemetry/api';
 import { bindConversationId, bindSpanContext } from './conversation.js';
+import { CANCELLED_ERROR_TYPE, cancelledError, markSpanFailed } from './errors.js';
 import { runJudges } from './judges.js';
 import { extractVariation, getClient, initClient } from './lifecycle.js';
 import { resolveHandlers, resolveTools } from './registry.js';
@@ -347,6 +348,8 @@ const buildGraph = async (
         graphKey: key,
         history: opts.history,
         evaluatedValue: nodeValues.get(node.key),
+        // A node the app cancels, or that fails after spending tokens, reports like a config() call.
+        reportCancellation: true,
       })) {
         if (event.type === 'chunk') {
           yield { type: 'chunk', text: event.text, nodeKey: node.key };
@@ -455,6 +458,8 @@ const buildGraph = async (
         graphKey: key,
         history: opts.history,
         evaluatedValue: nodeValues.get(node.key),
+        // A node the app cancels, or that fails after spending tokens, reports like a config() call.
+        reportCancellation: true,
       })) {
         if (event.type === 'chunk') {
           yield { type: 'chunk', text: event.text, nodeKey: node.key };
@@ -860,18 +865,19 @@ export const graphInternal = (key: string, options: GraphOptions): GraphCaller =
           judgeResults,
         };
       } catch (err) {
-        const elapsed = Date.now() - startTime;
-        getClient().track('$ld:ai:graph:duration:total', context, graphTrackData, elapsed);
-        getClient().track('$ld:ai:graph:invocation_failure', context, graphTrackData, 1);
-        span.recordException(err instanceof Error ? err : new Error(String(err)));
-        span.setStatus({
-          code: SpanStatusCode.ERROR,
-          message: err instanceof Error ? err.message : String(err),
-        });
-        endSpanOnce(span, ended);
+        failGraph(err);
         throw err;
       } finally {
-        endSpanOnce(span, ended, true);
+        // Still open: the app stopped reading before `done`, which cancels the run.
+        if (!ended.has(span)) failGraph(cancelledError(), true);
+      }
+
+      /** One `$ld:ai:graph:duration:total` and one `invocation_failure`, and the span ends ERROR with `error.type`. */
+      function failGraph(err: unknown, abandoned = false): void {
+        getClient().track('$ld:ai:graph:duration:total', context, graphTrackData, Date.now() - startTime);
+        getClient().track('$ld:ai:graph:invocation_failure', context, graphTrackData, 1);
+        markSpanFailed(span, err, abandoned ? CANCELLED_ERROR_TYPE : undefined);
+        endSpanOnce(span, ended, abandoned);
       }
     }
 

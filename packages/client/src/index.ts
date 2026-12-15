@@ -27,7 +27,7 @@ export {
   setConversationIdIfAbsent,
   withConversationId,
 } from './conversation.js';
-export { failureErrorType, markSpanFailed } from './errors.js';
+export { markSpanFailed } from './errors.js';
 export type {
   AIConfig,
   CriterionSummary,

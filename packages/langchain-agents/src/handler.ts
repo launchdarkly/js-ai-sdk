@@ -24,6 +24,7 @@ import {
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  reportSpentUsage,
   reportUsage,
   type SpanUsage,
   setInputContentAttributes,
@@ -176,7 +177,8 @@ export function buildSpanCallbacks(
    * `invoke()` throws, the turns that did complete were still billed, and `handleLLMEnd` is the only
    * place their usage was ever visible.
    */
-  const runUsage = createRunUsage(variables);
+  const runUsage = createRunUsage();
+  reportSpentUsage(variables, runUsage);
 
   const startModel = (runId: string, messages?: unknown) => {
     if (modelSpans.has(runId)) return;
