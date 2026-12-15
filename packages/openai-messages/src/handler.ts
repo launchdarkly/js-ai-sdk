@@ -538,13 +538,15 @@ function createOpenAIMessagesHandlerInternal({
         // the run had already spent. Each turn is added by `runModelTurn` at the moment the provider
         // reports it, which is also the only place that can count a turn twice or forget one.
         const runUsage = createRunUsage();
-        reportSpentUsage(variables, runUsage);
+        // Aborts when the caller cancels the run (a shadow's timeout): the turn fails as `cancelled`.
+        const signal = reportSpentUsage(variables, runUsage);
 
         // Runs one provider turn under its own `chat` child span.
         const runModelTurn = async (
           params: OpenAI.Responses.ResponseCreateParamsNonStreaming,
           toolDefinitions: ToolDefinitionInput[],
         ): Promise<OpenAI.Responses.Response> => {
+          signal?.throwIfAborted();
           const modelSpan = startModelSpan(config, parentContext);
           // Written before the call, so an in-flight or failed turn still shows what it was asked.
           if (captureContent) {
@@ -555,7 +557,9 @@ function createOpenAIMessagesHandlerInternal({
           }
           let response: OpenAI.Responses.Response;
           try {
-            response = (await openai.responses.create(params)) as OpenAI.Responses.Response;
+            response = (await (signal
+              ? openai.responses.create(params, { signal })
+              : openai.responses.create(params))) as OpenAI.Responses.Response;
           } catch (err) {
             failSpan(modelSpan, err);
             throw err;

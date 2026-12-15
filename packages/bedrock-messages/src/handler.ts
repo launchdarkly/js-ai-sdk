@@ -422,15 +422,21 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
         let usageReported = false;
         let output = '';
         // A run that fails after a completed turn still spent that turn's tokens.
-        reportSpentUsage(variables, () => (usageReported ? addCachedTokensToInput(totalUsage) : undefined));
+        // Aborts when the caller cancels the run (a shadow's timeout): the turn fails as `cancelled`.
+        const signal = reportSpentUsage(variables, () =>
+          usageReported ? addCachedTokensToInput(totalUsage) : undefined,
+        );
 
         try {
           for (let step = 0; step <= MAX_STEPS; step++) {
+            signal?.throwIfAborted();
             const request = buildRequest(options, config, modelId, conversation, built.system, tools);
             const modelSpan = startModelSpan(modelId, parentContext, captureContent, request);
             let response: ConverseCommandOutput;
             try {
-              response = await client.send(new ConverseCommand(request));
+              response = await (signal
+                ? client.send(new ConverseCommand(request), { abortSignal: signal })
+                : client.send(new ConverseCommand(request)));
             } catch (error) {
               failSpan(modelSpan, error);
               throw error;

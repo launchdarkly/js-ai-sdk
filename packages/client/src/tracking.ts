@@ -260,6 +260,8 @@ const handlerVariables = (
   evaluatedValue: unknown,
 ): Record<string, unknown> => {
   const merged: Record<string, unknown> = { ...variables, ldContext: { ...userContext }, __ld: trackData };
+  // The run report is the client's own: one the caller put in `variables` is never passed on.
+  delete (merged as Record<symbol, unknown>)[RUN_REPORT_KEY];
   if (evaluatedValue !== undefined && captureContentFor(handler)) {
     merged.__ldValue = evaluatedValue;
   } else {

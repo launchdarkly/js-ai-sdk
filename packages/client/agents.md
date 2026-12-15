@@ -368,6 +368,11 @@ fallthrough in the background on the same input, or, with `skipShadows: true`, r
 `shadowTasks` (on the `done` event for `stream()`). `shadowTimeoutSeconds` (default 30) and a
 task's `timeoutSeconds` are in seconds; they become milliseconds only at the `setTimeout` in
 `withDeadline`. The deprecated `shadowConfig` keeps `shadowTimeoutMs` and divides it by 1000.
+A timeout is a cancellation: `withDeadline` aborts the `signal` on the run report, which each
+handler gets back from `reportSpentUsage` and passes to its provider calls, then, when the handler
+called `reportSpentUsage`, waits up to two seconds for it to settle before it rejects with
+`timeout`, so the shadow's spans end `cancelled` and its spent tokens are known. A handler package
+must pass that signal on.
 A shadow's events use the `$ld:ai-shadow:*` keys instead of `$ld:ai:*` (a key already under
 `$ld:ai-shadow:` is unchanged), and they carry `isShadow: true` plus the served call's `runId`. The
 shadow variation's judges score the shadow's answer, and their scores and judge model calls are also

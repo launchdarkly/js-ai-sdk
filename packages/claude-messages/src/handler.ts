@@ -212,6 +212,8 @@ interface RawRunUsage {
   readonly spentAny: boolean;
   /** The completed turns plus the partial turn in flight, unfolded like {@link total}. */
   spent(): Record<string, number>;
+  /** Aborts when the caller cancels the run (a shadow's timeout), so the turn fails as `cancelled`. */
+  readonly signal: AbortSignal | undefined;
 }
 
 /**
@@ -237,9 +239,12 @@ function createRawRunUsage(variables?: Record<string, unknown>): RawRunUsage {
         total.cache_creation_input_tokens + numberOrZero(partial.cache_creation_input_tokens),
     };
   };
-  reportSpentUsage(variables, () => (turns > 0 || partial ? addCachedTokensToInput(spent()) : undefined));
+  const signal = reportSpentUsage(variables, () =>
+    turns > 0 || partial ? addCachedTokensToInput(spent()) : undefined,
+  );
   return {
     total,
+    signal,
     get reported() {
       return turns > 0;
     },
@@ -571,7 +576,9 @@ function createClaudeMessagesHandlerInternal({
 
     const toolDefinitions = toToolDefinitions(tools);
 
+    const { signal } = runUsage;
     while (true) {
+      signal?.throwIfAborted();
       const modelSpan = startModelSpan(config, parentContext);
       // Written before the call, so an in-flight or failed turn still shows what it was asked.
       // `conversation` grows with each turn, which is what makes a `chat` span self-contained.
@@ -584,14 +591,15 @@ function createClaudeMessagesHandlerInternal({
       }
       let response: Anthropic.Message;
       try {
-        response = await anthropic.messages.create({
+        const request = {
           ...buildModelParameterOptions(config.model.parameters),
           model: config.model.name,
           max_tokens: maxTokens,
           system,
           messages: conversation,
           tools: tools.length > 0 ? tools : undefined,
-        });
+        };
+        response = await (signal ? anthropic.messages.create(request, { signal }) : anthropic.messages.create(request));
       } catch (err) {
         failSpan(modelSpan, err);
         throw err;

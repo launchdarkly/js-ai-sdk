@@ -95,13 +95,21 @@ function reportRunSpend(
   variables: Record<string, unknown>,
   inference: { readonly runUsage: { total: Record<string, number>; reported: boolean } },
   resultUsage: () => Record<string, unknown> | undefined,
-): void {
-  reportSpentUsage(variables, () => {
+): AbortSignal | undefined {
+  return reportSpentUsage(variables, () => {
     const result = resultUsage();
     if (result) return addCachedTokensToInput(result);
     const { total, reported } = inference.runUsage;
     return reported ? addCachedTokensToInput(total) : undefined;
   });
+}
+
+/** An `AbortController` for `query()` that aborts when `signal` does. */
+function abortControllerFor(signal: AbortSignal): AbortController {
+  const controller = new AbortController();
+  if (signal.aborted) controller.abort(signal.reason);
+  else signal.addEventListener('abort', () => controller.abort(signal.reason), { once: true });
+  return controller;
 }
 
 function finishRootSpan(span: Span, config: AiConfigRep, rawUsage: Record<string, unknown>): void {
@@ -1119,7 +1127,9 @@ export function createClaudeAgentsHandlerInternal(
         let prepared: QueryPreparation | undefined;
         // The CLI's run-level total, once a `result` message carries it.
         let resultUsage: Record<string, unknown> | undefined;
-        reportRunSpend(variables, inference, () => resultUsage);
+        // Aborts when the caller cancels the run (a shadow's timeout): it aborts the CLI process,
+        // and the run fails as `cancelled`.
+        const signal = reportRunSpend(variables, inference, () => resultUsage);
         try {
           prepared = await prepare?.(config);
           const extraBuiltins = prepared?.extraBuiltins ?? [];
@@ -1143,7 +1153,7 @@ export function createClaudeAgentsHandlerInternal(
               toolMCP,
               toolTelemetry?.hooks,
               buildModelParameterQueryOptions(config.model.parameters),
-              { ...hostOptions, ...prepared?.options },
+              { ...hostOptions, ...prepared?.options, ...(signal && { abortController: abortControllerFor(signal) }) },
               extraBuiltins,
             ),
           )) {
@@ -1200,8 +1210,10 @@ export function createClaudeAgentsHandlerInternal(
           if (!rootUsageWritten && inference.runUsage.reported) {
             finishRootSpan(span, config, inference.runUsage.total);
           }
-          failSpan(span, err);
-          throw err;
+          // The SDK's abort error carries no name, so a cancelled run fails with the signal's reason.
+          const failure = signal?.aborted ? signal.reason : err;
+          failSpan(span, failure);
+          throw failure;
         } finally {
           await prepared?.cleanup();
         }

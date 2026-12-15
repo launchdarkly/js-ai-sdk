@@ -536,10 +536,15 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
               : spanMessages(input),
         });
         const hooks = attachSpans(agent, modelId, trace.setSpan(context.active(), root), captureContent);
-        reportSpentUsage(variables, () => spentSpanUsage(hooks.spent()));
+        // Aborts when the caller cancels the run (a shadow's timeout). Strands stops at its next
+        // checkpoint and returns `stopReason: 'cancelled'`, which then fails the run as `cancelled`.
+        const signal = reportSpentUsage(variables, () => spentSpanUsage(hooks.spent()));
         const limit = turnLimit(config.model.parameters);
+        const invokeOptions: InvokeOptions | undefined =
+          limit || signal ? { ...limit?.options, ...(signal && { cancelSignal: signal }) } : undefined;
         try {
-          const result = limit ? await agent.invoke(input, limit.options) : await agent.invoke(input);
+          const result = invokeOptions ? await agent.invoke(input, invokeOptions) : await agent.invoke(input);
+          if (result.stopReason === 'cancelled') signal?.throwIfAborted();
           if (limit && result.stopReason === 'limitTurns') throw turnsLimitError(limit.turns);
           const output =
             result.structuredOutput !== undefined ? result.structuredOutput : messageText(result.lastMessage);

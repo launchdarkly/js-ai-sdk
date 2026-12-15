@@ -81,6 +81,12 @@ const abortError = () => {
   return error;
 };
 
+/** A model call that never returns, rejecting with the signal's reason when it aborts, as a provider SDK does. */
+const hang = (signal: AbortSignal | undefined) =>
+  new Promise<never>((_, reject) => {
+    signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+
 /**
  * A provider handler built the way the LaunchDarkly handler packages build theirs: a root span, a
  * `createRunUsage()` run total handed to `reportSpentUsage`, `markSpanFailed` on a throw, `endSpanOnce(span, ended, true)` when its
@@ -93,14 +99,19 @@ function agentHandler(
     error?: unknown;
     provider?: string;
     mode?: 'messages' | 'agent';
+    /** After this many turns the next one never returns, until the run's signal aborts it. */
+    hangAfter?: number;
+    /** With `hangAfter`, the hung turn ignores the signal too. */
+    ignoreSignal?: boolean;
   } = {},
 ) {
   const turns = opts.turns ?? [turn(10, 5)];
   const error = opts.error ?? Object.assign(new Error('provider down'), { status: 503 });
   const run = async (variables: Record<string, unknown>, onTurn?: (index: number) => Promise<void>) => {
     const runUsage = createRunUsage();
-    reportSpentUsage(variables, runUsage);
+    const signal = reportSpentUsage(variables, runUsage);
     for (let i = 0; i < turns.length; i++) {
+      if (opts.hangAfter === i) await hang(opts.ignoreSignal ? undefined : signal);
       if (opts.failAfter === i) throw error;
       runUsage.add(turns[i]);
       await onTurn?.(i);
@@ -349,6 +360,76 @@ describe('config().stream() failures and cancellation', () => {
     expect(rootSpan().status.code).toBe(SpanStatusCode.OK);
   });
 
+  it('reports a stream cancelled while its judges run as one success', async () => {
+    let releaseJudge: () => void = () => {};
+    let judgeStarted: () => void = () => {};
+    const started = new Promise<void>((resolve) => {
+      judgeStarted = resolve;
+    });
+    const judge = (async () => {
+      judgeStarted();
+      await new Promise<void>((resolve) => {
+        releaseJudge = resolve;
+      });
+      return { output: '{"score":0.9,"reasoning":"fine"}', usage: { input_tokens: 1, output_tokens: 1 } };
+    }) as ProviderHandler;
+    judge.providesFor = ['JudgeProvider', 'messages'];
+    const judged = makeClient(
+      variation('TestProvider', { judgeConfiguration: { judges: [{ key: 'judge', samplingRate: 1 }] } }),
+    );
+    judged.variation.mockImplementation(async (key: string) =>
+      key === 'judge'
+        ? {
+            _ldMeta: { enabled: true, variationKey: 'judge-v', version: 1, mode: 'messages' },
+            model: { name: 'judge-model' },
+            provider: { name: 'JudgeProvider' },
+            instructions: 'Score it.',
+            evaluationMetricKey: 'quality',
+          }
+        : variation('TestProvider', { judgeConfiguration: { judges: [{ key: 'judge', samplingRate: 1 }] } }),
+    );
+    await shutdown();
+    await initClient(judged);
+    client = judged;
+    const stream = config({ key: 'flag', handler: [agentHandler({ turns: [turn(6, 2)] }), judge] }).stream(
+      'hi',
+      CONTEXT,
+    );
+
+    // Drain the model: the chunk, then the call that runs it to success and starts the judges.
+    expect((await stream.next()).value).toEqual({ type: 'chunk', text: 'turn 0 ' });
+    const pending = stream.next();
+    await started;
+    // The app cancels while the judge is still running.
+    const cancelled = stream.return(undefined);
+    releaseJudge();
+    await pending;
+    await cancelled;
+
+    const served = tracked(client)
+      .map(([key]) => key)
+      .filter((key) => key.startsWith('$ld:ai:generation'));
+    expect(served.filter((key) => key === '$ld:ai:generation:success')).toHaveLength(2); // the served call and the judge's own call
+    expect(served).not.toContain('$ld:ai:generation:error');
+    const roots = exporter.getFinishedSpans().filter((s) => s.name === 'invoke_agent');
+    expect(roots.every((root) => root.status.code === SpanStatusCode.OK)).toBe(true);
+  });
+
+  it('leaves the spans of a blocking-handler fallback OK when the app cancels after it returned', async () => {
+    const blocking = agentHandler({ turns: [turn(7, 3)] });
+    blocking.stream = undefined;
+    const stream = config({ key: 'flag', handler: blocking }).stream('hi', CONTEXT);
+
+    await stream.next();
+    await stream.return(undefined);
+
+    expect(count(client, '$ld:ai:generation:error')).toBe(1);
+    const root = rootSpan();
+    expect(root.status.code).toBe(SpanStatusCode.OK);
+    expect(root.attributes['error.type']).toBeUndefined();
+    expect(root.attributes['launchdarkly.run.cancelled']).toBeUndefined();
+  });
+
   it('reports a cancelled blocking-handler fallback with the usage it returned', async () => {
     const handler = (async () => ({
       output: 'whole answer',
@@ -480,6 +561,90 @@ describe('shadow requests follow the same rules', () => {
       '$ld:ai-shadow:tokens:output',
     ]);
   });
+
+  /** The sampled shadow task for one served call, with its timeout shortened to `timeoutSeconds`. */
+  const shadowTask = async (shadow: ProviderHandler, timeoutSeconds: number): Promise<ShadowTask> => {
+    const { shadowTasks } = await config({
+      key: 'flag',
+      handler: [agentHandler(), shadow],
+      skipShadows: true,
+    }).invoke('hi', CONTEXT);
+    expect(shadowTasks).toHaveLength(1);
+    return { ...(shadowTasks as ShadowTask[])[0], timeoutSeconds };
+  };
+  // The served call succeeds, so a root that did not end OK is the shadow's.
+  const shadowRoots = () =>
+    exporter.getFinishedSpans().filter((s) => s.name === 'invoke_agent' && s.status.code !== SpanStatusCode.OK);
+
+  it('cancels a timed-out shadow: its root ends cancelled, its spent tokens are sent, and its error is timeout', async () => {
+    const shadow = agentHandler({ provider: 'ShadowProvider', turns: [turn(14, 3), turn(1, 1)], hangAfter: 1 });
+    const task = await shadowTask(shadow, 0.05);
+
+    const result = await runShadow(task, [shadow]);
+
+    expect(result.error).toBe('timeout');
+    expect(shadowKeys()).toEqual([
+      '$ld:ai-shadow:duration:total',
+      '$ld:ai-shadow:generation:error',
+      '$ld:ai-shadow:tokens:total',
+      '$ld:ai-shadow:tokens:input',
+      '$ld:ai-shadow:tokens:output',
+    ]);
+    expect(eventValue(client, '$ld:ai-shadow:tokens:total')).toBe(17);
+    const roots = shadowRoots();
+    expect(roots).toHaveLength(1);
+    expect(roots[0].status.code).toBe(SpanStatusCode.ERROR);
+    expect(roots[0].attributes['error.type']).toBe('cancelled');
+    expect(roots[0].attributes['launchdarkly.run.cancelled']).toBe(true);
+  });
+
+  it('cancels a shadow that config() runs in the background when it times out', async () => {
+    const shadow = agentHandler({ provider: 'ShadowProvider', turns: [turn(5, 2), turn(1, 1)], hangAfter: 1 });
+
+    await config({ key: 'flag', handler: [agentHandler(), shadow], shadowTimeoutSeconds: 0.05 }).invoke('hi', CONTEXT);
+    await waitForShadowsForTesting();
+
+    expect(count(client, '$ld:ai-shadow:generation:error')).toBe(1);
+    expect(eventValue(client, '$ld:ai-shadow:tokens:total')).toBe(7);
+    expect(shadowRoots()[0]?.attributes['error.type']).toBe('cancelled');
+    // The served call is untouched.
+    expect(count(client, '$ld:ai:generation:success')).toBe(1);
+  });
+
+  it('still tracks a timed-out shadow whose handler ignores the signal, with what it spent', async () => {
+    const shadow = agentHandler({
+      provider: 'ShadowProvider',
+      turns: [turn(9, 1), turn(1, 1)],
+      hangAfter: 1,
+      ignoreSignal: true,
+    });
+    const task = await shadowTask(shadow, 0.05);
+
+    const result = await runShadow(task, [shadow]);
+
+    expect(result.error).toBe('timeout');
+    expect(count(client, '$ld:ai-shadow:generation:error')).toBe(1);
+    expect(eventValue(client, '$ld:ai-shadow:tokens:total')).toBe(10);
+    // A handler that ignores the signal cannot be stopped, so its root is still open.
+    expect(shadowRoots()).toHaveLength(0);
+  });
+
+  it('gives a shadow that finishes in time a signal that never aborts', async () => {
+    let seen: AbortSignal | undefined;
+    const shadow = (async (_config, _input, _tools, variables = {}) => {
+      seen = reportSpentUsage(variables, createRunUsage());
+      return { output: 'ok', usage: { input_tokens: 1, output_tokens: 1 } };
+    }) as ProviderHandler;
+    shadow.providesFor = ['ShadowProvider', 'messages'];
+    const task = await shadowTask(shadow, 0.05);
+
+    const result = await runShadow(task, [shadow]);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    expect(result.error).toBeUndefined();
+    expect(seen).toBeInstanceOf(AbortSignal);
+    expect(seen?.aborted).toBe(false);
+  });
 });
 
 describe('callers outside config() are unchanged', () => {
@@ -586,5 +751,56 @@ describe('error helpers', () => {
     expect(report.spentUsage?.()).toEqual(turn(1, 2));
     expect(() => reportSpentUsage({}, () => turn(1, 2))).not.toThrow();
     expect(() => reportSpentUsage(undefined, () => turn(1, 2))).not.toThrow();
+  });
+
+  it('ignores a run report the caller puts in the variables', async () => {
+    const planted: { spentUsage?: () => SpanUsage | undefined; signal?: AbortSignal } = {};
+    const variables = { [Symbol.for('@launchdarkly/ai-server:run-report')]: planted } as Record<string, unknown>;
+    const handler = agentHandler({ turns: [turn(11, 2)], failAfter: 1 });
+
+    await expect(config({ key: 'flag', handler }).invoke('hi', CONTEXT, variables)).rejects.toThrow();
+
+    expect(planted.spentUsage).toBeUndefined();
+    expect(eventValue(client, '$ld:ai:tokens:total')).toBe(13);
+  });
+
+  it('passes no caller-planted run report to a handler whose caller asked for none', async () => {
+    const planted: { spentUsage?: () => SpanUsage | undefined } = {};
+    let signal: AbortSignal | undefined = new AbortController().signal;
+    const handler = (async (_config, _input, _tools, variables = {}) => {
+      signal = reportSpentUsage(variables, () => turn(1, 1));
+      throw new Error('judge down');
+    }) as ProviderHandler;
+    handler.providesFor = ['TestProvider', 'messages'];
+
+    await expect(
+      executeAndTrack({
+        configKey: 'judge',
+        config: { model: { name: 'm' }, provider: { name: 'TestProvider' } } as never,
+        meta: { enabled: true },
+        userContext: CONTEXT,
+        handler,
+        variables: { [Symbol.for('@launchdarkly/ai-server:run-report')]: planted },
+      }),
+    ).rejects.toThrow('judge down');
+
+    expect(planted.spentUsage).toBeUndefined();
+    expect(signal).toBeUndefined();
+    expect(keys(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+  });
+
+  it('ends every span of an aborted direct handler call cancelled, and tracks nothing', async () => {
+    const handler = agentHandler({ turns: [], failAfter: 0, error: abortError() });
+
+    await expect(handler({} as never, 'hi', {}, {})).rejects.toThrow('aborted');
+
+    expect(client.track).not.toHaveBeenCalled();
+    const spans = exporter.getFinishedSpans();
+    expect(spans.length).toBeGreaterThan(0);
+    for (const span of spans) {
+      expect(span.status.code).toBe(SpanStatusCode.ERROR);
+      expect(span.attributes['error.type']).toBe('cancelled');
+      expect(span.attributes['launchdarkly.run.cancelled']).toBe(true);
+    }
   });
 });

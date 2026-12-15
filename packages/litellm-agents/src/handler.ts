@@ -405,8 +405,9 @@ function buildAgent(
   const tools = configRep.tools ? buildTools(configRep.tools, handlers) : [];
   const instructions = instructionsFor(configRep, variables);
   const model = new SpanningModel(modelFor(client, configRep), configRep, parentContext, captureContent);
-  // A run that fails or is cancelled later still sends what its completed turns spent.
-  reportSpentUsage(variables, model.runUsage);
+  // A run that fails or is cancelled later still sends what its completed turns spent. The signal
+  // aborts when the caller cancels the run (a shadow's timeout), so the run fails as `cancelled`.
+  const signal = reportSpentUsage(variables, model.runUsage);
   const settings = runSettings(configRep);
   const agent = new Agent({
     name: 'assistant',
@@ -418,7 +419,7 @@ function buildAgent(
     ...(tools.length ? { tools } : {}),
     ...(includeOutput && configRep.outputFormat ? { outputType: outputType(configRep) } : {}),
   });
-  return { agent, model, instructions, runOptions: settings.runOptions };
+  return { agent, model, instructions, runOptions: { ...settings.runOptions, ...(signal && { signal }) } };
 }
 
 function usageOf(result: AgentRunUsage) {

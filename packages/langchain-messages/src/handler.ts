@@ -441,7 +441,10 @@ function createLangChainMessagesHandlerInternal(
         }
 
         const runUsage = createRunUsage();
-        reportSpentUsage(variables, runUsage);
+        // Aborts when the caller cancels the run (a shadow's timeout): the turn fails as `cancelled`.
+        const signal = reportSpentUsage(variables, runUsage);
+        // Passed only when set, so a model is called exactly as before otherwise.
+        const callOptions: [{ signal: AbortSignal }] | [] = signal ? [{ signal }] : [];
         try {
           // Resolved per-request so the correct provider/model from the AI config is used.
           const baseModel = await resolveBaseModel(config, llm, maxRetries);
@@ -454,6 +457,7 @@ function createLangChainMessagesHandlerInternal(
 
           // Runs one structured-output turn under its own `chat` child span and returns the raw usage.
           const runStructuredTurn = async (messages: BaseMessage[]) => {
+            signal?.throwIfAborted();
             const modelSpan = startModelSpan(config, parentContext);
             if (captureContent) {
               const turnInput = langChainSpanMessages(messages);
@@ -465,7 +469,7 @@ function createLangChainMessagesHandlerInternal(
             try {
               // biome-ignore lint/suspicious/noExplicitAny: LangChain BaseChatModel.withStructuredOutput is not in base class types
               const structuredModel = (baseModel as any).withStructuredOutput(normalizedSchema, { includeRaw: true });
-              const result = await structuredModel.invoke(messages);
+              const result = await structuredModel.invoke(messages, ...callOptions);
               // biome-ignore lint/suspicious/noExplicitAny: LangChain structured output raw response type is not public
               const rawUsage = ((result.raw as any)?.usage_metadata ?? {}) as Record<string, unknown>;
               if (captureContent) {
@@ -508,6 +512,7 @@ function createLangChainMessagesHandlerInternal(
           let steps = 0;
 
           while (true) {
+            signal?.throwIfAborted();
             const modelSpan = startModelSpan(config, parentContext);
             if (captureContent) {
               const turnInput = langChainSpanMessages(conversationMessages);
@@ -519,7 +524,7 @@ function createLangChainMessagesHandlerInternal(
             }
             let response: AIMessage;
             try {
-              response = (await toolModel.invoke(conversationMessages)) as AIMessage;
+              response = (await toolModel.invoke(conversationMessages, ...callOptions)) as AIMessage;
             } catch (err) {
               failSpan(modelSpan, err);
               throw err;

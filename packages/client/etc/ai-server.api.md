@@ -829,7 +829,7 @@ export type RegistryInput = Registry;
 // Warning: (ae-internal-missing-underscore) The name "reportSpentUsage" should be prefixed with an underscore because the declaration is marked as @internal
 //
 // @internal
-export function reportSpentUsage(variables: Record<string, unknown> | undefined, spent: RunUsage | (() => SpanUsage | undefined)): void;
+export function reportSpentUsage(variables: Record<string, unknown> | undefined, spent: RunUsage | (() => SpanUsage | undefined)): AbortSignal | undefined;
 
 // @public
 export function reportUsage(helper: string): void;

@@ -74,9 +74,11 @@ function normalizeUsage(usage: unknown): Usage {
  */
 function trackStepSpend(variables: Record<string, unknown>) {
   const runUsage = createRunUsage();
-  reportSpentUsage(variables, runUsage);
+  // Aborts when the caller cancels the run (a shadow's timeout), so the run fails as `cancelled`.
+  const signal = reportSpentUsage(variables, runUsage);
   return {
     runUsage,
+    signal,
     onStepEnd(step: { usage?: unknown }) {
       // A step that reported no usage adds nothing: zeros would claim it cost nothing.
       if (step.usage == null) return;
@@ -334,7 +336,11 @@ export function createVercelAgentsHandlerInternal(options: VercelAgentsOptions =
             toolDefinitions: definitions,
           });
           chatSpan = startChatSpan(configRep, rootSpan);
-          const result = await agent.generate({ messages, onStepEnd: spend.onStepEnd });
+          const result = await agent.generate({
+            messages,
+            onStepEnd: spend.onStepEnd,
+            ...(spend.signal && { abortSignal: spend.signal }),
+          });
           const usage = resultUsage(result);
           const resultOutput = configRep.outputFormat ? JSON.stringify(result.output) : result.text;
           setOutputContentAttributes(chatSpan, captureContent, [textMessage('assistant', resultOutput)]);

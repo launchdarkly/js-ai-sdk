@@ -3,7 +3,15 @@
  * events it sends and the root span it ends with. A real tracer exports the spans; the OpenAI SDK is
  * mocked at the module.
  */
-import { config, initClient, type LDClientInterface, type LDContext, shutdown } from '@launchdarkly/ai-server';
+import {
+  config,
+  initClient,
+  type LDClientInterface,
+  type LDContext,
+  runShadow,
+  type ShadowTask,
+  shutdown,
+} from '@launchdarkly/ai-server';
 import { context, SpanStatusCode, trace } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
@@ -204,5 +212,96 @@ describe('openai-messages through config()', () => {
       '$ld:ai:tokens:output',
     ]);
     expect(root().status.code).toBe(SpanStatusCode.OK);
+  });
+});
+
+describe('openai-messages called directly', () => {
+  it('ends every span of an aborted call ERROR with cancelled, and tracks nothing', async () => {
+    mockResponsesCreate.mockRejectedValueOnce(new APIUserAbortError());
+
+    await expect(createOpenAIMessagesHandler()(variation as never, 'hi', { lookup: () => 'ok' }, {})).rejects.toThrow(
+      'aborted',
+    );
+
+    expect(keys()).toEqual([]);
+    const spans = exporter.getFinishedSpans();
+    expect(spans.map((s) => s.name).sort()).toEqual(['chat gpt-4o', 'invoke_agent']);
+    for (const span of spans) {
+      expect(span.status.code).toBe(SpanStatusCode.ERROR);
+      expect(span.attributes['error.type']).toBe('cancelled');
+      expect(span.attributes['launchdarkly.run.cancelled']).toBe(true);
+    }
+  });
+});
+
+describe('openai-messages shadow timeout', () => {
+  const shadowed = {
+    ...variation,
+    shadowConfiguration: {
+      shadows: {
+        fallthrough: [
+          {
+            id: 'shadow-1',
+            variationKey: 'b',
+            samplingRate: 1,
+            endsAt: Date.now() + 3_600_000,
+            ownerKind: 'member',
+            ownerId: 'm',
+          },
+        ],
+      },
+      variations: {
+        // A shadow runs with no tools, so its variation offers none.
+        b: {
+          ...variation,
+          tools: undefined,
+          _ldMeta: { enabled: true, variationKey: 'b', version: 2, mode: 'messages' },
+        },
+      },
+    },
+  };
+
+  it("aborts the timed-out shadow's model call and ends its spans cancelled", async () => {
+    await shutdown();
+    client.variation = vi.fn().mockResolvedValue(shadowed) as never;
+    (client as unknown as { variationDetail: unknown }).variationDetail = vi
+      .fn()
+      .mockResolvedValue({ value: shadowed, reason: { kind: 'FALLTHROUGH' } });
+    await initClient(client);
+    mockResponsesCreate.mockResolvedValueOnce(finalResponse('served'));
+    const handler = createOpenAIMessagesHandler();
+    const { shadowTasks } = await config({
+      key: 'flag',
+      handler,
+      toolHandlers: { lookup: () => 'ok' },
+      skipShadows: true,
+    }).invoke('hi', CONTEXT);
+    expect(shadowTasks).toHaveLength(1);
+    const task = { ...(shadowTasks as ShadowTask[])[0], timeoutSeconds: 0.05 };
+    exporter.reset();
+    client.track.mockClear();
+    let signal: AbortSignal | undefined;
+    mockResponsesCreate.mockImplementationOnce(
+      (_params: unknown, options?: { signal?: AbortSignal }) =>
+        new Promise((_, reject) => {
+          signal = options?.signal;
+          signal?.addEventListener('abort', () => reject(new APIUserAbortError()), { once: true });
+        }),
+    );
+
+    const result = await runShadow(task, [handler]);
+
+    expect(result.error).toBe('timeout');
+    expect(signal?.aborted).toBe(true);
+    // Nothing was spent before the abort, so no token events.
+    expect(keys()).toEqual(['$ld:ai-shadow:duration:total', '$ld:ai-shadow:generation:error']);
+    const span = root();
+    expect(span.status.code).toBe(SpanStatusCode.ERROR);
+    expect(span.attributes['error.type']).toBe('cancelled');
+    const aborted = exporter
+      .getFinishedSpans()
+      .filter((s) => s.name.startsWith('chat') && s.status.code !== SpanStatusCode.OK);
+    expect(aborted).toHaveLength(1);
+    expect(aborted[0].attributes['error.type']).toBe('cancelled');
   });
 });

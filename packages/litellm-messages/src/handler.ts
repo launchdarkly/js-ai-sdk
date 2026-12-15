@@ -67,7 +67,10 @@ type ChatStream = AsyncIterable<ChatCompletion> & {
 type CompatibleClient = {
   chat: {
     completions: {
-      create: (request: Record<string, unknown>) => Promise<ChatCompletion | ChatStream>;
+      create: (
+        request: Record<string, unknown>,
+        options?: { signal?: AbortSignal },
+      ) => Promise<ChatCompletion | ChatStream>;
     };
   };
 };
@@ -388,19 +391,22 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
         const usage = { input_tokens: 0, output_tokens: 0 };
         // Whether any turn reported usage, so a run that fails later still sends what it spent.
         let usageReported = false;
-        reportSpentUsage(variables, () => (usageReported ? rootUsage(usage) : undefined));
+        // Aborts when the caller cancels the run (a shadow's timeout): the turn fails as `cancelled`.
+        const signal = reportSpentUsage(variables, () => (usageReported ? rootUsage(usage) : undefined));
 
         try {
           const client = resolveClient(resolvedOptions, configRep);
           let output = '';
           for (let step = 0; step <= MAX_STEPS; step++) {
+            signal?.throwIfAborted();
             const chatSpan = startModelSpan(configRep, parentContext);
             setInputContentAttributes(chatSpan, captureContent, { messages: spanMessages(messages) });
             let response: ChatCompletion;
             try {
-              response = (await client.chat.completions.create(
-                ownedRequest(configRep, messages, tools, false),
-              )) as ChatCompletion;
+              const request = ownedRequest(configRep, messages, tools, false);
+              response = (await (signal
+                ? client.chat.completions.create(request, { signal })
+                : client.chat.completions.create(request))) as ChatCompletion;
             } catch (error) {
               failSpan(chatSpan, error);
               throw error;

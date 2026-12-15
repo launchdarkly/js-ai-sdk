@@ -87,9 +87,11 @@ function normalizeUsage(usage: unknown): Usage {
  */
 function trackStepSpend(variables: Record<string, unknown>) {
   const runUsage = createRunUsage();
-  reportSpentUsage(variables, runUsage);
+  // Aborts when the caller cancels the run (a shadow's timeout), so the run fails as `cancelled`.
+  const signal = reportSpentUsage(variables, runUsage);
   return {
     runUsage,
+    signal,
     onStepEnd(step: { usage?: unknown }) {
       // A step that reported no usage adds nothing: zeros would claim it cost nothing.
       if (step.usage == null) return;
@@ -351,6 +353,7 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
             ...(Object.keys(tools).length > 0 ? { tools, stopWhen: stepCountIs(MAX_STEPS) } : {}),
             ...(output ? { output } : {}),
             onStepEnd: spend.onStepEnd,
+            ...(spend.signal && { abortSignal: spend.signal }),
           });
           const usage = resultUsage(result);
           const resultOutput = output ? JSON.stringify(result.output) : result.text;

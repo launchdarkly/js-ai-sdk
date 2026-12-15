@@ -27,7 +27,7 @@ import {
   type TokenUsage,
   type VariationMeta,
 } from './types.js';
-import { contextIdentityFromLdContext, normalizeMode, resolveOutputFormatResponse } from './utils.js';
+import { contextIdentityFromLdContext, normalizeMode, resolveOutputFormatResponse, runReportOf } from './utils.js';
 
 export type { ShadowResult, ShadowTask };
 
@@ -339,19 +339,55 @@ function errorText(err: unknown): string {
   return String(err) || 'Error';
 }
 
-/** The handler rejects with `timeout` once `timeoutMs` milliseconds pass. A promise cannot be cancelled, so a late result is ignored. */
+/**
+ * How long a timed-out shadow's handler may take to settle after its signal aborts, so its spans
+ * end as cancelled and what it spent is known before the timeout is tracked.
+ */
+const ABORT_GRACE_MS = 2000;
+
+/**
+ * The handler rejects with `timeout` once `timeoutMs` milliseconds pass. The timeout is a
+ * cancellation: it aborts the run's signal (see `reportSpentUsage`), so a handler that passes it
+ * to its provider ends its spans ERROR with `error.type` `cancelled`, and then waits up to
+ * {@link ABORT_GRACE_MS} for the handler to settle, so the failure sends the tokens the shadow
+ * spent. A handler that never called `reportSpentUsage` has not seen the signal and is not waited
+ * for. A handler that ignores the signal cannot be stopped, and its late result is ignored.
+ */
 function withDeadline(handler: ProviderHandler, timeoutMs: number): ProviderHandler {
   const timed = (async (...args: Parameters<ProviderHandler>) => {
+    const controller = new AbortController();
+    const report = runReportOf(args[3]);
+    if (report) report.signal = controller.signal;
+    const run = handler(...args);
+    // Rejections after the deadline are expected and ignored.
+    run.catch(() => {});
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('timeout')), timeoutMs);
+    const deadline = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), timeoutMs);
       timer.unref?.();
     });
     try {
-      return await Promise.race([handler(...args), deadline]);
+      const winner = await Promise.race([run.then((result) => ({ result })), deadline]);
+      if (winner !== 'timeout') return winner.result;
     } finally {
       clearTimeout(timer);
     }
+    controller.abort();
+    // Only a handler that took the signal, through `reportSpentUsage`, can stop on it.
+    if (report?.spentUsage === undefined) throw new Error('timeout');
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+      new Promise<void>((resolve) => {
+        grace = setTimeout(resolve, ABORT_GRACE_MS);
+        grace.unref?.();
+      }),
+    ]);
+    clearTimeout(grace);
+    throw new Error('timeout');
   }) as ProviderHandler;
   timed.providesFor = handler.providesFor;
   if (handler.captureContent !== undefined) {

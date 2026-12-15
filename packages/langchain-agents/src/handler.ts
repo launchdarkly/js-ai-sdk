@@ -177,7 +177,8 @@ export function buildSpanCallbacks(
    * place their usage was ever visible.
    */
   const runUsage = createRunUsage();
-  reportSpentUsage(variables, runUsage);
+  // Aborts when the caller cancels the run (a shadow's timeout), so the run fails as `cancelled`.
+  const signal = reportSpentUsage(variables, runUsage);
 
   const startModel = (runId: string, messages?: unknown) => {
     if (modelSpans.has(runId)) return;
@@ -273,6 +274,7 @@ export function buildSpanCallbacks(
       toolSpans.clear();
     },
     runUsage,
+    signal,
   };
 }
 
@@ -487,7 +489,10 @@ export function createLangChainAgentsHandlerInternal(
           const baseModel = await resolveBaseModel(config, llm);
           const tools = config.tools ? buildAgentTools(config.tools, toolHandlers) : [];
           const agent = createAgent({ model: baseModel, tools, ...(systemPrompt ? { systemPrompt } : {}) });
-          const result = await agent.invoke({ messages: initialMessages }, { callbacks: spanCallbacks.callbacks });
+          const result = await agent.invoke(
+            { messages: initialMessages },
+            { callbacks: spanCallbacks.callbacks, ...(spanCallbacks.signal && { signal: spanCallbacks.signal }) },
+          );
 
           const runUsage = createRunUsage();
           for (const msg of result.messages as BaseMessage[]) {

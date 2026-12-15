@@ -557,6 +557,12 @@ export function endSpanOnce(span: Span, tracker: Set<Span>, abandoned = false): 
 export type RunReport = {
   /** The tokens spent so far, or `undefined` when no model turn has reported usage yet. */
   spentUsage?: () => SpanUsage | undefined;
+  /**
+   * Aborts when the caller cancels the run, which a shadow request's timeout does. The handler
+   * passes it to its provider calls, so the call ends as a cancellation: its spans end ERROR with
+   * `error.type` `cancelled`, and what it spent is still reported.
+   */
+  signal?: AbortSignal;
 };
 
 /** @internal The variables key of a handler's {@link RunReport}. A symbol, so template variables cannot set it. */
@@ -576,15 +582,20 @@ export function runReportOf(variables: Record<string, unknown> | undefined): Run
  *
  * `spent` is a {@link createRunUsage} total, or a function for a handler with its own accumulator.
  *
+ * Returns the signal that aborts when the caller cancels the run, or `undefined` when it cannot.
+ * A shadow request's timeout aborts it. The handler passes it to its provider calls and checks it
+ * between turns, so a cancelled run fails as a cancellation.
+ *
  * @internal Exported for the LaunchDarkly handler packages.
  */
 export function reportSpentUsage(
   variables: Record<string, unknown> | undefined,
   spent: RunUsage | (() => SpanUsage | undefined),
-): void {
+): AbortSignal | undefined {
   const report = runReportOf(variables);
-  if (!report) return;
+  if (!report) return undefined;
   report.spentUsage = typeof spent === 'function' ? spent : () => (spent.reported ? { ...spent.total } : undefined);
+  return report.signal;
 }
 
 /**

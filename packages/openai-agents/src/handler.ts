@@ -110,10 +110,12 @@ function trackSpend(variables: Record<string, unknown>) {
   const runUsage = createRunUsage();
   let fromError: SpanUsage | undefined;
   const spent = (): SpanUsage | undefined => fromError ?? (runUsage.reported ? { ...runUsage.total } : undefined);
-  reportSpentUsage(variables, spent);
+  // Aborts when the caller cancels the run (a shadow's timeout), so the run fails as `cancelled`.
+  const signal = reportSpentUsage(variables, spent);
   return {
     runUsage,
     spent,
+    signal,
     failed(err: unknown): SpanUsage | undefined {
       const usage = usageFromError(err);
       if (usage) fromError = toSpanUsage(usage);
@@ -688,8 +690,16 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
         });
         try {
           const maxTurns = buildMaxTurns(config.model.parameters);
-          // biome-ignore lint/suspicious/noExplicitAny: Runner.run accepts string | AgentInputItem[]; our item shape is structurally compatible
-          const result = await runner.run(agent, prompt as any, maxTurns !== undefined ? { maxTurns } : undefined);
+          const runOptions = {
+            ...(maxTurns !== undefined && { maxTurns }),
+            ...(spend.signal && { signal: spend.signal }),
+          };
+          const result = await runner.run(
+            agent,
+            // biome-ignore lint/suspicious/noExplicitAny: Runner.run accepts string | AgentInputItem[]; our item shape is structurally compatible
+            prompt as any,
+            Object.keys(runOptions).length ? runOptions : undefined,
+          );
           const finalOutput = result.finalOutput ?? '';
           const { inputTokens, outputTokens } = result.state.usage;
 
