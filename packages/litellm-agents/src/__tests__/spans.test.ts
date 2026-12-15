@@ -287,6 +287,82 @@ describe('litellm-agents span tree against the real Runner', () => {
       }
     });
 
+    // The same two cases through the handler's `stream` generator. The streamed run is faked (see the
+    // abandonment note below), but the fake runs each tool through the real Agent tool's `invoke`, so
+    // the handler's own wrapper records the failure, and emits the SDK's start/end events itself. The
+    // streaming call site's `signal` is what decides the outcome.
+    const streamedToolRun = (completeCall: boolean) => {
+      const toolCall = { callId: 'call_bad', name: 'badTool', arguments: '{"q":"test"}' };
+      vi.spyOn(Runner.prototype, 'run').mockImplementation((async (agent: Agent) => ({
+        state: { usage: {} },
+        async *[Symbol.asyncIterator]() {
+          agent.emit('agent_tool_start', {} as never, { name: 'badTool' } as never, { toolCall } as never);
+          yield { type: 'raw_model_stream_event', data: { type: 'response.output_text.delta', delta: 'Hi' } };
+          const sdkTool = agent.tools.find((t) => t.name === 'badTool') as unknown as {
+            invoke: (ctx: unknown, input: string, details: unknown) => Promise<unknown>;
+          };
+          try {
+            await sdkTool.invoke({}, toolCall.arguments, { toolCall });
+          } catch (error) {
+            // `completeCall` false leaves the span open: only the failure-path closer can end it.
+            if (completeCall)
+              agent.emit('agent_tool_end', {} as never, sdkTool as never, String(error), { toolCall } as never);
+            throw error;
+          }
+        },
+      })) as never);
+    };
+    const streamFailingTool = async (aborted: boolean) => {
+      const { variables, abort } = withRunSignal();
+      const gen = createLiteLLMAgentsHandler({ captureContent: true, client: fakeClient as never }).stream?.(
+        twoToolConfig as never,
+        'q',
+        {
+          badTool: vi.fn(async () => {
+            if (aborted) abort();
+            throw new Error('tool broke');
+          }),
+        },
+        variables,
+      ) as AsyncGenerator<unknown>;
+      for await (const _event of gen) {
+        // drained: the run's own failure ends the generator
+      }
+    };
+
+    it.each(runSignalCases)('does the same on the streaming path with the run signal aborted is $aborted', async ({
+      aborted,
+      errorType,
+    }) => {
+      streamedToolRun(true);
+
+      await expect(streamFailingTool(aborted)).rejects.toThrow('tool broke');
+
+      const bad = named('execute_tool badTool')[0];
+      expect(bad.status.code).toBe(SpanStatusCode.ERROR);
+      expect(bad.attributes['error.type']).toBe(errorType);
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(aborted ? true : undefined);
+      expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(bad.events.map((e) => e.name)).toContain('exception');
+    });
+
+    it.each(
+      runSignalCases,
+    )('does the same for a streamed span still open when the run signal aborted is $aborted', async ({
+      aborted,
+      errorType,
+    }) => {
+      streamedToolRun(false);
+
+      await expect(streamFailingTool(aborted)).rejects.toThrow('tool broke');
+
+      const bad = named('execute_tool badTool')[0];
+      expect(bad.status.code).toBe(SpanStatusCode.ERROR);
+      expect(bad.attributes['error.type']).toBe(errorType);
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(aborted ? true : undefined);
+      expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
+    });
+
     // Abandonment is the consumer's choice, not a tool failure. The streamed run is faked, as in
     // `handler.test.ts`, because the stream handler only forwards `response.output_text.delta`
     // events, which the real chat-completions model never emits; the tool span still comes from

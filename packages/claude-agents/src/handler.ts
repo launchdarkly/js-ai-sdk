@@ -1381,7 +1381,7 @@ export function createClaudeAgentsHandlerInternal(
         endSpanOnce(span, endedSpans);
         yield { type: 'done' as const, output: fullOutput, usage: streamedUsage.total };
       } catch (err) {
-        toolTelemetry?.closeOpenSpans(err);
+        toolTelemetry?.closeOpenSpans(err, signal?.aborted);
         if (!rootUsageWritten && inference.runUsage.reported) {
           finishRootSpan(span, config, inference.runUsage.total);
           rootUsageWritten = true;

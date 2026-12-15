@@ -1217,6 +1217,34 @@ describe('claude-agents span tree against a real tracer', () => {
       expectBadSpan(aborted, errorType);
     });
 
+    // The run ends on a plain error with a tool span still open (no failure hook ever fires for it):
+    // only the failure-path closer ends the span, and it needs the run signal to tell a cancellation.
+    it.each(
+      runSignalCases,
+    )('ends a tool span left open by a failed stream $errorType when the run signal aborted is $aborted', async ({
+      aborted,
+      errorType,
+    }) => {
+      const controller = new AbortController();
+      const variables = { [Symbol.for('@launchdarkly/ai-server:run-report')]: { signal: controller.signal } };
+      mockQuery.mockImplementation(async function* ({ options }: any) {
+        yield assistantMessage();
+        await preToolUse(options.hooks, 'tu_bad', 'badTool');
+        if (aborted) controller.abort();
+        throw new Error('stream broke');
+      });
+
+      const gen = createClaudeAgentsHandler({ captureContent: true }).stream?.(
+        twoToolConfig as never,
+        'q',
+        handlers(),
+        variables as Record<string, unknown>,
+      ) as AsyncGenerator<unknown>;
+      await expect(collectStream(gen)).rejects.toThrow('stream broke');
+
+      expectBadSpan(aborted, errorType);
+    });
+
     // Abandonment is the consumer's choice, not a tool failure.
     it('ends a tool span open at abandonment ERROR cancelled and marked abandoned', async () => {
       mockQuery.mockImplementation(async function* ({ options }: any) {

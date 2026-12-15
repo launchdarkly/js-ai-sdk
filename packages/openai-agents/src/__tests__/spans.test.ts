@@ -613,6 +613,80 @@ describe('openai-agents span tree against the real Runner', () => {
       }
     });
 
+    // The same two cases through the handler's `stream` generator: the real Runner streams the model
+    // turn and runs the tool through the real hooks, so the streaming call site's `signal` is what
+    // decides the outcome.
+    const streamedCalls = (...calls: Array<[callId: string, name: string]>) => [
+      { type: 'output_text_delta', delta: 'Hi' },
+      {
+        type: 'response_done',
+        response: {
+          id: 'resp_stream',
+          usage: { requests: 1, inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+          output: calls.map(([id, name]) => functionCall(id, name)),
+        },
+      },
+    ];
+
+    it.each(runSignalCases)('does the same on the streaming path with the run signal aborted is $aborted', async ({
+      aborted,
+      errorType,
+    }) => {
+      streamQueue.push(streamedCalls(['call_bad', 'badTool']));
+      const { variables, abort } = withRunSignal();
+
+      const gen = createOpenAIAgentsHandler({ captureContent: true }).stream?.(
+        twoToolConfig as never,
+        'q',
+        {
+          badTool: vi.fn(async () => {
+            if (aborted) abort();
+            throw new Error('tool broke');
+          }),
+        },
+        variables,
+      ) as AsyncGenerator<unknown>;
+      await expect(collectStream(gen)).rejects.toThrow();
+
+      const bad = named('execute_tool badTool')[0];
+      expect(bad.status.code).toBe(SpanStatusCode.ERROR);
+      expect(bad.attributes['error.type']).toBe(errorType);
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(aborted ? true : undefined);
+      expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(bad.events.map((e) => e.name)).toContain('exception');
+    });
+
+    it.each(
+      runSignalCases,
+    )('does the same for a streamed sibling span open when the run signal aborted is $aborted', async ({
+      aborted,
+      errorType,
+    }) => {
+      streamQueue.push(streamedCalls(['call_slow', 'okTool'], ['call_bad', 'badTool']));
+      const { variables, abort } = withRunSignal();
+
+      const { slow, bad } = await parallelFailure(
+        new Error('tool broke'),
+        (handlers) =>
+          collectStream(
+            createOpenAIAgentsHandler({ captureContent: true }).stream?.(
+              twoToolConfig as never,
+              'q',
+              handlers as never,
+              variables,
+            ) as AsyncGenerator<unknown>,
+          ),
+        aborted ? abort : undefined,
+      );
+
+      for (const span of [bad, slow]) {
+        expect(span.status.code).toBe(SpanStatusCode.ERROR);
+        expect(span.attributes['error.type']).toBe(errorType);
+        expect(span.attributes['launchdarkly.run.cancelled']).toBe(aborted ? true : undefined);
+        expect(span.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      }
+    });
+
     // Abandonment is the consumer's choice, not a tool failure. The Runner enqueues stream events
     // without waiting for the reader, so the tool starts while the first chunk is still unread.
     it('ends a tool span open at abandonment ERROR cancelled and marked abandoned', async () => {
