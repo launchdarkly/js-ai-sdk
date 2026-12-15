@@ -400,7 +400,15 @@ describe('tracking the app runs', () => {
     await new Promise((r) => setTimeout(r, 10));
     expect(names(client)).toEqual(['$ld:ai:tool_call']);
     await new Promise((r) => setTimeout(r, 40));
-    expect(names(client)).toEqual(['$ld:ai:tool_call', '$ld:ai:duration:total', '$ld:ai:generation:error']);
+    // The first model call's tokens were spent before the run stopped reporting.
+    expect(names(client)).toEqual([
+      '$ld:ai:tool_call',
+      '$ld:ai:duration:total',
+      '$ld:ai:generation:error',
+      '$ld:ai:tokens:total',
+      '$ld:ai:tokens:input',
+      '$ld:ai:tokens:output',
+    ]);
     expect(roots()[0].attributes['error.type']).toBe('run_unfinished');
     expect(spans().find((s) => s.name === 'execute_tool lookup')?.attributes['error.type']).toBe('tool_error');
   });

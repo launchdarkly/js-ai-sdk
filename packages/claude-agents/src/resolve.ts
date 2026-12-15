@@ -110,7 +110,8 @@ const INTERRUPT_MARKER = '[Request interrupted by user';
  * background. Per-turn usage and `chat` spans are read from the session transcript at `Stop`. The
  * original is never changed.
  *
- * A failed run is reported at once with `$ld:ai:generation:error` and an ERROR `invoke_agent` span:
+ * A failed run is reported at once with `$ld:ai:generation:error`, the token events for the turns
+ * it completed, and an ERROR `invoke_agent` span:
  * a `StopFailure`, typed by its error category (`rate_limit`, ...); reaching `maxTurns`
  * (`error_max_turns`); an abort through the options' `abortController`, or an interrupt followed by
  * another prompt on the session (`cancelled`). A run that reports nothing more is ended as

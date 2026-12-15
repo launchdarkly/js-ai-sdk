@@ -683,6 +683,26 @@ describe('the end-of-run fallback', () => {
     expect(second.attributes['error.type']).toBe('error_max_turns');
   });
 
+  it('tracks the usage a failed run spent, once, and none when it spent nothing', async () => {
+    const { client, resolution } = await start();
+    const spent = resolution.startRun();
+    spent.addUsage({ input: 7, output: 3 });
+    spent.fail(new Error('second call failed'));
+    spent.fail(new Error('again'));
+    resolution.startRun().fail(new Error('first call failed'));
+    expect(names(client)).toEqual([
+      '$ld:ai:duration:total',
+      '$ld:ai:generation:error',
+      '$ld:ai:tokens:total',
+      '$ld:ai:tokens:input',
+      '$ld:ai:tokens:output',
+      '$ld:ai:duration:total',
+      '$ld:ai:generation:error',
+    ]);
+    const [first] = exporter.getFinishedSpans().filter((s) => s.name === 'invoke_agent');
+    expect(first.attributes['gen_ai.usage.input_tokens']).toBe(7);
+  });
+
   it('ends open runs and flushes when the process is about to exit', async () => {
     const { client, resolution } = await start();
     resolution.startRun();

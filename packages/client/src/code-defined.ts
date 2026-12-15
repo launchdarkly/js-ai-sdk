@@ -616,8 +616,10 @@ function startRun(
 
   const endFailed = (error: unknown, type: string, durationMs: number) => {
     track('$ld:ai:duration:total', durationMs);
-    // As config() reports a failure: no token events. The root still carries the run's usage.
     track('$ld:ai:generation:error', 1);
+    // The tokens a failed or cancelled run spent before it ended were billed, so they are tracked
+    // as on a success, once, and skipped when 0. The root carries them too.
+    trackTokens();
     safely('root span', () => {
       setUsageSpanAttributes(span, usage);
       markCodeRunSpanFailed(span, error, type);

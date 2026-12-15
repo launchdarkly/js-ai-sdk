@@ -162,8 +162,8 @@ type ToolOutcome = { state: 'pending' } | { state: 'ok' } | { state: 'handled' |
  * shadows in the background once the run succeeds. The original agent is never changed. Its
  * listeners are copied to the returned agent.
  *
- * Every failure the SDK can observe ends the run at once with `$ld:ai:generation:error` and an
- * ERROR `invoke_agent` span whose `error.type` is the error's class (`RateLimitError`,
+ * Every failure the SDK can observe ends the run at once with `$ld:ai:generation:error`, the token
+ * events for the tokens spent before it, and an ERROR `invoke_agent` span whose `error.type` is the error's class (`RateLimitError`,
  * `MaxTurnsExceededError`, `OutputGuardrailTripwireTriggered`, ...) or `cancelled`: a model call
  * the Runner will not retry, a cancellation, a tool that throws, and any error the Runner rejects
  * the run with. A tool error the Agents SDK answers to the model marks its `execute_tool` span
@@ -468,6 +468,9 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
       };
       run.onUnfinished((error) => {
         release(runContext, entry);
+        // The tokens the run spent before it stopped reporting, from the run context.
+        const now = usageTotals(runContext.usage);
+        run.setUsage({ input: now.input - entry.usageAtStart.input, output: now.output - entry.usageAtStart.output });
         for (const { span } of entry.toolSpans.values()) failToolSpan(span, error);
         entry.toolSpans.clear();
       });

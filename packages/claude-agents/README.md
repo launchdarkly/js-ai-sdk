@@ -133,7 +133,7 @@ for await (const message of query({ prompt, options })) { /* ... */ }
 
 Your options are never changed. The copy's `hooks` gain LaunchDarkly's matchers after yours for each event. Each run, from `UserPromptSubmit` to `Stop`, is tracked as `config().invoke()` tracks one, with the variation's judges and shadows in the background. `chat` spans and token usage are read from the session transcript (`transcript_path`) at `Stop`, which is the Claude Code CLI's own format and not a documented contract. Each shadow starts its own Claude Code process.
 
-**Failures are reported as they happen.** A failed run sends `$ld:ai:generation:error` and `$ld:ai:duration:total` at once, as `config().invoke()` does, and its `invoke_agent` span ends with status ERROR and an `error.type`:
+**Failures are reported as they happen.** A failed or cancelled run sends `$ld:ai:generation:error` and `$ld:ai:duration:total` at once, plus the token events for the turns it completed before it ended (none when there are none), and its `invoke_agent` span carries that usage and ends with status ERROR and an `error.type`:
 
 - **An API error** ends the run through Claude Code's `StopFailure` hook, with its error category as `error.type`: `rate_limit`, `authentication_failed`, `overloaded`, `server_error`, and so on.
 - **Reaching `maxTurns`** ends the run as `error_max_turns` once the tool calls of the last allowed turn have run. Claude Code fires no hook for it, so the SDK reads the turn count from the transcript.

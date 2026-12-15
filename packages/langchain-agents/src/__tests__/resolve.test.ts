@@ -234,6 +234,21 @@ describe('tracking a run through the callbacks', () => {
     expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
   });
 
+  it('tracks the tokens of the model calls before the one that failed, once', async () => {
+    await serve(variation('code'));
+    const model = new ScriptedModel([toolCall(), new Error('model down')]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    await expect(runAgent(resolved, model)).rejects.toThrow('model down');
+    expect(names(client).filter((n) => n.startsWith('$ld:ai:tokens:'))).toEqual([
+      '$ld:ai:tokens:total',
+      '$ld:ai:tokens:input',
+      '$ld:ai:tokens:output',
+    ]);
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:total')?.[2]).toBe(15);
+    expect(names(client)).toContain('$ld:ai:generation:error');
+    expect(roots()[0].attributes['gen_ai.usage.input_tokens']).toBe(10);
+  });
+
   it('hands the app the result when the client track throws', async () => {
     await serve(variation('code'));
     client.track.mockImplementation(() => {

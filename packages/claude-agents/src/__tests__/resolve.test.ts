@@ -263,7 +263,17 @@ describe('tracking a run', () => {
   it('tracks a StopFailure as a failed run', async () => {
     await serve(variation('code'));
     await oneToolRun(await resolveClaudeAgentOptions(codeOptions(), ARGS), 'StopFailure');
-    expect(names(client)).toEqual(['$ld:ai:tool_call', '$ld:ai:duration:total', '$ld:ai:generation:error']);
+    // The tokens of the turns before the failure are tracked, once.
+    expect(names(client)).toEqual([
+      '$ld:ai:tool_call',
+      '$ld:ai:duration:total',
+      '$ld:ai:generation:error',
+      '$ld:ai:tokens:total',
+      '$ld:ai:tokens:input',
+      '$ld:ai:tokens:output',
+    ]);
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:input')?.[2]).toBe(34);
+    expect(roots()[0].attributes['gen_ai.usage.input_tokens']).toBe(34);
     expect(roots()[0].status.code).toBe(2);
   });
 
@@ -312,7 +322,11 @@ describe('tracking a run', () => {
       '$ld:ai:tool_call',
       '$ld:ai:duration:total',
       '$ld:ai:generation:error',
+      '$ld:ai:tokens:total',
+      '$ld:ai:tokens:input',
+      '$ld:ai:tokens:output',
     ]);
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:total')?.[2]).toBe(24);
     expect(roots()[0].attributes['error.type']).toBe('error_max_turns');
     expect(spans().filter((s) => s.name.startsWith('chat '))).toHaveLength(2);
     const failedTool = spans().find((s) => s.name === 'execute_tool Read' && s.status.code === 2);

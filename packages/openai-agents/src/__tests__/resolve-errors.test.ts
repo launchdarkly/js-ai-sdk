@@ -209,6 +209,61 @@ describe('a failed model call', () => {
     expect(chats()[0].attributes['http.response.status_code']).toBe(status);
   });
 
+  it('tracks the tokens of the calls before the one that failed, once', async () => {
+    await serve();
+    const echo = tool({ name: 'echo', description: 'Echo', parameters: z.object({}), execute: async () => 'again' });
+    const copy = await resolveOpenAIAgent(codeAgent({ tools: [echo] }), ARGS);
+    script.push(
+      () => call('echo', '{}'),
+      () => {
+        throw serverError();
+      },
+    );
+    await expect(run(copy, 'hi')).rejects.toThrow();
+    expect(names()).toEqual([
+      '$ld:ai:tool_call',
+      '$ld:ai:duration:total',
+      '$ld:ai:generation:error',
+      '$ld:ai:tokens:total',
+      '$ld:ai:tokens:input',
+      '$ld:ai:tokens:output',
+    ]);
+    const value = (n: string) => client.track.mock.calls.find((c) => c[0] === n)?.[3];
+    expect([value('$ld:ai:tokens:total'), value('$ld:ai:tokens:input'), value('$ld:ai:tokens:output')]).toEqual([
+      15, 10, 5,
+    ]);
+    expect(roots()[0].attributes['gen_ai.usage.input_tokens']).toBe(10);
+    expect(roots()[0].attributes['gen_ai.usage.output_tokens']).toBe(5);
+    await expectFailedOnce('InternalServerError');
+  });
+
+  it('tracks no token events for a failure before any usage', async () => {
+    await serve();
+    const copy = await resolveOpenAIAgent(codeAgent(), ARGS);
+    script.push(() => {
+      throw serverError();
+    });
+    await expect(run(copy, 'hi')).rejects.toThrow();
+    expect(names()).toEqual(FAILED);
+  });
+
+  it('tracks the tokens a cancelled run spent before it was cancelled', async () => {
+    await serve();
+    const controller = new AbortController();
+    const echo = tool({ name: 'echo', description: 'Echo', parameters: z.object({}), execute: async () => 'again' });
+    const copy = await resolveOpenAIAgent(codeAgent({ tools: [echo] }), ARGS);
+    script.push(
+      () => call('echo', '{}'),
+      (request) => {
+        controller.abort();
+        return untilAborted(request.signal);
+      },
+    );
+    await expect(run(copy, 'hi', { signal: controller.signal })).rejects.toThrow();
+    expect(names()).toContain('$ld:ai:tokens:total');
+    await expectFailedOnce('cancelled');
+  });
+
   it('marks each attempt and ends the run once when the retries run out', async () => {
     await serve();
     const settings = {
