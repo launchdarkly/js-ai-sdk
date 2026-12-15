@@ -45,6 +45,8 @@ const result = await openaiAgents(
 );
 ```
 
+Like `config()`, `openaiAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It brings only this package's OpenAI agent handler, so a shadow on another provider or in messages mode runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
+
 ## How It Works
 
 - Uses the system prompt and tools defined in your LaunchDarkly flag config.

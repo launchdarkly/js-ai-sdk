@@ -21,10 +21,10 @@
 - InlineDatasetRow
 - Judge
 - RunOptions
-+ runShadow  usage=experimental.runShadow
+- runShadow  # deprecated alias of the root runShadow
 - RunSummary
 - Scorer
-+ shadowConfig  usage=experimental.shadowConfig
-+ ShadowConfigArgs
-+ ShadowResult
-+ ShadowTask
+- shadowConfig  # deprecated wrapper; config() runs shadows
+- ShadowConfigArgs  # deprecated with shadowConfig
+- ShadowResult  # deprecated alias of the root ShadowResult
+- ShadowTask  # deprecated alias of the root ShadowTask

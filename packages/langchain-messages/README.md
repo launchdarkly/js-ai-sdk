@@ -82,6 +82,8 @@ const result = await langchainMessages(
 );
 ```
 
+Like `config()`, `langchainMessages` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It brings only this package's handler, which serves any provider in messages mode, so a shadow in agent mode runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
+
 ## How It Works
 
 - Uses the system prompt and conversation history defined in your LaunchDarkly flag config.

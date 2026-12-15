@@ -40,6 +40,8 @@ import { bedrockMessages } from '@launchdarkly/ai-bedrock-messages';
 const result = await bedrockMessages('bedrock-config', 'Hello', { kind: 'user', key: 'user-123' });
 ```
 
+Like `config()`, `bedrockMessages` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It brings only this package's Bedrock messages handler, so a shadow on another provider or in agent mode runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
+
 ## Options
 
 - `client` — a pre-constructed `BedrockRuntimeClient`, used for every turn and stream. It remains caller-owned and is never reconfigured or destroyed.

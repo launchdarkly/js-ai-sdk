@@ -24,11 +24,10 @@ vi.mock('@launchdarkly/node-server-sdk', () => ({ init: vi.fn() }));
 
 import { config } from '../client.js';
 import { failureErrorType, failureStatusCode, isCancellation, markSpanFailed } from '../errors.js';
-import { runShadow, type ShadowTask, shadowConfig } from '../experimental.js';
 import { initClient, shutdown } from '../lifecycle.js';
-import { waitForShadowsForTesting } from '../shadow-requests.js';
+import { runShadow, waitForShadowsForTesting } from '../shadow-requests.js';
 import { executeAndStream, executeAndTrack } from '../tracking.js';
-import type { LDClientInterface, LDContext, ProviderHandler, StreamEvent } from '../types.js';
+import type { LDClientInterface, LDContext, ProviderHandler, ShadowTask, StreamEvent } from '../types.js';
 import { createRunUsage, endSpanOnce, reportSpentUsage, type SpanUsage } from '../utils.js';
 
 const CONTEXT: LDContext = { kind: 'user', key: 'u1' };
@@ -412,7 +411,7 @@ describe('shadow requests follow the same rules', () => {
     const primary = agentHandler();
     const shadow = agentHandler({ provider: 'ShadowProvider', turns: [turn(21, 4)], failAfter: 1 });
 
-    await shadowConfig({ key: 'flag', handler: [primary, shadow] }).invoke('hi', CONTEXT);
+    await config({ key: 'flag', handler: [primary, shadow] }).invoke('hi', CONTEXT);
     await waitForShadowsForTesting();
 
     expect(shadowKeys()).toEqual([
@@ -432,7 +431,7 @@ describe('shadow requests follow the same rules', () => {
     const primary = agentHandler();
     const shadow = agentHandler({ provider: 'ShadowProvider', turns: [turn(5, 1)], failAfter: 1, error: abortError() });
 
-    await shadowConfig({ key: 'flag', handler: [primary, shadow] }).invoke('hi', CONTEXT);
+    await config({ key: 'flag', handler: [primary, shadow] }).invoke('hi', CONTEXT);
     await waitForShadowsForTesting();
 
     expect(shadowKeys()).toEqual([
@@ -454,20 +453,20 @@ describe('shadow requests follow the same rules', () => {
     const primary = agentHandler();
     const shadow = agentHandler({ provider: 'ShadowProvider', failAfter: 0 });
 
-    await shadowConfig({ key: 'flag', handler: [primary, shadow] }).invoke('hi', CONTEXT);
+    await config({ key: 'flag', handler: [primary, shadow] }).invoke('hi', CONTEXT);
     await waitForShadowsForTesting();
 
     expect(shadowKeys()).toEqual(['$ld:ai-shadow:duration:total', '$ld:ai-shadow:generation:error']);
   });
 
   it('applies the same rules to a deferred shadow run with runShadow', async () => {
-    const tasks: ShadowTask[] = [];
     const primary = agentHandler();
     const shadow = agentHandler({ provider: 'ShadowProvider', turns: [turn(6, 2)], failAfter: 1 });
-    await shadowConfig({ key: 'flag', handler: [primary, shadow], onTask: (task) => tasks.push(task) }).invoke(
+    const { shadowTasks } = await config({ key: 'flag', handler: [primary, shadow], skipShadows: true }).invoke(
       'hi',
       CONTEXT,
     );
+    const tasks: ShadowTask[] = shadowTasks ?? [];
     expect(tasks).toHaveLength(1);
 
     const result = await runShadow(tasks[0], [shadow]);
