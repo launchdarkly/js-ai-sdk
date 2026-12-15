@@ -751,6 +751,15 @@ describe('mapVariationOntoOptions', () => {
     }
   });
 
+  it('keeps a selected built-in the code had by default but did not pre-approve', () => {
+    const selecting = config({
+      tools: { Read: { name: 'Read', type: 'function' }, WebSearch: { name: 'WebSearch', type: 'function' } },
+    });
+    const changes = mapVariationOntoOptions({ allowedTools: ['Read', 'Bash'] }, selecting, undefined);
+    expect(changes.tools).toEqual(['Read', 'WebSearch']);
+    expect(changes.disallowedTools).toEqual(['Bash']);
+  });
+
   it('adds no disallowedTools when the variation selects every code tool', () => {
     const changes = mapVariationOntoOptions(
       { allowedTools: ['Read'] },
