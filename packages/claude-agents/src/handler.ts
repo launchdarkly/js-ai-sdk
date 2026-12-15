@@ -1200,18 +1200,19 @@ export function createClaudeAgentsHandlerInternal(
           span.end();
           return { output, usage: streamedUsage.total };
         } catch (err) {
+          // The SDK's abort error carries no name, so a cancelled run fails with the signal's
+          // reason, on the root and on every span the abort left open.
+          const failure = signal?.aborted ? signal.reason : err;
           // Before the root: the exporter only receives ended spans, so a chat span left open by
           // the throw would never reach the trace.
           inference.finish();
-          toolTelemetry?.closeOpenSpans(err);
+          toolTelemetry?.closeOpenSpans(failure);
           // No `result` message ever arrived, so the run's spend was only ever visible per
           // response. Those tokens were billed, and the root is the only span a config-scoped
           // cost query can find them on.
           if (!rootUsageWritten && inference.runUsage.reported) {
             finishRootSpan(span, config, inference.runUsage.total);
           }
-          // The SDK's abort error carries no name, so a cancelled run fails with the signal's reason.
-          const failure = signal?.aborted ? signal.reason : err;
           failSpan(span, failure);
           throw failure;
         } finally {

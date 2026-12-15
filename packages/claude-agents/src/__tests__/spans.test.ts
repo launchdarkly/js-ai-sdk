@@ -196,6 +196,37 @@ describe('claude-agents span tree against a real tracer', () => {
     exporter.reset();
   });
 
+  // A shadow's timeout aborts the run's signal. The SDK then rejects with an abort error that has no
+  // name, so the handler fails the root and every span the abort left open with the signal's reason.
+  it('ends the root and an open tool span cancelled when the run signal aborts', async () => {
+    const controller = new AbortController();
+    const report: { signal?: AbortSignal } = { signal: controller.signal };
+    let passed: AbortController | undefined;
+    mockQuery.mockImplementation(async function* ({ options }: any) {
+      passed = options.abortController;
+      yield initMessage();
+      yield assistantMessage();
+      const input = { tool_name: 'mcp__tool-mcp__search', tool_use_id: 'tool-1', tool_input: {}, session_id: 'sess-1' };
+      await options.hooks.PreToolUse[0].hooks[0]({ hook_event_name: 'PreToolUse', ...input });
+      controller.abort();
+      class SdkAbortError extends Error {}
+      throw new SdkAbortError('Claude Code process aborted by user');
+    });
+    const variables = { [Symbol.for('@launchdarkly/ai-server:run-report')]: report } as Record<string, unknown>;
+
+    await expect(
+      createClaudeAgentsHandler()(toolConfig as never, 'q', { search: () => 'ok' }, variables),
+    ).rejects.toThrow();
+
+    expect(passed?.signal.aborted).toBe(true);
+    const failed = spans().filter((s) => s.name === 'invoke_agent' || s.name.startsWith('execute_tool'));
+    expect(failed.map((s) => s.name).sort()).toEqual(['execute_tool search', 'invoke_agent']);
+    for (const span of failed) {
+      expect(span.attributes['error.type']).toBe('cancelled');
+      expect(span.attributes['launchdarkly.run.cancelled']).toBe(true);
+    }
+  });
+
   // One `chat` span per assistant message, because one assistant message is one model response —
   // the SDK gives each its own `request_id`. The span vocabulary has to be the same three names
   // the other five handlers emit. A regression that reintroduces the CLI's own `claude_code.*`
