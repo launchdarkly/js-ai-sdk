@@ -1,6 +1,7 @@
 import type { CallbackHandlerMethods } from '@langchain/core/callbacks/base';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import {
+  failureErrorType,
   langChainContentText,
   langChainFinishReasons,
   langChainSpanMessages,
@@ -263,10 +264,13 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
       if (runs.has(runId)) return;
       const input = chainInput(inputs);
       const run = resolution.startRun({ ...input, systemInstructions: systemPrompt });
-      run.onUnfinished((error) => {
+      // Open children end with the run's own `error.type`; a tool still open is `tool_error` unless
+      // the run was cancelled.
+      run.onUnfinished((error, type) => {
         endRoot(runId);
-        for (const span of modelSpans.values()) failSpan(span, error);
-        for (const { span } of toolSpans.values()) failSpan(span, error);
+        for (const span of modelSpans.values()) failSpan(span, error, undefined, type);
+        for (const { span } of toolSpans.values())
+          failSpan(span, error, undefined, type === 'cancelled' ? 'cancelled' : 'tool_error');
       });
       runs.set(runId, run);
     }) as CallbackHandlerMethods['handleChainStart'],
@@ -354,7 +358,8 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
       const open = toolSpans.get(runId);
       if (!open) return;
       toolSpans.delete(runId);
-      failSpan(open.span, err);
+      // A tool that failed on its own is `tool_error`; one ended by a cancellation is `cancelled`.
+      failSpan(open.span, err, undefined, failureErrorType(err) === 'cancelled' ? 'cancelled' : 'tool_error');
       open.settle({ error: err });
     }) as CallbackHandlerMethods['handleToolError'],
   };

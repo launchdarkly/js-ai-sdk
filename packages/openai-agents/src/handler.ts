@@ -3,22 +3,24 @@ import {
   type CanonicalTurn,
   type ConfigTurn,
   type ContentCaptureOptions,
-  codeRunErrorType,
   composeHistory,
   type config,
   configInternal,
   contentToText,
   createHandlerInternal,
+  createRunUsage,
   endSpanOnce,
   imageBlockToUrl,
   isFunctionTool,
   type LDContext,
   type Message,
   type MessageContent,
-  markCodeRunSpanFailed,
+  markSpanFailed,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  type RunUsage,
+  reportSpentUsage,
   reportUsage,
   type SpanMessage,
   type SpanMessagePart,
@@ -94,8 +96,36 @@ function startModelSpan(config: AiConfigRep, parentContext: Context): Span {
  * the run-level aggregate exists on no span — summing children requires already having found them.
  */
 function finishRootSpan(span: Span, config: AiConfigRep, usage: Record<string, unknown> | undefined): void {
+  finishRootSpanUsage(span, config, toSpanUsage(usage));
+}
+
+function finishRootSpanUsage(span: Span, config: AiConfigRep, usage: SpanUsage): void {
   span.setAttribute('gen_ai.response.model', config.model.name);
-  setUsageSpanAttributes(span, toSpanUsage(usage));
+  setUsageSpanAttributes(span, usage);
+}
+
+/**
+ * What one run has spent, for a run that fails or is cancelled. The Agents SDK's own aggregate
+ * wins when its error carries one (see {@link usageFromError}); otherwise the turns the model
+ * wrapper saw complete, which is the only record when a provider error propagates unwrapped. The
+ * same figure goes on the root and, through `reportSpentUsage`, into the run's token events.
+ */
+function trackSpend(variables: Record<string, unknown>) {
+  const runUsage = createRunUsage();
+  let fromError: SpanUsage | undefined;
+  const spent = (): SpanUsage | undefined => fromError ?? (runUsage.reported ? { ...runUsage.total } : undefined);
+  // Aborts when the caller cancels the run (a shadow's timeout), so the run fails as `cancelled`.
+  const signal = reportSpentUsage(variables, spent);
+  return {
+    runUsage,
+    spent,
+    signal,
+    failed(err: unknown): SpanUsage | undefined {
+      const usage = usageFromError(err);
+      if (usage) fromError = toSpanUsage(usage);
+      return spent();
+    },
+  };
 }
 
 /**
@@ -216,10 +246,8 @@ export function startToolSpan(toolName: string, toolCallId: string, parentContex
  * `endedSpans` is passed from paths where a `finally` may race this to the same span; elsewhere
  * there is exactly one end and the tracker is unnecessary.
  */
-export function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+export function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>, type?: string): void {
+  markSpanFailed(span, error, type);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -343,6 +371,8 @@ export type SpanningModelOptions = {
   implicitSettings?: () => ModelSettings | undefined;
   /** The model name, which the Runner reads to decide whether GPT-5-only settings apply. */
   modelName?: string;
+  /** Sums each turn as it completes, so a run that fails or is cancelled later still knows what it spent. */
+  runUsage?: RunUsage;
 };
 
 const NESTED_SETTINGS = ['reasoning', 'text'] as const;
@@ -445,7 +475,7 @@ export class SpanningModel implements Model {
       return;
     }
     const cancelled = isCancellation(request, err);
-    markCodeRunSpanFailed(span, err, cancelled ? 'cancelled' : codeRunErrorType(err));
+    markSpanFailed(span, err, cancelled ? 'cancelled' : undefined);
     if (endedSpans) endSpanOnce(span, endedSpans);
     else span.end();
     try {
@@ -481,6 +511,8 @@ export class SpanningModel implements Model {
       } catch {
         // Tracking never fails the run.
       }
+      // A turn that reported no usage adds nothing: zeros would claim it cost nothing.
+      if (response.usage) this.options.runUsage?.add(toSpanUsage(response.usage as unknown as Record<string, unknown>));
       return response;
     } catch (err) {
       this.callFailed(span, request, err, false);
@@ -493,6 +525,7 @@ export class SpanningModel implements Model {
     const { parentContext, capture: captureContent } = this;
     const config = this.config as AiConfigRep;
     const model = () => this.resolveInner();
+    const { runUsage } = this.options;
     const recordRequest = (span: Span) => this.recordRequest(span, request);
     const callFailed = (span: Span, err: unknown, emitted: boolean, ended: Set<Span>) =>
       this.callFailed(span, request, err, emitted, ended);
@@ -521,6 +554,7 @@ export class SpanningModel implements Model {
         if (captureContent) setOutputContentAttributes(span, captureContent, responseMessages(output ?? []));
         finishModelSpan(span, config, usage, reasons);
         endedSpans.add(span);
+        if (usage) runUsage?.add(toSpanUsage(usage));
         try {
           observer?.succeeded();
         } catch {
@@ -537,16 +571,13 @@ export class SpanningModel implements Model {
         if (!endedSpans.has(span)) {
           if (captureContent) setOutputContentAttributes(span, captureContent, responseMessages(output ?? []));
           setUsageSpanAttributes(span, toSpanUsage(usage));
-          if (observer) {
-            // A code-defined copy reports how the call stopped. An aborted request is a cancellation.
-            // Otherwise the Runner stopped reading because the turn failed in its own loop (an input
-            // guardrail), which ends the run through its agent span; the call itself did not fail.
-            if (request.signal?.aborted) {
-              const reason = request.signal.reason;
-              callFailed(span, reason instanceof Error ? reason : abortError(), true, endedSpans);
-            } else {
-              span.setAttribute('launchdarkly.stream.abandoned', true);
-            }
+          // `response_done` arrived before the stop, so the turn was billed.
+          if (usage) runUsage?.add(toSpanUsage(usage));
+          // A code-defined copy reports an aborted request to its run as a cancellation. Otherwise
+          // `endSpanOnce` below ends the abandoned span cancelled, as for every caller.
+          if (observer && request.signal?.aborted) {
+            const reason = request.signal.reason;
+            callFailed(span, reason instanceof Error ? reason : abortError(), true, endedSpans);
           }
         }
         endSpanOnce(span, endedSpans, true);
@@ -583,11 +614,14 @@ class SpanningModelProvider {
     private readonly config: AiConfigRep,
     private readonly parentContext: Context,
     private readonly captureContent: boolean,
+    private readonly runUsage?: RunUsage,
   ) {}
 
   async getModel(modelName?: string): Promise<Model> {
     const resolved = await this.inner.getModel(modelName);
-    return new SpanningModel(resolved, this.config, this.parentContext, this.captureContent);
+    return new SpanningModel(resolved, this.config, this.parentContext, this.captureContent, {
+      runUsage: this.runUsage,
+    });
   }
 }
 
@@ -842,13 +876,28 @@ export function createOpenAIAgentsHandlerInternal({
         });
 
         const toolTelemetry = attachToolSpanHooks(agent, parentContext, captureContent);
+        const spend = trackSpend(variables);
         const runner = new Runner({
-          modelProvider: new SpanningModelProvider(defaultModelProvider(), config, parentContext, captureContent),
+          modelProvider: new SpanningModelProvider(
+            defaultModelProvider(),
+            config,
+            parentContext,
+            captureContent,
+            spend.runUsage,
+          ),
         });
         try {
           const maxTurns = buildMaxTurns(config.model.parameters);
-          // biome-ignore lint/suspicious/noExplicitAny: Runner.run accepts string | AgentInputItem[]; our item shape is structurally compatible
-          const result = await runner.run(agent, prompt as any, maxTurns !== undefined ? { maxTurns } : undefined);
+          const runOptions = {
+            ...(maxTurns !== undefined && { maxTurns }),
+            ...(spend.signal && { signal: spend.signal }),
+          };
+          const result = await runner.run(
+            agent,
+            // biome-ignore lint/suspicious/noExplicitAny: Runner.run accepts string | AgentInputItem[]; our item shape is structurally compatible
+            prompt as any,
+            Object.keys(runOptions).length ? runOptions : undefined,
+          );
           const finalOutput = result.finalOutput ?? '';
           const { inputTokens, outputTokens } = result.state.usage;
 
@@ -869,8 +918,8 @@ export function createOpenAIAgentsHandlerInternal({
         } catch (err) {
           toolTelemetry.closeOpenSpans(err);
           // The tokens a failed run already spent are still owed to whoever reads its cost.
-          const spent = usageFromError(err);
-          if (spent) finishRootSpan(span, config, spent);
+          const spent = spend.failed(err);
+          if (spent) finishRootSpanUsage(span, config, spent);
           failSpan(span, err);
           throw err;
         }
@@ -917,8 +966,15 @@ export function createOpenAIAgentsHandlerInternal({
       });
 
       const toolTelemetry = attachToolSpanHooks(agent, parentContext, captureContent);
+      const spend = trackSpend(variables);
       const runner = new Runner({
-        modelProvider: new SpanningModelProvider(defaultModelProvider(), config, parentContext, captureContent),
+        modelProvider: new SpanningModelProvider(
+          defaultModelProvider(),
+          config,
+          parentContext,
+          captureContent,
+          spend.runUsage,
+        ),
       });
       try {
         const maxTurns = buildMaxTurns(config.model.parameters);
@@ -969,8 +1025,8 @@ export function createOpenAIAgentsHandlerInternal({
       } catch (err) {
         toolTelemetry.closeOpenSpans(err);
         // Same as the non-streaming path: a throw does not un-bill the calls already made.
-        const spent = usageFromError(err);
-        if (spent) finishRootSpan(span, config, spent);
+        const spent = spend.failed(err);
+        if (spent) finishRootSpanUsage(span, config, spent);
         failSpan(span, err, endedSpans);
         throw err;
       } finally {
@@ -979,6 +1035,9 @@ export function createOpenAIAgentsHandlerInternal({
         if (!endedSpans.has(span)) {
           abortRun.abort();
           toolTelemetry.closeOpenSpans(new Error('stream abandoned before completion'));
+          // The turns that completed before the stop were billed.
+          const spent = spend.spent();
+          if (spent) finishRootSpanUsage(span, config, spent);
         }
         endSpanOnce(span, endedSpans, true);
       }

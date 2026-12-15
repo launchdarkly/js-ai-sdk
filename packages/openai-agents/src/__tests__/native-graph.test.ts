@@ -694,4 +694,89 @@ describe('toOpenAIAgents', () => {
     expect(warn).toHaveBeenCalledWith('[LaunchDarkly] Dropping cyclic edge "B" -> "A"');
     warn.mockRestore();
   });
+  describe('a node that fails or is cancelled', () => {
+    const nodeEvents = (key: string) =>
+      mockTrack.mock.calls
+        .filter((c: any[]) => c[2].configKey === key && NODE_EVENT.test(c[0]))
+        .map((c: any[]) => [c[0], c[3]]);
+
+    /** Root runs a turn (live usage 30/4) and hands off; the leaf then fails with `error`. */
+    const failInLeaf = (error: unknown, leafSpent = { inputTokens: 0, outputTokens: 0 }) => {
+      mockRunnerRun.mockImplementation(async () => {
+        const runCtx = { usage: { inputTokens: 0, outputTokens: 0 } };
+        capturedEventHandlers.agent_start?.(runCtx, { name: 'root-agent' });
+        runCtx.usage.inputTokens = 30;
+        runCtx.usage.outputTokens = 4;
+        capturedEventHandlers.agent_handoff?.(runCtx, { name: 'root-agent' }, { name: 'leaf-agent' });
+        runCtx.usage.inputTokens += leafSpent.inputTokens;
+        runCtx.usage.outputTokens += leafSpent.outputTokens;
+        throw error;
+      });
+    };
+
+    it('reports the failing node with what it spent since it was entered, and the graph failure', async () => {
+      failInLeaf(Object.assign(new Error('upstream'), { status: 500 }), { inputTokens: 10, outputTokens: 2 });
+
+      await expect(
+        toOpenAIAgents(Promise.resolve(makeTwoNodeGraph()), { context: ldContext }).invoke('hi'),
+      ).rejects.toThrow('upstream');
+
+      expect(nodeEvents('root-agent')).toEqual([['$ld:ai:generation:success', 1]]);
+      expect(nodeEvents('leaf-agent')).toEqual([
+        ['$ld:ai:duration:total', expect.any(Number)],
+        ['$ld:ai:generation:error', 1],
+        ['$ld:ai:tokens:total', 12],
+        ['$ld:ai:tokens:input', 10],
+        ['$ld:ai:tokens:output', 2],
+      ]);
+      const graphNames = mockTrack.mock.calls
+        .map((c: any[]) => c[0])
+        .filter((n: string) => n.startsWith('$ld:ai:graph:'));
+      expect(graphNames.slice(-2)).toEqual(['$ld:ai:graph:duration:total', '$ld:ai:graph:invocation_failure']);
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('error.type', 'Error');
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('http.response.status_code', 500);
+    });
+
+    it('prefers the run usage the Agents SDK attached to its error', async () => {
+      failInLeaf(
+        Object.assign(new Error('Max turns exceeded'), { state: { usage: { inputTokens: 100, outputTokens: 10 } } }),
+      );
+
+      await expect(
+        toOpenAIAgents(Promise.resolve(makeTwoNodeGraph()), { context: ldContext }).invoke('hi'),
+      ).rejects.toThrow();
+
+      expect(nodeEvents('leaf-agent')).toContainEqual(['$ld:ai:tokens:input', 70]);
+      expect(nodeEvents('leaf-agent')).toContainEqual(['$ld:ai:tokens:output', 6]);
+    });
+
+    it('sends no node token events for a node that failed before any usage', async () => {
+      failInLeaf(new TypeError('fetch failed'));
+
+      await expect(
+        toOpenAIAgents(Promise.resolve(makeTwoNodeGraph()), { context: ldContext }).invoke('hi'),
+      ).rejects.toThrow();
+
+      expect(nodeEvents('leaf-agent').map(([name]) => name)).toEqual([
+        '$ld:ai:duration:total',
+        '$ld:ai:generation:error',
+      ]);
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('error.type', 'TypeError');
+    });
+
+    it('reports a cancelled run on the graph span and the open node as a failure', async () => {
+      failInLeaf(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+
+      await expect(
+        toOpenAIAgents(Promise.resolve(makeTwoNodeGraph()), { context: ldContext }).invoke('hi'),
+      ).rejects.toThrow();
+
+      expect(nodeEvents('leaf-agent').map(([name]) => name)).toEqual([
+        '$ld:ai:duration:total',
+        '$ld:ai:generation:error',
+      ]);
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('error.type', 'cancelled');
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.run.cancelled', true);
+    });
+  });
 });

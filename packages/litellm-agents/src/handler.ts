@@ -5,15 +5,19 @@ import {
   configInternal,
   contentToText,
   createHandlerInternal,
+  createRunUsage,
   endSpanOnce,
   imageBlockToUrl,
   isFunctionTool,
   type LDContext,
   type Message,
   type MessageContent,
+  markSpanFailed,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  type RunUsage,
+  reportSpentUsage,
   reportUsage,
   setInputContentAttributes,
   setLdSpanAttributes,
@@ -146,6 +150,8 @@ class SpanningModel implements Model {
     private readonly configRep: AiConfigRep,
     private readonly parentContext: Context,
     private readonly captureContent: boolean,
+    /** Sums each turn as it completes, so a run that fails or is cancelled later still knows what it spent. */
+    readonly runUsage: RunUsage = createRunUsage(),
   ) {}
 
   async getResponse(request: ModelRequest): Promise<ModelResponse> {
@@ -171,6 +177,7 @@ class SpanningModel implements Model {
       }
       span.setAttribute('gen_ai.response.model', requestModel(this.configRep));
       setUsageSpanAttributes(span, spanUsage(response.usage as unknown as Record<string, unknown>));
+      if (response.usage) this.runUsage.add(spanUsage(response.usage as unknown as Record<string, unknown>));
       span.setStatus({ code: SpanStatusCode.OK });
       span.end();
       return response;
@@ -181,7 +188,7 @@ class SpanningModel implements Model {
   }
 
   getStreamedResponse(request: ModelRequest): AsyncIterable<StreamEvent> {
-    const { captureContent, configRep, inner, parentContext } = this;
+    const { captureContent, configRep, inner, parentContext, runUsage } = this;
     return (async function* () {
       const span = startModelSpan(configRep, parentContext);
       if (captureContent) {
@@ -203,15 +210,16 @@ class SpanningModel implements Model {
         }
         span.setAttribute('gen_ai.response.model', requestModel(configRep));
         setUsageSpanAttributes(span, spanUsage(usage));
+        if (usage) runUsage.add(spanUsage(usage));
         span.setStatus({ code: SpanStatusCode.OK });
         endSpanOnce(span, ended);
       } catch (error) {
-        const exception = error instanceof Error ? error : new Error(String(error));
-        span.recordException(exception);
-        span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+        markSpanFailed(span, error);
         endSpanOnce(span, ended);
         throw error;
       } finally {
+        // `response_done` arrived before the stop, so the turn was billed.
+        if (!ended.has(span) && usage) runUsage.add(spanUsage(usage));
         endSpanOnce(span, ended, true);
       }
     })();
@@ -397,6 +405,9 @@ function buildAgent(
   const tools = configRep.tools ? buildTools(configRep.tools, handlers) : [];
   const instructions = instructionsFor(configRep, variables);
   const model = new SpanningModel(modelFor(client, configRep), configRep, parentContext, captureContent);
+  // A run that fails or is cancelled later still sends what its completed turns spent. The signal
+  // aborts when the caller cancels the run (a shadow's timeout), so the run fails as `cancelled`.
+  const signal = reportSpentUsage(variables, model.runUsage);
   const settings = runSettings(configRep);
   const agent = new Agent({
     name: 'assistant',
@@ -408,7 +419,7 @@ function buildAgent(
     ...(tools.length ? { tools } : {}),
     ...(includeOutput && configRep.outputFormat ? { outputType: outputType(configRep) } : {}),
   });
-  return { agent, model, instructions, runOptions: settings.runOptions };
+  return { agent, model, instructions, runOptions: { ...settings.runOptions, ...(signal && { signal }) } };
 }
 
 function usageOf(result: AgentRunUsage) {
@@ -419,9 +430,7 @@ function usageOf(result: AgentRunUsage) {
 }
 
 function failSpan(span: Span, error: unknown): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   span.end();
 }
 
@@ -494,6 +503,8 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
           return { output: configRep.outputFormat ? finalOutput : String(finalOutput), usage };
         } catch (error) {
           toolSpans.close(error);
+          // The turns that completed were billed; the root is where a config-scoped cost query looks.
+          if (model.runUsage.reported) setUsageSpanAttributes(span, model.runUsage.total);
           failSpan(span, error);
           throw error;
         }
@@ -563,6 +574,7 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
         yield { type: 'done' as const, output, usage };
       } catch (error) {
         toolSpans.close(error);
+        if (model.runUsage.reported) setUsageSpanAttributes(span, model.runUsage.total);
         failSpan(span, error);
         completed = true;
         throw error;
@@ -570,8 +582,8 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
         if (!completed) {
           await run?.cancel?.();
           toolSpans.close(new Error('stream abandoned before completion'));
-          span.setAttribute('launchdarkly.stream.abandoned', true);
-          span.end();
+          if (model.runUsage.reported) setUsageSpanAttributes(span, model.runUsage.total);
+          endSpanOnce(span, new Set(), true);
         }
       }
     },

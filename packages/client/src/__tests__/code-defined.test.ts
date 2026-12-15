@@ -11,12 +11,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 const { mockLdInit } = vi.hoisted(() => ({ mockLdInit: vi.fn() }));
 vi.mock('@launchdarkly/node-server-sdk', () => ({ init: (...args: unknown[]) => mockLdInit(...args) }));
 
-import {
-  codeRunErrorType,
-  resetCodeDefinedForTesting,
-  resolveCodeDefinedInternal,
-  waitForCodeRunsForTesting,
-} from '../code-defined.js';
+import { resetCodeDefinedForTesting, resolveCodeDefinedInternal, waitForCodeRunsForTesting } from '../code-defined.js';
 import { initClient, shutdown } from '../lifecycle.js';
 import { resolvePrompt, responseText, responseUsage } from '../resolve-prompt.js';
 import { configure } from '../sdk-options.js';
@@ -907,19 +902,5 @@ describe('ownership of the linked variation (_ldMeta.managedInCode)', () => {
     const value = variation('candidate');
     await initClient(makeClient({ 'prompt-key': { ...value, _ldMeta: { ...value._ldMeta, managedInCode: true } } }));
     expect((await resolvePrompt(CODE_PROMPT, ARGS)).source).toBe('variation');
-  });
-});
-
-describe('codeRunErrorType', () => {
-  it('names an error by its name, or by its constructor when the name is the generic Error', () => {
-    class AuthenticationError extends Error {}
-    const named = new Error('x');
-    named.name = 'AbortError';
-    expect(codeRunErrorType(new AuthenticationError('x'))).toBe('AuthenticationError');
-    expect(codeRunErrorType(named)).toBe('AbortError');
-    expect(codeRunErrorType(new TypeError('x'))).toBe('TypeError');
-    expect(codeRunErrorType(new Error('x'))).toBe('Error');
-    expect(codeRunErrorType('x')).toBe('Error');
-    expect(codeRunErrorType({ status: 500 })).toBe('_OTHER');
   });
 });

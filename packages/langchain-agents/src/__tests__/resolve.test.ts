@@ -249,6 +249,44 @@ describe('tracking a run through the callbacks', () => {
     expect(roots()[0].attributes['gen_ai.usage.input_tokens']).toBe(10);
   });
 
+  it('labels a failed run with the error class and its status, on the root and the chat span', async () => {
+    await serve(variation('code'));
+    class RateLimitError extends Error {
+      status = 429;
+    }
+    const model = new ScriptedModel([toolCall(), new RateLimitError('slow down')]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    await expect(runAgent(resolved, model)).rejects.toThrow('slow down');
+    const failedChat = spans().filter((s) => s.name.startsWith('chat') && s.status.code === 2);
+    for (const span of [roots()[0], ...failedChat]) {
+      expect(span.attributes['error.type']).toBe('RateLimitError');
+      expect(span.attributes['http.response.status_code']).toBe(429);
+    }
+    expect(failedChat).toHaveLength(1);
+  });
+
+  it('tracks a cancelled run as an error, sends what it spent once, and labels every span it ends cancelled', async () => {
+    await serve(variation('code'));
+    const abort = Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+    const model = new ScriptedModel([toolCall(), abort]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    await expect(runAgent(resolved, model)).rejects.toThrow('aborted');
+    expect(names(client).filter((n) => n !== '$ld:ai:tool_call')).toEqual([
+      '$ld:ai:duration:total',
+      '$ld:ai:generation:error',
+      '$ld:ai:tokens:total',
+      '$ld:ai:tokens:input',
+      '$ld:ai:tokens:output',
+    ]);
+    const ended = spans().filter((s) => s.status.code === 2);
+    expect(ended.map((s) => s.name)).toContain('invoke_agent');
+    expect(ended.length).toBeGreaterThan(1);
+    for (const span of ended) {
+      expect(span.attributes['error.type']).toBe('cancelled');
+      expect(span.attributes['launchdarkly.run.cancelled']).toBe(true);
+    }
+  });
+
   it('hands the app the result when the client track throws', async () => {
     await serve(variation('code'));
     client.track.mockImplementation(() => {

@@ -1,5 +1,5 @@
 import {
-  codeRunErrorType,
+  failureErrorType,
   type Message,
   type ResolveOptions,
   reportUsage,
@@ -284,7 +284,7 @@ function runErrorFromSpan(entry: RunEntry, text: string): { error: unknown; type
   if (name) error.name = name;
   if (name === 'AbortError') return { error, cancelled: true };
   if (name && name !== 'Error') return { error, type: name, cancelled: false };
-  return { error, type: entry.noted ?? (model ? codeRunErrorType(model.error) : 'Error'), cancelled: false };
+  return { error, type: entry.noted ?? (model ? failureErrorType(model.error) : 'Error'), cancelled: false };
 }
 
 /**
@@ -334,10 +334,10 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
 
   const parentFor = (): Context => currentEntry()?.run.context ?? context.active();
 
-  /** Ends the entry's open tool spans: `tool_error` on a failure, no `error.type` on a cancellation. */
+  /** Ends the entry's open tool spans: `tool_error` on a failure, `cancelled` on a cancellation. */
   const closeToolSpans = (entry: RunEntry, error: unknown, cancelled: boolean) => {
     for (const { span, settle } of entry.toolSpans.values()) {
-      if (cancelled) failSpan(span, error);
+      if (cancelled) failSpan(span, error, undefined, 'cancelled');
       else failToolSpan(span, error);
       settle({ error });
     }
@@ -466,12 +466,14 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
         toolSpans: new Map(),
         toolOutcomes: new Map(),
       };
-      run.onUnfinished((error) => {
+      run.onUnfinished((error, type) => {
         release(runContext, entry);
         // The tokens the run spent before it stopped reporting, from the run context.
         const now = usageTotals(runContext.usage);
         run.setUsage({ input: now.input - entry.usageAtStart.input, output: now.output - entry.usageAtStart.output });
-        for (const { span } of entry.toolSpans.values()) failToolSpan(span, error);
+        for (const { span } of entry.toolSpans.values()) {
+          failSpan(span, error, undefined, type === 'cancelled' ? 'cancelled' : 'tool_error');
+        }
         entry.toolSpans.clear();
       });
       runs.set(runContext, entry);
@@ -550,8 +552,7 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
 
 /** Ends a failed tool span with `error.type` `tool_error`, as every handler marks one. */
 function failToolSpan(span: Span, error: unknown): void {
-  span.setAttribute('error.type', 'tool_error');
-  failSpan(span, error);
+  failSpan(span, error, undefined, 'tool_error');
 }
 
 /**

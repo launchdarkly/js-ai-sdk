@@ -10,6 +10,7 @@
  */
 import { type Context, context as otelContext, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
 import { type SpanMessage, setInputContentAttributes, setOutputContentAttributes } from './content.js';
+import { failureErrorType, markSpanFailed } from './errors.js';
 import { buildJudgeTasksInternal, runJudges } from './judges.js';
 import { fetchVariation, getClient, parseVariation } from './lifecycle.js';
 import { effectiveCaptureContent, noteAiInvocation } from './sdk-options.js';
@@ -247,9 +248,11 @@ export type CodeRun = {
   /**
    * Called once if the run is ended by the fallback, so the package can end its open child spans
    * and report the usage it can still read. A cleanup that returns a promise is awaited, for at most
-   * {@link UNFINISHED_CLEANUP_MS}, before the run's events are sent.
+   * {@link UNFINISHED_CLEANUP_MS}, before the run's events are sent. It is also called when the
+   * run fails. `type` is the run's `error.type` (`run_unfinished`, `cancelled`, or the error's class),
+   * so a cleanup labels the child spans it ends the same way.
    */
-  onUnfinished(cleanup: (error: Error) => void | Promise<void>): void;
+  onUnfinished(cleanup: (error: Error, type: string) => void | Promise<void>): void;
   /**
    * Ends the run as a success with its final output, and starts its judges and shadows. With
    * `outputKnown: false` the output could not be read, so the judges are skipped.
@@ -257,7 +260,7 @@ export type CodeRun = {
   succeed(output: unknown, options?: { outputKnown?: boolean }): void;
   /**
    * Ends the run as a failure, at once. `error.type` on the root is `type` when given, `cancelled`
-   * with `cancelled: true`, and otherwise the error's class name (see {@link codeRunErrorType}).
+   * with `cancelled: true`, and otherwise the error's class name (see `failureErrorType`).
    */
   fail(error: unknown, options?: { type?: string; cancelled?: boolean }): void;
 };
@@ -381,51 +384,6 @@ function safely(what: string, fn: () => void): void {
     // biome-ignore lint/suspicious/noConsole: tracking is best effort; say what failed
     console.warn(`[LaunchDarkly] Tracking a code-defined run failed (${what}).`, err);
   }
-}
-
-/**
- * The `error.type` of a failed run or model call: the error's class name. An error whose `name` is
- * the generic `Error`, such as the OpenAI SDK's `RateLimitError`, which does not set its own name,
- * is named by its constructor instead. A thrown value that is not an `Error` is `_OTHER`.
- *
- * @internal Exported for the LaunchDarkly framework packages.
- */
-export function codeRunErrorType(err: unknown): string {
-  if (!(err instanceof Error)) return typeof err === 'string' ? 'Error' : '_OTHER';
-  if (err.name && err.name !== 'Error') return err.name;
-  const ctor = (err as { constructor?: { name?: unknown } }).constructor?.name;
-  return typeof ctor === 'string' && ctor !== '' && ctor !== 'Object' ? ctor : 'Error';
-}
-
-/**
- * The HTTP status a provider error carries (`status` or `statusCode`, here or on its `cause`), for
- * `http.response.status_code`. `undefined` when there is none.
- *
- * @internal Exported for the LaunchDarkly framework packages.
- */
-export function codeRunErrorStatus(err: unknown, depth = 0): number | undefined {
-  if (!err || typeof err !== 'object' || depth > 3) return undefined;
-  const { status, statusCode, cause } = err as { status?: unknown; statusCode?: unknown; cause?: unknown };
-  if (typeof status === 'number' && Number.isInteger(status)) return status;
-  if (typeof statusCode === 'number' && Number.isInteger(statusCode)) return statusCode;
-  return codeRunErrorStatus(cause, depth + 1);
-}
-
-/**
- * Marks a span as failed the way a code-defined run marks its spans: the exception, status ERROR,
- * `error.type`, and `http.response.status_code` when the error carries one. A cancellation also
- * sets `launchdarkly.run.cancelled`. Does not end the span.
- *
- * @internal Exported for the LaunchDarkly framework packages.
- */
-export function markCodeRunSpanFailed(span: Span, error: unknown, type: string): void {
-  const exception = asError(error);
-  span.recordException(exception);
-  span.setAttribute('error.type', type);
-  const status = codeRunErrorStatus(error);
-  if (status !== undefined) span.setAttribute('http.response.status_code', status);
-  if (type === 'cancelled') span.setAttribute('launchdarkly.run.cancelled', true);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
 }
 
 const asError = (err: unknown): Error => (err instanceof Error ? err : new Error(String(err)));
@@ -585,7 +543,7 @@ function startRun(
   const usage: SpanUsage = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
   const recorder = new TrajectoryRecorder();
   if (start.availableTools) recorder.available.push(...start.availableTools);
-  const cleanups: Array<(error: Error) => void | Promise<void>> = [];
+  const cleanups: Array<(error: Error, type: string) => void | Promise<void>> = [];
 
   // The run's events go to the client it started on, so a fallback that ends it after shutdown()
   // has released the client still sends them before that client is flushed.
@@ -648,7 +606,7 @@ function startRun(
     trackTokens();
     safely('root span', () => {
       setUsageSpanAttributes(span, usage);
-      markCodeRunSpanFailed(span, error, type);
+      markSpanFailed(span, error, type);
       span.end();
     });
   };
@@ -661,7 +619,7 @@ function startRun(
       const pending: Promise<unknown>[] = [];
       for (const cleanup of cleanups) {
         safely('child spans', () => {
-          const result = cleanup(error);
+          const result = cleanup(error, 'run_unfinished');
           if (result && typeof (result as Promise<void>).then === 'function') pending.push(result as Promise<void>);
         });
       }
@@ -815,14 +773,15 @@ function startRun(
     },
     fail(error, { type, cancelled = false } = {}) {
       if (!finish()) return;
+      const errorType = type ?? (cancelled ? 'cancelled' : failureErrorType(error));
       for (const cleanup of cleanups) {
         safely('child spans', () => {
-          const result = cleanup(asError(error));
+          const result = cleanup(asError(error), errorType);
           if (result && typeof (result as Promise<void>).catch === 'function')
             void (result as Promise<void>).catch(() => {});
         });
       }
-      endFailed(error, type ?? (cancelled ? 'cancelled' : codeRunErrorType(error)), Date.now() - startedAt);
+      endFailed(error, errorType, Date.now() - startedAt);
     },
   };
 }

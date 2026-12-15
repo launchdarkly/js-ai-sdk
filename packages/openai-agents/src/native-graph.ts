@@ -11,12 +11,14 @@ import {
   type MessageContent,
   makeGraphTrackData,
   makeNodeTrackData,
+  markSpanFailed,
   type NativeTool,
   type ProviderGraphResponse,
   parseTemplate,
   reportUsage,
   setLdSpanAttributes,
   type ToolHandlerFn,
+  type TrackData,
   toolResultString,
 } from '@launchdarkly/ai-server';
 import { Agent, handoff, Runner, tool } from '@openai/agents';
@@ -154,6 +156,42 @@ function codeNodeAgent(
 
 // ─── toOpenAIAgents ───────────────────────────────────────────────────────────
 
+type LiveUsage = { inputTokens?: number; outputTokens?: number };
+
+/** The run's usage so far, read off the hook's run context; the SDK updates it in place after each turn. */
+const usageOf = (runCtx: unknown): LiveUsage | undefined => {
+  const usage = (runCtx as { usage?: unknown } | null | undefined)?.usage;
+  return usage && typeof usage === 'object' ? (usage as LiveUsage) : undefined;
+};
+
+/**
+ * Tracks each open node entry of a run that failed or was cancelled: its duration, one
+ * `$ld:ai:generation:error`, and the tokens the run spent since the entry began, under the entry's
+ * run id. The run total is the Agents SDK's error state when it carries one, else the live usage the
+ * hooks last saw.
+ */
+const trackOpenEntriesFailed = (
+  err: unknown,
+  entries: Map<string, { runId: string; startedAt: number; input: number; output: number }>,
+  liveUsage: LiveUsage | undefined,
+  trackData: (nodeKey: string, runId: string) => TrackData | undefined,
+  ldContext: LDContext | undefined,
+): void => {
+  if (!ldContext) return;
+  const total = (err as { state?: { usage?: LiveUsage } } | null | undefined)?.state?.usage ?? liveUsage;
+  for (const [nodeKey, entry] of entries) {
+    const data = trackData(nodeKey, entry.runId);
+    if (!data) continue;
+    getClient().track('$ld:ai:duration:total', ldContext, data, Date.now() - entry.startedAt);
+    getClient().track('$ld:ai:generation:error', ldContext, data, 1);
+    const input = Math.max(0, Number(total?.inputTokens ?? 0) - entry.input);
+    const output = Math.max(0, Number(total?.outputTokens ?? 0) - entry.output);
+    if (input + output > 0) getClient().track('$ld:ai:tokens:total', ldContext, data, input + output);
+    if (input > 0) getClient().track('$ld:ai:tokens:input', ldContext, data, input);
+    if (output > 0) getClient().track('$ld:ai:tokens:output', ldContext, data, output);
+  }
+};
+
 /**
  * Converts a resolved `GraphDefinition` into an OpenAI Agents SDK agent tree
  * and returns a caller that runs the graph natively via `Runner.run`.
@@ -217,6 +255,27 @@ export const toOpenAIAgents = (
       const runId = crypto.randomUUID();
       // One try covers setup and the run, so a setup error (an agent that was not built)
       // is recorded on the span and tracked as an invocation failure, like a run error.
+      const nodeRunIds = new Map<string, string>();
+      // When each open entry began, and the run's usage then, so a failure can report what the
+      // entry spent. Kept beside `nodeRunIds` and cleared with it.
+      const entries = new Map<string, { runId: string; startedAt: number; input: number; output: number }>();
+      let liveUsage: LiveUsage | undefined;
+      const openEntry = (nodeKey: string, runCtx: unknown) => {
+        liveUsage = usageOf(runCtx) ?? liveUsage;
+        if (nodeRunIds.has(nodeKey)) return;
+        const entryRunId = crypto.randomUUID();
+        nodeRunIds.set(nodeKey, entryRunId);
+        entries.set(nodeKey, {
+          runId: entryRunId,
+          startedAt: Date.now(),
+          input: Number(liveUsage?.inputTokens ?? 0),
+          output: Number(liveUsage?.outputTokens ?? 0),
+        });
+      };
+      const nodeTrackData = (nodeKey: string, entryRunId: string) => {
+        const node = def.getNode(nodeKey);
+        return node ? makeNodeTrackData(node, def.key, entryRunId) : undefined;
+      };
       try {
         setLdSpanAttributes(span, { __ld: makeGraphTrackData(def.key, runId), ldContext });
 
@@ -287,7 +346,6 @@ export const toOpenAIAgents = (
         // The id is minted when the node is entered (at the handoff to it or its start hook,
         // whichever comes first) and cleared when the entry ends (at its agent_end or a handoff
         // out), so a re-entered node gets a new one.
-        const nodeRunIds = new Map<string, string>();
         // Ends a node's open entry and tracks its generation under the entry's run id. The SDK
         // fires agent_end only for the agent that gives the final output, so a node that hands
         // off ends its entry here from agent_handoff.
@@ -295,15 +353,16 @@ export const toOpenAIAgents = (
           const nodeRunId = nodeRunIds.get(nodeKey);
           if (!nodeRunId) return;
           nodeRunIds.delete(nodeKey);
+          entries.delete(nodeKey);
           const node = ldContext ? def.getNode(nodeKey) : undefined;
           if (!ldContext || !node) return;
           getClient().track('$ld:ai:generation:success', ldContext, makeNodeTrackData(node, def.key, nodeRunId), 1);
         };
 
-        runner.on('agent_start', (_runCtx: unknown, agent: { name: string }) => {
+        runner.on('agent_start', (runCtx: unknown, agent: { name: string }) => {
           const nodeKey = nodeKeyOf(agent);
           if (!nodeKey) return;
-          if (!nodeRunIds.has(nodeKey)) nodeRunIds.set(nodeKey, crypto.randomUUID());
+          openEntry(nodeKey, runCtx);
           if (path.includes(nodeKey)) return;
           const index = path.length;
           path.push(nodeKey);
@@ -314,16 +373,17 @@ export const toOpenAIAgents = (
           getClient().track('$ld:ai:graph:node', ldContext, { ...trackData, nodeKey, index }, 1);
         });
 
-        runner.on('agent_end', (_runCtx: unknown, agent: { name: string }, _output: string) => {
+        runner.on('agent_end', (runCtx: unknown, agent: { name: string }, _output: string) => {
+          liveUsage = usageOf(runCtx) ?? liveUsage;
           const nodeKey = nodeKeyOf(agent);
           if (nodeKey) endEntry(nodeKey);
         });
 
-        runner.on('agent_handoff', (_runCtx: unknown, fromAgent: { name: string }, toAgent: { name: string }) => {
+        runner.on('agent_handoff', (runCtx: unknown, fromAgent: { name: string }, toAgent: { name: string }) => {
           const fromKey = nodeKeyOf(fromAgent);
           if (fromKey) endEntry(fromKey);
           const toKey = nodeKeyOf(toAgent);
-          if (toKey && !nodeRunIds.has(toKey)) nodeRunIds.set(toKey, crypto.randomUUID());
+          if (toKey) openEntry(toKey, runCtx);
           if (!ldContext) return;
           if (fromKey) {
             const fromNode = def.getNode(fromKey);
@@ -374,11 +434,13 @@ export const toOpenAIAgents = (
         span.setStatus({ code: SpanStatusCode.OK });
         return { response: finalOutput, usage: totalUsage };
       } catch (err) {
-        const exception = err instanceof Error ? err : new Error(String(err));
-        span.recordException(exception);
-        span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+        // Setup can fail before the hooks exist; `entries` is then empty.
+        trackOpenEntriesFailed(err, entries, liveUsage, nodeTrackData, ldContext);
+        markSpanFailed(span, err);
         if (ldContext) {
-          getClient().track('$ld:ai:graph:invocation_failure', ldContext, makeGraphTrackData(def.key, runId), 1);
+          const graphTrackData = makeGraphTrackData(def.key, runId);
+          getClient().track('$ld:ai:graph:duration:total', ldContext, graphTrackData, Date.now() - startTime);
+          getClient().track('$ld:ai:graph:invocation_failure', ldContext, graphTrackData, 1);
         }
         throw err;
       } finally {

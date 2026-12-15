@@ -70,11 +70,6 @@ export type CanonicalTurn = {
     content: MessageContent;
 };
 
-// Warning: (ae-internal-missing-underscore) The name "codeRunErrorType" should be prefixed with an underscore because the declaration is marked as @internal
-//
-// @internal
-export function codeRunErrorType(err: unknown): string;
-
 // @public
 export function collapseMessagesToInstructions(config: AiConfigRep): AiConfigRep;
 
@@ -276,6 +271,11 @@ export class EvaluationsModule {
 
 // @public
 export type EvalVerdict = 'pass' | 'fail';
+
+// Warning: (ae-internal-missing-underscore) The name "failureErrorType" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function failureErrorType(err: unknown): string;
 
 // @public @deprecated (undocumented)
 export type FDv2Mode = LaunchDarklySkillStoreMode;
@@ -696,10 +696,10 @@ export const MANIFEST_FILENAME = ".launchdarkly-skills.json";
 // @public
 export const MANIFEST_VERSION = 1;
 
-// Warning: (ae-internal-missing-underscore) The name "markCodeRunSpanFailed" should be prefixed with an underscore because the declaration is marked as @internal
+// Warning: (ae-internal-missing-underscore) The name "markSpanFailed" should be prefixed with an underscore because the declaration is marked as @internal
 //
 // @internal
-export function markCodeRunSpanFailed(span: Span, error: unknown, type: string): void;
+export function markSpanFailed(span: Span, error: unknown, type?: string): void;
 
 // @public
 export type Message = {
@@ -831,6 +831,11 @@ export class Registry {
 
 // @public (undocumented)
 export type RegistryInput = Registry;
+
+// Warning: (ae-internal-missing-underscore) The name "reportSpentUsage" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function reportSpentUsage(variables: Record<string, unknown> | undefined, spent: RunUsage | (() => SpanUsage | undefined)): AbortSignal | undefined;
 
 // @public
 export function reportUsage(helper: string): void;

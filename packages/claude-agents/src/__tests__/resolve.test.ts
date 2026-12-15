@@ -397,7 +397,9 @@ describe('tracking a run', () => {
     expect(roots()[0].attributes['error.type']).toBe('cancelled');
     const tool = spans().find((s) => s.name === 'execute_tool Read');
     expect(tool?.status.code).toBe(2);
-    expect(tool?.attributes['error.type']).toBeUndefined();
+    // A tool call the cancel ends is `cancelled`, not `tool_error`.
+    expect(tool?.attributes['error.type']).toBe('cancelled');
+    expect(tool?.attributes['launchdarkly.run.cancelled']).toBe(true);
   });
 
   it.each([

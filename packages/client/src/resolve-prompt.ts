@@ -6,13 +6,12 @@
 import { context as otelContext, SpanStatusCode, trace } from '@opentelemetry/api';
 import {
   type CodeResolution,
-  codeRunErrorType,
-  markCodeRunSpanFailed,
   type ResolvedSource,
   type ResolveOptions,
   resolveCodeDefinedInternal,
 } from './code-defined.js';
 import { langChainContentText, type SpanMessage, setOutputContentAttributes } from './content.js';
+import { markSpanFailed } from './errors.js';
 import { contentToText } from './history.js';
 import { reportUsage } from './sdk-usage.js';
 import type { Message } from './types.js';
@@ -177,7 +176,7 @@ async function trackCall<R>(
   } catch (err) {
     try {
       if (chat) {
-        markCodeRunSpanFailed(chat, err, codeRunErrorType(err));
+        markSpanFailed(chat, err);
         chat.end();
       }
       run.fail(err);

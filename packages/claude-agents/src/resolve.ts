@@ -189,8 +189,7 @@ function withTrackingHooks(
     emitChatSpans(entry.run, turns, modelName(), captureContent);
     const cancelled = type === 'cancelled';
     for (const { span, settle } of entry.toolSpans.values()) {
-      if (!cancelled) span.setAttribute('error.type', 'tool_error');
-      failSpan(span, error);
+      failSpan(span, error, undefined, cancelled ? 'cancelled' : 'tool_error');
       settle({ error });
     }
     entry.toolSpans.clear();
@@ -292,12 +291,11 @@ function withTrackingHooks(
             };
             // Ended by the fallback (timeout, release, shutdown(), beforeExit): the turns it completed
             // are read from the transcript first, so their tokens are tracked too. The core bounds the wait.
-            run.onUnfinished(async (error) => {
+            run.onUnfinished(async (error, type) => {
               if (runs.get(input.session_id) !== entry) return;
               runs.delete(input.session_id);
               for (const { span, settle } of entry.toolSpans.values()) {
-                span.setAttribute('error.type', 'tool_error');
-                failSpan(span, error);
+                failSpan(span, error, undefined, type === 'cancelled' ? 'cancelled' : 'tool_error');
                 settle({ error });
               }
               entry.toolSpans.clear();
@@ -361,8 +359,7 @@ function withTrackingHooks(
             if (!entry || !open) return;
             entry.toolSpans.delete(input.tool_use_id);
             entry.run.touch();
-            open.span.setAttribute('error.type', 'tool_error');
-            failSpan(open.span, input.error);
+            failSpan(open.span, input.error, undefined, 'tool_error');
             open.settle({ error: input.error });
             entry.settledTools.add(input.tool_use_id);
             void checkMaxTurns(input.session_id, entry).catch(() => {});
@@ -396,8 +393,7 @@ function withTrackingHooks(
             const turns = await readTurns(input.transcript_path, entry.transcriptOffset);
             emitChatSpans(entry.run, turns, modelName(), captureContent);
             for (const { span } of entry.toolSpans.values()) {
-              span.setAttribute('error.type', 'tool_error');
-              failSpan(span, new Error(String(input.error)));
+              failSpan(span, new Error(String(input.error)), undefined, 'tool_error');
             }
             // `error` is Claude Code's API error category (`rate_limit`, `authentication_failed`, ...).
             entry.run.fail(

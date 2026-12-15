@@ -171,6 +171,7 @@ export const configFromVariation = (
       history,
       evaluatedValue,
       runId,
+      trackSpentOnFailure: true,
     });
 
     const parsedResponse = resolveOutputFormatResponse(rawResponse, aiConfig.outputFormat);
@@ -256,6 +257,7 @@ export const configFromVariation = (
       history,
       evaluatedValue,
       runId,
+      reportCancellation: true,
     })) {
       if (event.type === 'chunk') {
         yield event;
