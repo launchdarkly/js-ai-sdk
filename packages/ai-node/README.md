@@ -116,8 +116,9 @@ module.exports = {
 Experimental features are not exported from the package root. Import them from
 `@launchdarkly/ai-node/experimental`, which re-exports `@launchdarkly/ai-server/experimental`, so
 you need no direct dependency on `@launchdarkly/ai-server`. Names there may change in a minor
-release. Shadow requests (`shadowConfig`, `runShadow`) are experimental; see the
-[Shadow requests guide](../client/README.md#shadow-requests-experimental).
+release. No feature is experimental now. Shadow requests are part of `config()`; see the
+[Shadow requests guide](../client/README.md#shadow-requests). The experimental `shadowConfig` and
+`runShadow` are deprecated and kept until the next major release.
 
 Agent Skills is no longer experimental: import it from the package root, for example
 `import { InMemorySkillStore, setSkillStore } from '@launchdarkly/ai-node';`. It requires
