@@ -875,7 +875,7 @@ At most 50 calls per row are listed, and each argument list or result is cut at 
 
 #### Link the run to GitHub
 
-> **Requires `@launchdarkly/ai-server` 1.3.0 or later** (or `@launchdarkly/ai-node` 1.3.0 or later). Earlier versions do not record the GitHub source of a run.
+> **Requires `@launchdarkly/ai-server` 1.3.0 or later** (or `@launchdarkly/ai-node` 1.1.0 or later). Earlier versions do not record the GitHub source of a run.
 
 In GitHub Actions, `run()` records the repository, commit and pull request the run came from, so a run in LaunchDarkly can be traced back to the change that produced it. It reads `GITHUB_REPOSITORY`, `GITHUB_SHA`, and the pull request number from `GITHUB_REF` (`refs/pull/<n>/merge`) or from `pull_request.number` in the event payload at `GITHUB_EVENT_PATH`. A run with any of these is recorded with source `github`. Nothing else about the run changes.
 
@@ -902,7 +902,7 @@ A timeout almost always means LaunchDarkly did not receive some events, not that
 
 ### Shadow requests
 
-> **Requires `@launchdarkly/ai-server` 1.3.0 or later** (or `@launchdarkly/ai-node` 1.3.0 or later). Earlier versions do not run shadow requests from `config()`.
+> **Requires `@launchdarkly/ai-server` 1.3.0 or later** (or `@launchdarkly/ai-node` 1.1.0 or later). Earlier versions do not run shadow requests from `config()`.
 
 A shadow request runs another variation of an AI Config on the same input as the variation you serve, so you can compare it with the served variation without showing its answer to anyone. You set up shadows on a targeting rule or the fallthrough in LaunchDarkly, and `config()` runs them. There is nothing to opt into.
 
