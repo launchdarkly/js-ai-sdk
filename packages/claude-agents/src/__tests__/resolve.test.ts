@@ -3,7 +3,7 @@
 import { appendFileSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { HookEvent, HookInput, Options } from '@anthropic-ai/claude-agent-sdk';
+import { createSdkMcpServer, type HookEvent, type HookInput, type Options, tool } from '@anthropic-ai/claude-agent-sdk';
 import {
   initClient,
   type LDClientInterface,
@@ -16,8 +16,15 @@ import { context, trace } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { resetCodeDefinedForTesting, waitForCodeRunsForTesting } from '../../../client/src/code-defined.js';
-import { mapVariationOntoOptions, readTurns, resolveClaudeAgentOptions, unselectedToolCalls } from '../resolve.js';
+import {
+  mapVariationOntoOptions,
+  readTurns,
+  resolveClaudeAgentOptions,
+  sdkServerToolNames,
+  unselectedToolCalls,
+} from '../resolve.js';
 
 const CONTEXT: LDContext = { kind: 'user', key: 'u1' };
 const BOOKKEEPING = new Set(['$ld:ai:sdk:usage', '$ld:ai:sdk:info']);
@@ -905,6 +912,67 @@ describe('mapVariationOntoOptions', () => {
       const options: Options = { allowedTools: ['mcp__a__search', 'mcp__b__search'] };
       await resolveClaudeAgentOptions(options, ARGS);
       await resolveClaudeAgentOptions(options, ARGS);
+      expect(codeLogs('warn').filter((c) => String(c[0]).includes('more than one MCP server'))).toHaveLength(1);
+    });
+  });
+
+  describe('the tools of an in-process SDK MCP server', () => {
+    const server = (...names: string[]) =>
+      createSdkMcpServer({
+        name: 'srv',
+        tools: names.map((name) =>
+          tool(name, name, { q: z.string() }, async () => ({ content: [{ type: 'text' as const, text: 'ok' }] })),
+        ),
+      });
+
+    it('are read from the server itself, and the server still connects afterwards', async () => {
+      const files = server('search', 'write');
+      expect(await sdkServerToolNames({ files, ext: { type: 'stdio', command: 'x' } })).toEqual([
+        'mcp__files__search',
+        'mcp__files__write',
+      ]);
+      // Read twice: the first read closed its connection, so the server can be connected again.
+      expect(await sdkServerToolNames({ files })).toEqual(['mcp__files__search', 'mcp__files__write']);
+    });
+
+    it('are known for key matching and denied when unselected, though the code never lists them', async () => {
+      await serve(variation('candidate', { tools: { search: { name: 'search', type: 'function', parameters: {} } } }));
+      const copy = await resolveClaudeAgentOptions({ mcpServers: { files: server('search', 'write') } }, ARGS);
+      expect(copy.tools).toEqual(['search', 'mcp__files__search']);
+      expect(copy.disallowedTools).toEqual(['mcp__files__write']);
+      const decisions = async (toolName: string) => {
+        const out: unknown[] = [];
+        for (const matcher of copy.hooks?.PreToolUse ?? []) {
+          for (const hook of matcher.hooks) {
+            out.push(
+              await hook(
+                {
+                  session_id: 's1',
+                  transcript_path: transcript,
+                  cwd: '/',
+                  hook_event_name: 'PreToolUse',
+                  tool_name: toolName,
+                  tool_input: {},
+                  tool_use_id: 't1',
+                } as HookInput,
+                't1',
+                { signal: new AbortController().signal },
+              ),
+            );
+          }
+        }
+        return out.map(
+          (o) => (o as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision,
+        );
+      };
+      expect(await decisions('mcp__files__write')).toContain('deny');
+      expect(await decisions('mcp__files__search')).not.toContain('deny');
+    });
+
+    it('make a short key two servers define ambiguous, even when neither is listed', async () => {
+      await serve(variation('candidate', { tools: { search: { name: 'search', type: 'function', parameters: {} } } }));
+      const copy = await resolveClaudeAgentOptions({ mcpServers: { a: server('search'), b: server('search') } }, ARGS);
+      expect(copy.disallowedTools).toEqual(['mcp__a__search', 'mcp__b__search']);
       expect(codeLogs('warn').filter((c) => String(c[0]).includes('more than one MCP server'))).toHaveLength(1);
     });
   });

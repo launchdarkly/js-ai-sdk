@@ -267,6 +267,23 @@ describe.skipIf(!live)('Claude tool selection against the bundled CLI', () => {
       await shutdown();
     }, 60_000);
 
+    it('is denied when the code never lists it, read from the server, which still serves the run', async () => {
+      await serve('candidate');
+      const ran: string[] = [];
+      const copy = await resolveClaudeAgentOptions(
+        { ...codeOptions(ran), allowedTools: ['Read'] },
+        { key: 'agent-key', context: { kind: 'user', key: 'u1' }, linkedVariation: 'code' },
+      );
+      const results = await runCallingWrite(copy);
+      expect(ran).toEqual([]);
+      expect(results).toEqual([
+        expect.objectContaining({ type: 'tool_result', is_error: true, content: UNSELECTED_TOOL_REASON }),
+      ]);
+      // Reading the tool list left the server usable: the CLI still offers its tools.
+      expect(requests[0].tools?.map((t) => t.name)).toEqual(expect.arrayContaining(['mcp__tools__lookup']));
+      await shutdown();
+    }, 60_000);
+
     it('runs on the linked variation, which selects nothing', async () => {
       await serve('code');
       const ran: string[] = [];

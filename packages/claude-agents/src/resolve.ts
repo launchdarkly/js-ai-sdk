@@ -41,6 +41,7 @@ export function mapVariationOntoOptions(
   config: AiConfigRep,
   instructions: string | undefined,
   warnOnce: (id: string, message: string) => void = () => {},
+  serverTools: string[] = [],
 ): Partial<Options> {
   const provider = (config.provider?.name ?? '').toLowerCase();
   if (provider !== 'anthropic' && provider !== 'bedrock') {
@@ -68,7 +69,7 @@ export function mapVariationOntoOptions(
     changes.env = options.env ? { ...options.env, [MAX_OUTPUT_TOKENS_ENV]: env[MAX_OUTPUT_TOKENS_ENV] } : env;
   }
 
-  const selection = toolSelection(options, config, warnOnce);
+  const selection = toolSelection(options, config, warnOnce, serverTools);
   if (selection) {
     // `allowedTools` only pre-approves a tool and does not take it out of the model's context, so a
     // code tool the variation does not select also goes into `disallowedTools`, which removes it,
@@ -91,6 +92,90 @@ export function mapVariationOntoOptions(
     }
   }
   return changes;
+}
+
+/** How long reading an in-process SDK MCP server's tool list may take before it is skipped. */
+const SERVER_TOOLS_TIMEOUT_MS = 1000;
+
+type JsonRpc = { jsonrpc: '2.0'; id?: number; method?: string; params?: unknown; result?: unknown };
+
+/**
+ * The qualified names (`mcp__<server>__<tool>`) of the tools the code's in-process SDK MCP servers
+ * (`createSdkMcpServer`) define, read from the servers themselves over the MCP protocol, with an
+ * in-memory transport, so a tool the code never lists is still known for key matching and denied
+ * when unselected. A server already connected (one a running `query()` uses) is skipped, as is
+ * one that does not answer in time. Other server kinds expose no tool list before `query()`.
+ */
+export async function sdkServerToolNames(servers: Options['mcpServers']): Promise<string[]> {
+  const names: string[] = [];
+  for (const [server, config] of Object.entries(servers ?? {})) {
+    const instance = (config as { type?: string; instance?: unknown }).instance as
+      | { connect?: (transport: unknown) => Promise<void>; close?: () => Promise<void>; isConnected?: () => boolean }
+      | undefined;
+    if ((config as { type?: string }).type !== 'sdk' || typeof instance?.connect !== 'function') continue;
+    if (instance.isConnected?.()) continue;
+    try {
+      for (const tool of await listServerTools(instance)) names.push(`mcp__${server}__${tool}`);
+    } catch {
+      // A server that cannot be read is treated as one whose tools are not listed.
+    }
+  }
+  return names;
+}
+
+async function listServerTools(instance: {
+  connect?: (transport: unknown) => Promise<void>;
+  close?: () => Promise<void>;
+}): Promise<string[]> {
+  const pending = new Map<number, (message: JsonRpc) => void>();
+  const transport: {
+    onmessage?: (message: JsonRpc) => void;
+    onclose?: () => void;
+    onerror?: (error: unknown) => void;
+    start: () => Promise<void>;
+    send: (message: JsonRpc) => Promise<void>;
+    close: () => Promise<void>;
+  } = {
+    start: async () => {},
+    send: async (message) => {
+      if (message.id !== undefined && message.method === undefined) pending.get(message.id)?.(message);
+    },
+    close: async () => {
+      transport.onclose?.();
+    },
+  };
+  let nextId = 1;
+  const request = (method: string, params: unknown) =>
+    new Promise<JsonRpc>((resolve) => {
+      const id = nextId++;
+      pending.set(id, resolve);
+      transport.onmessage?.({ jsonrpc: '2.0', id, method, params });
+    });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('the server did not answer')), SERVER_TOOLS_TIMEOUT_MS);
+    (timer as { unref?: () => void }).unref?.();
+  });
+  await instance.connect?.(transport);
+  try {
+    const listed = await Promise.race([
+      (async () => {
+        await request('initialize', {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: '@launchdarkly/ai-claude-agents', version: LD_AI_PACKAGE_VERSION },
+        });
+        transport.onmessage?.({ jsonrpc: '2.0', method: 'notifications/initialized' });
+        return request('tools/list', {});
+      })(),
+      deadline,
+    ]);
+    const tools = (listed.result as { tools?: Array<{ name?: unknown }> } | undefined)?.tools ?? [];
+    return tools.map((tool) => tool.name).filter((name): name is string => typeof name === 'string');
+  } finally {
+    clearTimeout(timer);
+    await instance.close?.();
+  }
 }
 
 /** The reason a call to a tool the served variation does not select is denied with. */
@@ -118,11 +203,14 @@ function toolSelection(
   options: Options,
   config: AiConfigRep,
   warnOnce: (id: string, message: string) => void = () => {},
+  serverTools: string[] = [],
 ): ToolSelection | undefined {
   if (!config.tools) return undefined;
   const keys = Object.keys(config.tools);
   const listed = Array.isArray(options.tools) ? options.tools : [];
-  const codeNames = [...new Set([...(options.allowedTools ?? []), ...listed])];
+  // The code's tools: the names it lists, and the qualified names its in-process SDK MCP servers
+  // report (see `sdkServerToolNames`), so a tool it never lists is still known.
+  const codeNames = [...new Set([...(options.allowedTools ?? []), ...listed, ...serverTools])];
   const qualifiedByShort = new Map<string, string[]>();
   for (const name of codeNames) {
     if (!name.startsWith('mcp__') || toolKey(name) === name) continue;
@@ -172,8 +260,9 @@ function toolSelection(
 export function unselectedToolCalls(
   options: Options,
   config: AiConfigRep,
+  serverTools: string[] = [],
 ): ((toolName: string) => boolean) | undefined {
-  const selection = toolSelection(options, config);
+  const selection = toolSelection(options, config, undefined, serverTools);
   if (!selection) return undefined;
   const unselected = new Set(selection.unselected);
   return (name) => unselected.has(name) || (name.startsWith('mcp__') && !selection.selected(name));
@@ -262,8 +351,15 @@ export async function resolveClaudeAgentOptions(options: Options, args: ResolveO
     let denied: ((toolName: string) => boolean) | undefined;
     if (resolution.source === 'variation') {
       try {
-        changes = mapVariationOntoOptions(options, resolution.config, resolution.instructions(), resolution.warnOnce);
-        denied = unselectedToolCalls(options, resolution.config);
+        const serverTools = resolution.config.tools ? await sdkServerToolNames(options.mcpServers) : [];
+        changes = mapVariationOntoOptions(
+          options,
+          resolution.config,
+          resolution.instructions(),
+          resolution.warnOnce,
+          serverTools,
+        );
+        denied = unselectedToolCalls(options, resolution.config, serverTools);
       } catch (err) {
         if (err instanceof CannotRunError) {
           resolution.cannotRun(err.message);
