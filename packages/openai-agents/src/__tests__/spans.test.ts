@@ -467,7 +467,11 @@ describe('openai-agents span tree against the real Runner', () => {
     // Parallel calls: the SDK runs them with Promise.all, so one rejection fails the run while the
     // other is still running, and only the handler's failure-path closer ends the open span. The
     // run rejects with the SDK's ToolCallError, which wraps the tool's own error.
-    const parallelFailure = async (failure: unknown, run: (handlers: Record<string, unknown>) => Promise<unknown>) => {
+    const parallelFailure = async (
+      failure: unknown,
+      run: (handlers: Record<string, unknown>) => Promise<unknown>,
+      beforeThrow?: () => void,
+    ) => {
       let slowStarted!: () => void;
       const started = new Promise<void>((resolve) => {
         slowStarted = resolve;
@@ -482,6 +486,7 @@ describe('openai-agents span tree against the real Runner', () => {
         }),
         badTool: vi.fn(async () => {
           await started;
+          beforeThrow?.();
           throw failure;
         }),
       }).then(
@@ -533,6 +538,79 @@ describe('openai-agents span tree against the real Runner', () => {
       expect(slow.attributes['error.type']).toBe('cancelled');
       expect(slow.attributes['launchdarkly.run.cancelled']).toBe(true);
       expect(slow.attributes['gen_ai.tool.call.result']).toBeUndefined();
+    });
+
+    // The run's signal is the caller's cancellation (a shadow's timeout). Once it has aborted, whatever
+    // a tool throws, even a plain Error, is that cancellation; with the signal live it is a tool failure.
+    const runSignalCases = [
+      { aborted: true, errorType: 'cancelled' },
+      { aborted: false, errorType: 'tool_error' },
+    ];
+    const withRunSignal = () => {
+      const controller = new AbortController();
+      const variables = { [Symbol.for('@launchdarkly/ai-server:run-report')]: { signal: controller.signal } };
+      return { variables, abort: () => controller.abort() };
+    };
+
+    it.each(runSignalCases)('ends a plain tool Error $errorType when the run signal aborted is $aborted', async ({
+      aborted,
+      errorType,
+    }) => {
+      responseQueue.push(toolTurn('call_ok', 'okTool'), toolTurn('call_bad', 'badTool'));
+      const { variables, abort } = withRunSignal();
+
+      await expect(
+        createOpenAIAgentsHandler({ captureContent: true })(
+          twoToolConfig as never,
+          'q',
+          {
+            okTool: vi.fn().mockReturnValue('fine'),
+            badTool: vi.fn(async () => {
+              if (aborted) abort();
+              throw new Error('tool broke');
+            }),
+          },
+          variables,
+        ),
+      ).rejects.toThrow();
+
+      const bad = named('execute_tool badTool')[0];
+      expect(bad.status.code).toBe(SpanStatusCode.ERROR);
+      expect(bad.attributes['error.type']).toBe(errorType);
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(aborted ? true : undefined);
+      expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(bad.events.map((e) => e.name)).toContain('exception');
+    });
+
+    it.each(runSignalCases)('does the same for a sibling span open when the run signal aborted is $aborted', async ({
+      aborted,
+      errorType,
+    }) => {
+      responseQueue.push({
+        usage: usage(),
+        output: [functionCall('call_slow', 'okTool'), functionCall('call_bad', 'badTool')],
+        responseId: 'resp_parallel',
+      });
+      const { variables, abort } = withRunSignal();
+
+      const { slow, bad } = await parallelFailure(
+        new Error('tool broke'),
+        (handlers) =>
+          createOpenAIAgentsHandler({ captureContent: true })(
+            twoToolConfig as never,
+            'q',
+            handlers as never,
+            variables,
+          ),
+        aborted ? abort : undefined,
+      );
+
+      for (const span of [bad, slow]) {
+        expect(span.status.code).toBe(SpanStatusCode.ERROR);
+        expect(span.attributes['error.type']).toBe(errorType);
+        expect(span.attributes['launchdarkly.run.cancelled']).toBe(aborted ? true : undefined);
+        expect(span.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      }
     });
 
     // Abandonment is the consumer's choice, not a tool failure. The Runner enqueues stream events

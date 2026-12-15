@@ -672,7 +672,12 @@ function toolDisplayName(providerName: string): string {
   return providerName.startsWith(MCP_TOOL_PREFIX) ? providerName.slice(MCP_TOOL_PREFIX.length) : providerName;
 }
 
-function buildToolHooks(nativeToolMap: Map<string, ToolHandlerFn>, parentContext: Context, captureContent: boolean) {
+function buildToolHooks(
+  nativeToolMap: Map<string, ToolHandlerFn>,
+  parentContext: Context,
+  captureContent: boolean,
+  signal?: AbortSignal,
+) {
   const toolSpans = new Map<string, Span>();
   const finishToolSpan = (input: HookInput, error?: unknown) => {
     if (!('tool_use_id' in input)) return;
@@ -687,7 +692,7 @@ function buildToolHooks(nativeToolMap: Map<string, ToolHandlerFn>, parentContext
       span.setStatus({ code: SpanStatusCode.OK });
       span.end();
     } else {
-      failToolSpan(span, error);
+      failToolSpan(span, error, signal?.aborted);
     }
   };
 
@@ -1164,7 +1169,7 @@ export function createClaudeAgentsHandlerInternal(
           const mcpAllowedTools = Object.keys(userConfigTools).map((n) => MCP_TOOL_PREFIX + n);
           toolTelemetry =
             nativeToolNames.length > 0 || mcpAllowedTools.length > 0 || extraBuiltins.length > 0
-              ? buildToolHooks(nativeToolMap, parentContext, captureContent)
+              ? buildToolHooks(nativeToolMap, parentContext, captureContent, signal)
               : undefined;
 
           const output = '';
@@ -1295,7 +1300,7 @@ export function createClaudeAgentsHandlerInternal(
       let prepared: QueryPreparation | undefined;
       // The CLI's run-level total, once a `result` message carries it.
       let resultUsage: Record<string, unknown> | undefined;
-      reportRunSpend(variables, inference, () => resultUsage);
+      const signal = reportRunSpend(variables, inference, () => resultUsage);
       try {
         prepared = await prepare?.(config);
         const extraBuiltins = prepared?.extraBuiltins ?? [];
@@ -1304,7 +1309,7 @@ export function createClaudeAgentsHandlerInternal(
         const mcpAllowedTools = Object.keys(userConfigTools).map((n) => MCP_TOOL_PREFIX + n);
         toolTelemetry =
           nativeToolNames.length > 0 || mcpAllowedTools.length > 0 || extraBuiltins.length > 0
-            ? buildToolHooks(nativeToolMap, parentContext, captureContent)
+            ? buildToolHooks(nativeToolMap, parentContext, captureContent, signal)
             : undefined;
 
         let fullOutput = '';

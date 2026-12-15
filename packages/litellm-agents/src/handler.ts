@@ -263,7 +263,7 @@ type AgentEventSink = {
  */
 const toolCallErrors = new WeakMap<object, unknown>();
 
-function attachToolSpans(agent: AgentEventSink, parentContext: Context, captureContent: boolean) {
+function attachToolSpans(agent: AgentEventSink, parentContext: Context, captureContent: boolean, signal?: AbortSignal) {
   const spans = new Map<string, Span>();
   // Set by close/abandon: a tool event that arrives after the run is closed must not reopen it.
   let closed = false;
@@ -291,7 +291,7 @@ function attachToolSpans(agent: AgentEventSink, parentContext: Context, captureC
     spans.delete(id);
     if (details?.toolCall && toolCallErrors.has(details.toolCall)) {
       const error = toolCallErrors.get(details.toolCall);
-      failToolSpan(span, error);
+      failToolSpan(span, error, signal?.aborted);
       return;
     }
     setToolCallContentAttributes(span, captureContent, { result });
@@ -302,7 +302,7 @@ function attachToolSpans(agent: AgentEventSink, parentContext: Context, captureC
     close(error: unknown) {
       closed = true;
       for (const span of spans.values()) {
-        failToolSpan(span, error);
+        failToolSpan(span, error, signal?.aborted);
       }
       spans.clear();
     },
@@ -449,7 +449,7 @@ function buildAgent(
     ...(tools.length ? { tools } : {}),
     ...(includeOutput && configRep.outputFormat ? { outputType: outputType(configRep) } : {}),
   });
-  return { agent, model, instructions, runOptions: { ...settings.runOptions, ...(signal && { signal }) } };
+  return { agent, model, instructions, signal, runOptions: { ...settings.runOptions, ...(signal && { signal }) } };
 }
 
 function usageOf(result: AgentRunUsage) {
@@ -524,7 +524,7 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
         setLdSpanAttributes(span, variables);
         const parentContext = trace.setSpan(context.active(), span);
         const client = resolveLiteLLMClient(resolvedOptions, configRep);
-        const { agent, model, instructions, runOptions } = buildAgent(
+        const { agent, model, instructions, runOptions, signal } = buildAgent(
           configRep,
           client,
           toolHandlers,
@@ -535,7 +535,7 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
         const input = runnerInput(configRep, userInput, variables, history);
         setCapturedInput(span, captureContent, input, instructions);
         const runner = new Runner({ modelProvider: fixedProvider(model), tracingDisabled: true });
-        const toolSpans = attachToolSpans(agent as unknown as AgentEventSink, parentContext, captureContent);
+        const toolSpans = attachToolSpans(agent as unknown as AgentEventSink, parentContext, captureContent, signal);
 
         try {
           const result =
@@ -577,7 +577,7 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
       setLdSpanAttributes(span, variables);
       const parentContext = trace.setSpan(context.active(), span);
       const client = resolveLiteLLMClient(resolvedOptions, configRep);
-      const { agent, model, instructions, runOptions } = buildAgent(
+      const { agent, model, instructions, runOptions, signal } = buildAgent(
         configRep,
         client,
         toolHandlers,
@@ -589,7 +589,7 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
       const input = runnerInput(configRep, userInput, variables, history);
       setCapturedInput(span, captureContent, input, instructions);
       const runner = new Runner({ modelProvider: fixedProvider(model), tracingDisabled: true });
-      const toolSpans = attachToolSpans(agent as unknown as AgentEventSink, parentContext, captureContent);
+      const toolSpans = attachToolSpans(agent as unknown as AgentEventSink, parentContext, captureContent, signal);
       let run: StreamedAgentRun | undefined;
       let completed = false;
 

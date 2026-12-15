@@ -500,6 +500,7 @@ function attachToolSpanHooks(
   agent: Agent<any, any>,
   parentContext: Context,
   captureContent: boolean,
+  signal?: AbortSignal,
 ) {
   const toolSpans = new Map<string, Span>();
   // Set by the closers: a tool event that arrives after the run is closed must not reopen it.
@@ -521,7 +522,7 @@ function attachToolSpanHooks(
     toolSpans.delete(callId(details));
     if (details?.toolCall && toolCallErrors.has(details.toolCall)) {
       const error = toolCallErrors.get(details.toolCall);
-      failToolSpan(span, error);
+      failToolSpan(span, error, signal?.aborted);
       return;
     }
     setToolCallContentAttributes(span, captureContent, { result });
@@ -533,7 +534,7 @@ function attachToolSpanHooks(
     closeOpenSpans(error: unknown) {
       closed = true;
       for (const span of toolSpans.values()) {
-        failToolSpan(span, error);
+        failToolSpan(span, error, signal?.aborted);
       }
       toolSpans.clear();
     },
@@ -730,8 +731,8 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
           messages: promptToSpanMessages(prompt),
         });
 
-        const toolTelemetry = attachToolSpanHooks(agent, parentContext, captureContent);
         const spend = trackSpend(variables);
+        const toolTelemetry = attachToolSpanHooks(agent, parentContext, captureContent, spend.signal);
         const runner = new Runner({
           modelProvider: new SpanningModelProvider(
             defaultModelProvider(),
@@ -814,8 +815,8 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
         messages: promptToSpanMessages(prompt),
       });
 
-      const toolTelemetry = attachToolSpanHooks(agent, parentContext, captureContent);
       const spend = trackSpend(variables);
+      const toolTelemetry = attachToolSpanHooks(agent, parentContext, captureContent, spend.signal);
       const runner = new Runner({
         modelProvider: new SpanningModelProvider(
           defaultModelProvider(),
