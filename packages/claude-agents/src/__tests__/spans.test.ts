@@ -1245,6 +1245,34 @@ describe('claude-agents span tree against a real tracer', () => {
       expectBadSpan(aborted, errorType);
     });
 
+    // The blocking twin of the test above: `closeOpenSpans(failure, signal?.aborted)` is the only thing
+    // that ends the span. A cancelled run fails with the signal's reason, so the signal aborts with a
+    // plain Error (a bare `abort()` reason is an AbortError, cancelled by name without the flag).
+    it.each(
+      runSignalCases,
+    )('ends a tool span left open by a failed run $errorType when the run signal aborted is $aborted', async ({
+      aborted,
+      errorType,
+    }) => {
+      const controller = new AbortController();
+      const variables = { [Symbol.for('@launchdarkly/ai-server:run-report')]: { signal: controller.signal } };
+      mockQuery.mockImplementation(async function* ({ options }: any) {
+        yield assistantMessage();
+        await preToolUse(options.hooks, 'tu_bad', 'badTool');
+        if (aborted) controller.abort(new Error('deadline'));
+        throw new Error('run broke');
+      });
+
+      await createClaudeAgentsHandler({ captureContent: true })(
+        twoToolConfig as never,
+        'q',
+        handlers(),
+        variables as Record<string, unknown>,
+      ).catch(() => undefined);
+
+      expectBadSpan(aborted, errorType);
+    });
+
     // Abandonment is the consumer's choice, not a tool failure.
     it('ends a tool span open at abandonment ERROR cancelled and marked abandoned', async () => {
       mockQuery.mockImplementation(async function* ({ options }: any) {
