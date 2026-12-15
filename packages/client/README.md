@@ -969,7 +969,7 @@ const { response, shadowTasks } = await config({ key: 'support-agent', handler, 
 for (const task of shadowTasks ?? []) queue.push(task); // later, on a worker: await runShadow(task, handlers)
 ```
 
-The provider wrappers, such as `openaiMessages()`, run shadows the same way and accept the same two options. Each has only its own package's handler, so a shadow that handler does not serve, such as one on another provider, is skipped.
+The provider wrappers, such as `openaiMessages()`, run shadows the same way and accept the same two options. Each brings only its own package's handler, so a shadow that handler does not serve, such as one on another provider, runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
 
 `shadowConfig()` and `runShadow()` on `@launchdarkly/ai-server/experimental` are deprecated and kept until the next major release. `shadowConfig()` now behaves as `config()`, and its `onTask` callback receives the tasks `skipShadows` would return. It still takes the deprecated `shadowTimeoutMs` in milliseconds and passes it to `config()` divided by 1000.
 

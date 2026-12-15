@@ -552,6 +552,25 @@ describe('config() with shadows', () => {
     expect(elapsed).toBeLessThan(500);
   });
 
+  it('defaults shadowTimeoutSeconds to 30: a slow handler times out at 30 seconds, not before', async () => {
+    const task = await deferredTask(makeClient(variationA()));
+    expect(task.timeoutSeconds).toBe(30);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let error: string | undefined = 'pending';
+      const run = runShadow(task, [recorder('ShadowProvider', 'late', { sleepMs: 60_000 }).handler]).then((r) => {
+        error = r.error;
+      });
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(error).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1);
+      await run;
+      expect(error).toBe('timeout');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('gives the shadow the same input and a stripped config', async () => {
     const history: Message[] = [{ role: 'user', content: 'earlier' }];
     const { b } = await invoke(makeClient(variationA()), { userInput: 'question', history });

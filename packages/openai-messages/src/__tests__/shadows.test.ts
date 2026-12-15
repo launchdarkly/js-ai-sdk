@@ -1,11 +1,11 @@
 // ─── Shadow requests through openaiMessages ─────────────────────────────────
 //
 // `openaiMessages` goes through the same path as `config()`, so it runs the shadow requests on
-// the served rule by default and takes `skipShadows` and `shadowTimeoutSeconds`. It has only its own
-// handler, so only shadows on OpenAI in messages mode run; a shadow on any other provider is
-// skipped. The real OpenAI SDK runs against a stubbed `fetch`.
+// the served rule by default and takes `skipShadows` and `shadowTimeoutSeconds`. It brings only its
+// own handler, so a shadow on any other provider runs only if the caller passes a `registry` with a
+// handler for it, and is skipped otherwise. The real OpenAI SDK runs against a stubbed `fetch`.
 
-import { initClient, type LDClientInterface, shutdown } from '@launchdarkly/ai-server';
+import { initClient, type LDClientInterface, type ProviderHandler, Registry, shutdown } from '@launchdarkly/ai-server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const CONTEXT = { kind: 'user', key: 'u1' };
@@ -112,6 +112,24 @@ describe('openaiMessages shadow requests', () => {
     expect(response.response).toBe('answer from gpt-4o');
     expect(response).not.toHaveProperty('shadowTasks');
     await vi.waitFor(() => expect(shadowSuccesses()).toEqual(['openai-shadow']));
+    expect(models).toEqual(['gpt-4o', 'gpt-4o-mini']);
+  });
+
+  it('also runs the shadow on another provider when a registry has a handler for it', async () => {
+    const { openaiMessages } = await import('../handler.js');
+    const anthropic = vi.fn(async () => ({
+      output: 'answer from claude-x',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    }));
+    const handler = anthropic as unknown as ProviderHandler;
+    handler.providesFor = ['Anthropic', 'messages'];
+    const response = await openaiMessages('flag', 'hello', CONTEXT, {
+      registry: new Registry({ handlers: [handler] }),
+    });
+
+    expect(response.response).toBe('answer from gpt-4o');
+    await vi.waitFor(() => expect(shadowSuccesses().sort()).toEqual(['anthropic-shadow', 'openai-shadow']));
+    expect(anthropic).toHaveBeenCalledTimes(1);
     expect(models).toEqual(['gpt-4o', 'gpt-4o-mini']);
   });
 
