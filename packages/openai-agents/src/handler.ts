@@ -373,7 +373,8 @@ class SpanningModel implements Model {
         setOutputContentAttributes(span, this.captureContent, responseMessages(response.output ?? []));
       }
       finishModelSpan(span, this.config, response.usage as unknown as Record<string, unknown>, finishReasons(response));
-      this.runUsage?.add(toSpanUsage(response.usage as unknown as Record<string, unknown>));
+      // A turn that reported no usage adds nothing: zeros would claim it cost nothing.
+      if (response.usage) this.runUsage?.add(toSpanUsage(response.usage as unknown as Record<string, unknown>));
       return response;
     } catch (err) {
       failSpan(span, err);
@@ -405,7 +406,7 @@ class SpanningModel implements Model {
         if (captureContent) setOutputContentAttributes(span, captureContent, responseMessages(output ?? []));
         finishModelSpan(span, config, usage, reasons);
         endedSpans.add(span);
-        runUsage?.add(toSpanUsage(usage));
+        if (usage) runUsage?.add(toSpanUsage(usage));
       } catch (err) {
         failSpan(span, err, endedSpans);
         throw err;

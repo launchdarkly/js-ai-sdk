@@ -177,7 +177,7 @@ class SpanningModel implements Model {
       }
       span.setAttribute('gen_ai.response.model', requestModel(this.configRep));
       setUsageSpanAttributes(span, spanUsage(response.usage as unknown as Record<string, unknown>));
-      this.runUsage.add(spanUsage(response.usage as unknown as Record<string, unknown>));
+      if (response.usage) this.runUsage.add(spanUsage(response.usage as unknown as Record<string, unknown>));
       span.setStatus({ code: SpanStatusCode.OK });
       span.end();
       return response;
@@ -210,7 +210,7 @@ class SpanningModel implements Model {
         }
         span.setAttribute('gen_ai.response.model', requestModel(configRep));
         setUsageSpanAttributes(span, spanUsage(usage));
-        runUsage.add(spanUsage(usage));
+        if (usage) runUsage.add(spanUsage(usage));
         span.setStatus({ code: SpanStatusCode.OK });
         endSpanOnce(span, ended);
       } catch (error) {

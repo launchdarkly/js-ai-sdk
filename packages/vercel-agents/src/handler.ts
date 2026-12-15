@@ -76,6 +76,8 @@ function trackStepSpend(variables: Record<string, unknown>) {
   return {
     runUsage,
     onStepEnd(step: { usage?: unknown }) {
+      // A step that reported no usage adds nothing: zeros would claim it cost nothing.
+      if (step.usage == null) return;
       const usage = normalizeUsage(step.usage);
       runUsage.add({ input: usage.input, output: usage.output, cacheRead: 0, cacheCreation: 0 });
     },
