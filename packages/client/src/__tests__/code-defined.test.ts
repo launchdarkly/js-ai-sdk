@@ -209,6 +209,39 @@ describe('resolvePrompt: what each served condition returns', () => {
     expect(events(client)[0][1]).toMatchObject({ variationKey: 'candidate' });
   });
 
+  it('keeps the code prompt, tracked under the served variation, when it defines neither instructions nor messages', async () => {
+    const classifiersOnly = variation('candidate', {
+      instructions: undefined,
+      model: { name: 'gpt-4.1', parameters: { temperature: 0.7 } },
+      judgeConfiguration: { judges: [{ key: 'judge', samplingRate: 0 }] },
+    });
+    const client = makeClient({ 'prompt-key': classifiersOnly });
+    await initClient(client);
+    const asText = await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(asText).toMatchObject({
+      prompt: CODE_PROMPT,
+      source: 'variation',
+      variationKey: 'candidate',
+      model: 'gpt-4.1',
+      parameters: { temperature: 0.7 },
+    });
+    const codeMessages = [{ role: 'system', content: CODE_PROMPT }] as Message[];
+    expect((await resolvePrompt(codeMessages, ARGS)).prompt).toEqual(codeMessages);
+    await asText.track(() => chatResponse(), { input: 'hi' });
+    expect(events(client)[0][1]).toMatchObject({ variationKey: 'candidate', modelName: 'gpt-4.1' });
+  });
+
+  it('still falls back, untracked, on a variation with no prompt that is invalid for another reason', async () => {
+    const client = makeClient({
+      'prompt-key': variation('candidate', { instructions: undefined, model: 'not-an-object' }),
+    });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(resolved.source).toBe('fallback');
+    await resolved.track(() => chatResponse(), { input: 'hi' });
+    expect(events(client)).toEqual([]);
+  });
+
   it('keeps the code instruction string when the served variation has no system text to give it', async () => {
     const onlyTurns = variation('candidate', {
       instructions: undefined,

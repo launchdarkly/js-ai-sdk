@@ -357,6 +357,22 @@ describe('tracking the app runs', () => {
     }
   });
 
+  it('keeps the code instructions, tracked under the served variation, when it defines neither instructions nor messages', async () => {
+    await serve(variation('candidate', { instructions: undefined }));
+    const copy = await resolveOpenAIAgent(codeAgent(), ARGS);
+    expect(copy.instructions).toBe(CODE_PROMPT);
+    expect(copy.model).not.toBe('gpt-4o');
+    script.push(() => text('answer'));
+    await run(copy, 'hi');
+    expect(events(client)[0][1]).toMatchObject({ variationKey: 'candidate' });
+  });
+
+  it('runs the code agent untracked on a variation with no prompt that is invalid for another reason', async () => {
+    await serve(variation('candidate', { instructions: undefined, model: 'not-an-object' }));
+    const agent = codeAgent();
+    expect(await resolveOpenAIAgent(agent, ARGS)).toBe(agent);
+  });
+
   it('makes a handoff away and back two runs', async () => {
     await serve(variation('code'));
     const copy = await resolveOpenAIAgent(codeAgent(), ARGS);

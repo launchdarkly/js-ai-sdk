@@ -261,6 +261,20 @@ describe('resolveClaudeAgentOptions: what each served condition returns', () => 
     expect(unselecting.hooks?.PreToolUse).toHaveLength(1);
   });
 
+  it('keeps the code system prompt on a served variation that defines neither instructions nor messages', async () => {
+    await serve(variation('candidate', { instructions: undefined }));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    expect(copy.systemPrompt).toBe(CODE_PROMPT);
+    expect(copy.model).toBe('claude-sonnet-4-5');
+    expect(copy.hooks?.Stop).toHaveLength(2);
+  });
+
+  it('returns the code options, untracked, on a variation with no prompt that is invalid for another reason', async () => {
+    await serve(variation('candidate', { instructions: undefined, model: 'not-an-object' }));
+    const options = codeOptions();
+    expect(await resolveClaudeAgentOptions(options, ARGS)).toBe(options);
+  });
+
   it('returns the code options, untracked, for a provider the Claude Agent SDK cannot reach, and warns once', async () => {
     await serve(variation('candidate', { provider: { name: 'OpenAI' } }));
     const options = codeOptions();

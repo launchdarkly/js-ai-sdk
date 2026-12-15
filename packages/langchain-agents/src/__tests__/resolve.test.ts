@@ -169,6 +169,21 @@ describe('resolveLangChainPrompt: what each served condition returns', () => {
     expect(resolved).toMatchObject({ prompt: CODE_PROMPT, source: 'variation', variationKey: 'candidate' });
   });
 
+  it('keeps the code prompt, tracked under the served variation, when it defines neither instructions nor messages', async () => {
+    await serve(variation('candidate', { instructions: undefined }));
+    const model = new ScriptedModel([reply('done')]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    expect(resolved).toMatchObject({ prompt: CODE_PROMPT, source: 'variation', variationKey: 'candidate' });
+    await runAgent(resolved, model);
+    expect(events(client)[0][1]).toMatchObject({ variationKey: 'candidate' });
+  });
+
+  it('falls back, untracked, on a variation with no prompt that is invalid for another reason', async () => {
+    await serve(variation('candidate', { instructions: undefined, model: 'not-an-object' }));
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, ARGS);
+    expect(resolved.source).toBe('fallback');
+  });
+
   it("gives a shadow the conversation the app passes, never the served variation's template turns", async () => {
     const templated = variation('candidate', {
       instructions: undefined,

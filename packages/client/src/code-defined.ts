@@ -183,10 +183,30 @@ async function evaluate(key: string, context: LDContext): Promise<Evaluation> {
   const { shadowConfiguration, ...variation } = raw;
   if (asRecord(variation._ldMeta)?.enabled !== true) return { kind: 'off', detail: 'the AI Config is turned off' };
   try {
-    return { kind: 'served', served: { ...parseVariation(key, variation), shadowConfiguration, reason } };
+    return { kind: 'served', served: { ...parseServed(key, variation), shadowConfiguration, reason } };
   } catch (err) {
     return { kind: 'invalid', detail: err instanceof Error ? err.message : String(err) };
   }
+}
+
+/** Whether a variation defines no prompt: no instructions, and no messages or an empty list. */
+const definesNoPrompt = (variation: Record<string, unknown>): boolean =>
+  variation.instructions == null &&
+  (variation.messages == null || (Array.isArray(variation.messages) && variation.messages.length === 0));
+
+/**
+ * Parses the served variation. One that defines neither instructions nor messages (a
+ * classifiers-only variation, for example) is valid for a code-defined run: the code's prompt runs,
+ * tracked under that variation. The schema `config()` shares requires one of the two, so such a
+ * variation is checked against everything else with empty instructions lent, which are then taken
+ * back. A variation invalid for any other reason still throws.
+ */
+function parseServed(key: string, variation: Record<string, unknown>): ReturnType<typeof parseVariation> {
+  if (!definesNoPrompt(variation)) return parseVariation(key, variation);
+  const { messages: _messages, ...rest } = variation;
+  const parsed = parseVariation(key, { ...rest, instructions: '' });
+  const { instructions: _lent, messages: _none, ...config } = parsed.config;
+  return { ...parsed, config: config as typeof parsed.config, value: variation };
 }
 
 const FALLBACK_LOG: Record<Exclude<Evaluation['kind'], 'served'>, LogLevel> = {
