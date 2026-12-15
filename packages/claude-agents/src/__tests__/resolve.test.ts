@@ -611,6 +611,15 @@ describe('tracking a run', () => {
     expect(judgeCalls).toEqual(['judge']);
     expect(tasks).toHaveLength(1);
     expect(tasks[0]).toMatchObject({ userInput: 'hi', shadowRequestId: 's1' });
+
+    // A failed run starts no judge and hands back no shadow.
+    judgeCalls.length = 0;
+    tasks.length = 0;
+    await oneToolRun(copy, 'StopFailure');
+    await new Promise((r) => setTimeout(r, 20));
+    await waitForCodeRunsForTesting();
+    expect(judgeCalls).toEqual([]);
+    expect(tasks).toEqual([]);
   });
 });
 

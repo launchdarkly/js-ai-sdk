@@ -17,6 +17,7 @@ import {
   Runner,
   run,
   setDefaultModelProvider,
+  setTraceProcessors,
   setTracingDisabled,
   tool,
   Usage,
@@ -508,6 +509,144 @@ describe('judges and shadows', () => {
     await waitForCodeRunsForTesting();
     expect(tasks).toHaveLength(1);
     expect(tasks[0]).toMatchObject({ actualOutput: 'answer', userInput: 'hi' });
+  });
+
+  describe('after a handoff away, while Runner.run goes on with another agent', () => {
+    /**
+     * The copy hands off to an agent whose model takes 50 ms. The copy's run ends at the handoff,
+     * with no output to judge, so its sampled shadow is what would start too early.
+     */
+    const handOffToSlowAgent = async (runner: Runner) => {
+      const order: string[] = [];
+      const shadowed = {
+        ...variation('code', { judgeConfiguration: { judges: [{ key: 'judge', samplingRate: 1 }] } }),
+        shadowConfiguration: {
+          shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+          variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+        },
+      };
+      const judge = handlerFor('JudgeProvider', 'messages', '{"score":1,"reasoning":"ok"}', () => order.push('judge'));
+      const shadow = handlerFor('ShadowProvider', 'agent', 'shadow', () => order.push('shadow'));
+      await serve(shadowed, { judge: judgeVariation });
+      const copy = await resolveOpenAIAgent(codeAgent(), { ...ARGS, handlers: [judge, shadow] });
+      const other = new Agent({ name: 'other', instructions: 'Other.', model: 'gpt-4o' });
+      copy.handoffs = [handoff(other)];
+      script.push(
+        () => call('transfer_to_other', '{}'),
+        async () => {
+          await new Promise((r) => setTimeout(r, 50));
+          order.push('other answered');
+          return text('from other');
+        },
+      );
+      const result = await runner.run(copy, 'hi');
+      order.push('returned');
+      const returnedAt = Date.now();
+      let startedAt = 0;
+      while (!order.includes('shadow') && Date.now() - returnedAt < 1000) {
+        await new Promise((r) => setTimeout(r, 1));
+      }
+      startedAt = Date.now();
+      await waitForCodeRunsForTesting();
+      return { order, result, waitedMs: startedAt - returnedAt };
+    };
+
+    const expectStartedOnceAfterReturn = ({
+      order,
+      result,
+      waitedMs,
+    }: Awaited<ReturnType<typeof handOffToSlowAgent>>) => {
+      expect(result.finalOutput).toBe('from other');
+      expect(order).toEqual(['other answered', 'returned', 'shadow']);
+      expect(waitedMs).toBeLessThan(40);
+      expect(names(client).filter((n) => n === '$ld:ai:generation:success')).toHaveLength(1);
+    };
+
+    it('starts the shadows only once Runner.run has returned, with tracing disabled', async () => {
+      expectStartedOnceAfterReturn(await handOffToSlowAgent(new Runner()));
+    });
+
+    it('starts the shadows only once Runner.run has returned, with tracing enabled', async () => {
+      setTraceProcessors([]);
+      setTracingDisabled(false);
+      try {
+        expectStartedOnceAfterReturn(await handOffToSlowAgent(new Runner()));
+        await shutdown();
+        expectStartedOnceAfterReturn(await handOffToSlowAgent(new Runner({ tracingDisabled: true })));
+      } finally {
+        setTracingDisabled(true);
+      }
+    });
+
+    it('starts the judges of a copy handed back to only once Runner.run has returned', async () => {
+      const order: string[] = [];
+      const judge = handlerFor('JudgeProvider', 'messages', '{"score":1,"reasoning":"ok"}', () => order.push('judge'));
+      await serve(withJudge, { judge: judgeVariation });
+      const copy = await resolveOpenAIAgent(codeAgent(), { ...ARGS, handlers: [judge] });
+      const other = new Agent({ name: 'other', instructions: 'Other.', model: 'gpt-4o', handoffs: [copy] });
+      copy.handoffs = [handoff(other)];
+      script.push(
+        () => call('transfer_to_other', '{}'),
+        async () => {
+          await new Promise((r) => setTimeout(r, 50));
+          return call('transfer_to_code_agent', '{}');
+        },
+        () => text('back'),
+      );
+      const result = await run(copy, 'hi');
+      order.push('returned');
+      await waitForCodeRunsForTesting();
+      expect(result.finalOutput).toBe('back');
+      expect(order).toEqual(['returned', 'judge']);
+    });
+  });
+
+  it.each([
+    [
+      'a model error',
+      (copy: Agent) => {
+        script.push(() => {
+          throw new Error('model down');
+        });
+        return run(copy, 'hi');
+      },
+    ],
+    [
+      'max turns',
+      (copy: Agent) => {
+        script.push(() => call('lookup', '{"q":"x"}'));
+        return run(copy, 'hi', { maxTurns: 1 });
+      },
+    ],
+    [
+      'an input guardrail tripwire',
+      (copy: Agent) => {
+        script.push(async () => {
+          await new Promise((r) => setTimeout(r, 5));
+          return text('answer');
+        });
+        const block = { name: 'block', execute: async () => ({ tripwireTriggered: true, outputInfo: {} }) };
+        return new Runner({ inputGuardrails: [block] }).run(copy, 'hi');
+      },
+    ],
+  ] as const)('starts no judge and no shadow for a run that fails by %s', async (_, fail) => {
+    const calls: string[] = [];
+    const judged = {
+      ...withJudge,
+      shadowConfiguration: {
+        shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+        variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+      },
+    };
+    const judge = handlerFor('JudgeProvider', 'messages', '{"score":1,"reasoning":"ok"}', () => calls.push('judge'));
+    const shadow = handlerFor('ShadowProvider', 'agent', 'shadow', () => calls.push('shadow'));
+    await serve(judged, { judge: judgeVariation });
+    const copy = await resolveOpenAIAgent(codeAgent(), { ...ARGS, handlers: [judge, shadow] });
+    await expect(fail(copy as Agent)).rejects.toThrow();
+    await new Promise((r) => setTimeout(r, 50));
+    await waitForCodeRunsForTesting();
+    expect(calls).toEqual([]);
+    expect(names(client)).toContain('$ld:ai:generation:error');
   });
 
   it('runs a sampled shadow once after the run, none for a failed run, and hands one back with skipShadows', async () => {

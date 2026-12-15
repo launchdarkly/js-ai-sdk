@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   failureErrorType,
   type Message,
@@ -19,6 +20,7 @@ import {
   type Model,
   type ModelProvider,
   type RunContext,
+  Runner,
   type Tool,
 } from '@openai/agents';
 import { type Context, context, type Span, SpanStatusCode } from '@opentelemetry/api';
@@ -287,6 +289,64 @@ function runErrorFromSpan(entry: RunEntry, text: string): { error: unknown; type
   return { error, type: entry.noted ?? (model ? failureErrorType(model.error) : 'Error'), cancelled: false };
 }
 
+type HeldRun = { holdAfterSuccess(): void; releaseAfterSuccess(): void };
+
+/** The runs of one `Runner.run` call whose judges and shadows wait for it to return. */
+const runnerCalls = new AsyncLocalStorage<{ held: Set<HeldRun> }>();
+let runnerWatched = false;
+
+/**
+ * Wraps `Runner.prototype.run` once, process-wide, so a copy's judges and shadows start only once
+ * the `Runner.run` call its run belongs to has returned to the app: resolved, rejected, or, for a
+ * streamed run, once its stream has completed. The top-level `run()` goes through the default
+ * Runner, so it is covered too, with tracing enabled or disabled. A handoff away from the copy ends
+ * the copy's run while the Runner goes on with another agent, so the run's own end is too early.
+ * Each call gets its own scope, so a nested `Runner.run` (an agent used as a tool) releases its own.
+ */
+function watchRunnerCalls(): void {
+  if (runnerWatched) return;
+  runnerWatched = true;
+  const proto = Runner.prototype as unknown as { run: (...args: unknown[]) => Promise<unknown> };
+  const original = proto.run;
+  proto.run = function (this: unknown, ...args: unknown[]) {
+    const scope = { held: new Set<HeldRun>() };
+    const release = () => {
+      for (const run of scope.held) run.releaseAfterSuccess();
+      scope.held.clear();
+    };
+    let pending: Promise<unknown>;
+    try {
+      pending = Promise.resolve(runnerCalls.run(scope, () => original.apply(this, args)));
+    } catch (err) {
+      release();
+      throw err;
+    }
+    return pending.then(
+      (result) => {
+        const completed = (result as { completed?: unknown } | undefined)?.completed;
+        if (completed && typeof (completed as Promise<void>).then === 'function') {
+          (completed as Promise<void>).then(release, release);
+        } else {
+          release();
+        }
+        return result;
+      },
+      (err) => {
+        release();
+        throw err;
+      },
+    );
+  };
+}
+
+/** Holds `run`'s judges and shadows until the `Runner.run` call it runs in returns. */
+function holdUntilRunnerReturns(run: HeldRun): void {
+  const scope = runnerCalls.getStore();
+  if (!scope) return;
+  run.holdAfterSuccess();
+  scope.held.add(run);
+}
+
 /**
  * Tracks each run of `copy`. A run is one entry into the copy, from `agent_start` to `agent_end`
  * or a handoff away. Per-run state is keyed on the framework's run context, so concurrent runs of
@@ -299,6 +359,7 @@ function runErrorFromSpan(entry: RunEntry, text: string): { error: unknown; type
  * enabled.
  */
 function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: ModelProvider | undefined): void {
+  watchRunnerCalls();
   const runs = new Map<RunContext<unknown>, RunEntry>();
   const captureContent = resolution.captureContent;
 
@@ -477,6 +538,8 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
         entry.toolSpans.clear();
       });
       runs.set(runContext, entry);
+      // The judges and shadows start once Runner.run returns, not at the run's own end.
+      holdUntilRunnerReturns(run);
       // The Runner makes the copy's agent span current before it fires agent_start.
       const span = currentAgentsSpan() as { spanData?: { type?: unknown; name?: unknown } } | undefined;
       if (span?.spanData?.type === 'agent' && span.spanData.name === copy.name) hookAgentsSpan(runContext, entry, span);

@@ -349,6 +349,15 @@ describe('tracking a run through the callbacks', () => {
     order.push('returned');
     await waitForCodeRunsForTesting();
     expect(order).toEqual(['returned', 'judge']);
+
+    // A failed run starts none.
+    order.length = 0;
+    const failing = new ScriptedModel([new Error('model down')]);
+    const again = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: failing as never, handlers: [judge] });
+    await expect(runAgent(again, failing)).rejects.toThrow('model down');
+    await new Promise((r) => setTimeout(r, 20));
+    await waitForCodeRunsForTesting();
+    expect(order).toEqual([]);
   });
 });
 

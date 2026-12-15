@@ -259,6 +259,14 @@ export type CodeRun = {
    */
   succeed(output: unknown, options?: { outputKnown?: boolean }): void;
   /**
+   * Holds the run's judges and shadows until {@link releaseAfterSuccess}, for a framework whose run
+   * can end before its runner returns to the app (an OpenAI Agents handoff away from the copy). The
+   * hold is bounded by `runTimeoutSeconds`. Call it before {@link succeed}.
+   */
+  holdAfterSuccess(): void;
+  /** Lets the held judges and shadows start: the framework's runner is returning to the app. */
+  releaseAfterSuccess(): void;
+  /**
    * Ends the run as a failure, at once. `error.type` on the root is `type` when given, `cancelled`
    * with `cancelled: true`, and otherwise the error's class name (see `failureErrorType`).
    */
@@ -539,6 +547,8 @@ function startRun(
   const startedAt = Date.now();
   let lastSignalAt = startedAt;
   let ended = false;
+  // Set by holdAfterSuccess: the judges and shadows wait for releaseAfterSuccess.
+  let afterRun: { promise: Promise<void>; release: () => void } | undefined;
   let input: { userInput?: string; history?: Message[] } = { userInput: start.userInput, history: start.history };
   const usage: SpanUsage = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
   const recorder = new TrajectoryRecorder();
@@ -714,6 +724,19 @@ function startRun(
     const caller = otelContext.active();
     hold(
       (async () => {
+        // A framework whose runner goes on after the run's end holds them until the runner returns,
+        // for at most runTimeoutSeconds.
+        if (afterRun) {
+          let bound: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            afterRun.promise,
+            new Promise<void>((resolve) => {
+              bound = setTimeout(resolve, timeoutMs);
+              (bound as { unref?: () => void }).unref?.();
+            }),
+          ]);
+          clearTimeout(bound);
+        }
         // A macrotask later, so the framework hands the app its result before any judge or shadow starts.
         await new Promise((resolve) => setTimeout(resolve, 0));
         await runJudgesStep();
@@ -761,6 +784,17 @@ function startRun(
     },
     onUnfinished(cleanup) {
       cleanups.push(cleanup);
+    },
+    holdAfterSuccess() {
+      if (afterRun) return;
+      let release: () => void = () => {};
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      afterRun = { promise, release };
+    },
+    releaseAfterSuccess() {
+      afterRun?.release();
     },
     succeed(output, { outputKnown = true } = {}) {
       if (!finish()) return;
