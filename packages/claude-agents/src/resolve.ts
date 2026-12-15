@@ -147,13 +147,17 @@ function toolSelection(
   const ambiguous = new Set(
     [...qualifiedByShort].filter(([, qualified]) => qualified.length > 1).map(([short]) => short),
   );
+  // With one MCP server at most, no other server can define the same short name.
+  const oneServer = Object.keys(options.mcpServers ?? {}).length <= 1;
   const selected = (name: string) => {
     if (names.has(name)) return true;
     // An MCP tool the code did not list (one of an in-process server's tools, say) matches its
-    // short key, unless that short name is ambiguous among the code's servers.
+    // short key only when that cannot be ambiguous: the code has one MCP server, and lists no
+    // tool of that short name on another. With more servers, the SDK cannot see their tool lists,
+    // so an unlisted tool matches only its qualified key.
     if (!name.startsWith('mcp__') || codeNames.includes(name)) return false;
     const short = toolKey(name);
-    return keys.includes(short) && !ambiguous.has(short);
+    return oneServer && keys.includes(short) && !ambiguous.has(short);
   };
   return { selected, unselected: codeNames.filter((name) => !selected(name)), names };
 }

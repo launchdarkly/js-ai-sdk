@@ -869,10 +869,22 @@ describe('mapVariationOntoOptions', () => {
       expect(denied?.('mcp__a__search')).toBe(true);
     });
 
-    it('matches an unlisted tool of an MCP server by its short key at call time', () => {
-      const denied = unselectedToolCalls({ allowedTools: ['Read'] }, selecting('lookup'));
+    it('matches an unlisted tool of the one MCP server by its short key at call time', () => {
+      const server = { tools: { type: 'stdio' as const, command: 'x' } };
+      const denied = unselectedToolCalls({ allowedTools: ['Read'], mcpServers: server }, selecting('lookup'));
       expect(denied?.('mcp__tools__lookup')).toBe(false);
       expect(denied?.('mcp__tools__write')).toBe(true);
+    });
+
+    it('matches an unlisted MCP tool only by its qualified key when the code has more than one server', () => {
+      const servers = { a: { type: 'stdio' as const, command: 'x' }, b: { type: 'stdio' as const, command: 'y' } };
+      // Either server could define `search` without listing it, so the short key matches neither.
+      const short = unselectedToolCalls({ mcpServers: servers }, selecting('search'));
+      expect(short?.('mcp__a__search')).toBe(true);
+      expect(short?.('mcp__b__search')).toBe(true);
+      const qualified = unselectedToolCalls({ mcpServers: servers }, selecting('mcp__b__search'));
+      expect(qualified?.('mcp__b__search')).toBe(false);
+      expect(qualified?.('mcp__a__search')).toBe(true);
     });
 
     it('logs an ambiguous short key once per variation key through the resolved copy', async () => {

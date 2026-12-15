@@ -113,14 +113,23 @@ type CodeDefinedState = {
   background: Set<Promise<unknown>>;
   /** Bumped by `shutdown()`, so judges and shadows still waiting to start never start after it. */
   shutdownGeneration: number;
+  /** Releases the judges and shadows held until a framework's runner returns, for `beforeExit`. */
+  held: Set<() => void>;
 };
 const STATE_KEY = Symbol.for('@launchdarkly/ai-server:code-defined');
 function shared(): CodeDefinedState {
   // biome-ignore lint/suspicious/noExplicitAny: symbol-keyed property on globalThis has no typed accessor
   const g = globalThis as any;
-  g[STATE_KEY] ??= { logged: new Set(), openRuns: new Set(), background: new Set(), shutdownGeneration: 0 };
-  // A copy loaded before the generation existed left the slot without it.
+  g[STATE_KEY] ??= {
+    logged: new Set(),
+    openRuns: new Set(),
+    background: new Set(),
+    shutdownGeneration: 0,
+    held: new Set(),
+  };
+  // A copy loaded before these existed left the slot without them.
   g[STATE_KEY].shutdownGeneration ??= 0;
+  g[STATE_KEY].held ??= new Set();
   return g[STATE_KEY];
 }
 
@@ -358,6 +367,7 @@ const { openRuns, background } = processState;
 // Returns the runs' ends, which shutdown() awaits before it flushes the client.
 registerShutdownHook('Code-defined runs', () => {
   processState.shutdownGeneration++;
+  processState.held.clear();
   background.clear();
   const ends = [...openRuns].map((run) => run.unfinished());
   return Promise.allSettled(ends).then(() => undefined);
@@ -378,6 +388,9 @@ function watchProcessExit(): void {
   slot[key] = true;
   const onBeforeExit = () => {
     slot[key] = false;
+    // Nothing is left running, so a framework's runner has returned: held judges and shadows start
+    // now, and their work keeps the process alive until it is done.
+    for (const release of [...processState.held]) release();
     if (openRuns.size === 0) return;
     // The pending ends keep the event loop alive until they settle; then the client is flushed.
     void Promise.allSettled([...openRuns].map((run) => run.unfinished())).then(() => {
@@ -769,6 +782,7 @@ function startRun(
             }),
           ]);
           clearTimeout(bound);
+          afterRun.release();
         }
         // A macrotask later, so the framework hands the app its result before any judge or shadow starts.
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -824,10 +838,15 @@ function startRun(
     },
     holdAfterSuccess() {
       if (afterRun) return;
-      let release: () => void = () => {};
+      let resolveHold: () => void = () => {};
       const promise = new Promise<void>((resolve) => {
-        release = resolve;
+        resolveHold = resolve;
       });
+      const release = () => {
+        processState.held.delete(release);
+        resolveHold();
+      };
+      processState.held.add(release);
       afterRun = { promise, release };
     },
     releaseAfterSuccess() {

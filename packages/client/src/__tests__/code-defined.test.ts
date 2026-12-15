@@ -984,6 +984,33 @@ describe('the end-of-run fallback', () => {
     expect(first.attributes['gen_ai.usage.input_tokens']).toBe(7);
   });
 
+  it('starts held judges and shadows when the process is about to exit, before the run timeout', async () => {
+    const order: string[] = [];
+    const shadow = recordingHandler('ShadowProvider', 'messages', 'shadow', () => order.push('shadow'));
+    const served = {
+      ...variation('code'),
+      shadowConfiguration: {
+        shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+        variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+      },
+    };
+    await initClient(makeClient({ 'prompt-key': served }));
+    const resolution = await resolveCodeDefinedInternal({
+      options: { ...ARGS, handlers: [shadow] },
+      tracerName: 'test',
+      providerName: () => 'openai',
+    });
+    const run = resolution.startRun({ userInput: 'hi' });
+    run.holdAfterSuccess();
+    run.succeed('answer');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).toEqual([]);
+    process.emit('beforeExit', 0);
+    await waitForCodeRunsForTesting();
+    while (!order.includes('shadow')) await new Promise((r) => setTimeout(r, 1));
+    expect(order).toEqual(['shadow']);
+  });
+
   it('ends open runs and flushes when the process is about to exit', async () => {
     const { client, resolution } = await start();
     resolution.startRun();
