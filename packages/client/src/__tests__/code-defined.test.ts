@@ -492,6 +492,34 @@ describe('judges on a tracked run', () => {
     expect(tasks[0]).toMatchObject({ configKey: 'judge', actualOutput: 'answer', userInput: 'hi' });
   });
 
+  it('starts no held judge or shadow after shutdown(), even when the hold is released later', async () => {
+    const order: string[] = [];
+    const judge = recordingHandler('OpenAI', 'messages', '{"score": 0.9, "reasoning": "fine"}', () =>
+      order.push('judge'),
+    );
+    const shadow = recordingHandler('ShadowProvider', 'messages', 'shadow', () => order.push('shadow'));
+    const served = {
+      ...withJudge('code'),
+      shadowConfiguration: {
+        shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+        variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+      },
+    };
+    await initClient(makeClient({ 'prompt-key': served, judge: judgeVariation() }));
+    const resolution = await resolveCodeDefinedInternal({
+      options: { ...ARGS, handlers: [judge, shadow] },
+      tracerName: 'test',
+      providerName: () => 'openai',
+    });
+    const run = resolution.startRun({ userInput: 'hi' });
+    run.holdAfterSuccess();
+    run.succeed('answer');
+    await shutdown();
+    run.releaseAfterSuccess();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).toEqual([]);
+  });
+
   it('runs no judge for a failed run, or a response shape it cannot read', async () => {
     const judge = recordingHandler('OpenAI', 'messages', '{"score": 1, "reasoning": "x"}');
     const calls = vi.fn();

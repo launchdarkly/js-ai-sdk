@@ -327,7 +327,11 @@ type RunState = { unfinished(): Promise<void> };
 const { openRuns, background } = shared();
 
 // Returns the runs' ends, which shutdown() awaits before it flushes the client.
+/** Bumped by `shutdown()`, so judges and shadows still waiting to start never start after it. */
+let shutdownGeneration = 0;
+
 registerShutdownHook('Code-defined runs', () => {
+  shutdownGeneration++;
   background.clear();
   const ends = [...openRuns].map((run) => run.unfinished());
   return Promise.allSettled(ends).then(() => undefined);
@@ -722,6 +726,7 @@ function startRun(
     };
     // Shadows wait for the run's judges, as for config(), and run in the caller's trace.
     const caller = otelContext.active();
+    const generation = shutdownGeneration;
     hold(
       (async () => {
         // A framework whose runner goes on after the run's end holds them until the runner returns,
@@ -739,6 +744,8 @@ function startRun(
         }
         // A macrotask later, so the framework hands the app its result before any judge or shadow starts.
         await new Promise((resolve) => setTimeout(resolve, 0));
+        // shutdown() came first: the client they would report to is closed.
+        if (generation !== shutdownGeneration) return;
         await runJudgesStep();
         otelContext.with(caller, runShadowsStep);
       })(),
