@@ -520,6 +520,63 @@ describe('judges on a tracked run', () => {
     expect(order).toEqual([]);
   });
 
+  it('starts no shadow after a shutdown() that lands while the judges run', async () => {
+    const order: string[] = [];
+    let releaseJudge: () => void = () => {};
+    const judge = (async () => {
+      order.push('judge');
+      await new Promise<void>((resolve) => {
+        releaseJudge = resolve;
+      });
+      return { output: '{"score": 0.9, "reasoning": "fine"}', usage: { input_tokens: 1, output_tokens: 1 } };
+    }) as unknown as ProviderHandler;
+    judge.providesFor = ['OpenAI', 'messages'];
+    const shadow = recordingHandler('ShadowProvider', 'messages', 'shadow', () => order.push('shadow'));
+    const served = {
+      ...withJudge('code'),
+      shadowConfiguration: {
+        shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+        variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+      },
+    };
+    await initClient(makeClient({ 'prompt-key': served, judge: judgeVariation() }));
+    const resolved = await resolvePrompt(CODE_PROMPT, { ...ARGS, handlers: [judge, shadow] });
+    await resolved.track(() => chatResponse(), { input: 'hi' });
+    while (!order.includes('judge')) await new Promise((r) => setTimeout(r, 1));
+    await shutdown();
+    releaseJudge();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).toEqual(['judge']);
+  });
+
+  it('starts no held shadow of another copy of the package after shutdown()', async () => {
+    const order: string[] = [];
+    const shadow = recordingHandler('ShadowProvider', 'messages', 'shadow', () => order.push('shadow'));
+    const served = {
+      ...variation('code'),
+      shadowConfiguration: {
+        shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+        variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+      },
+    };
+    await initClient(makeClient({ 'prompt-key': served }));
+    const resolution = await resolveCodeDefinedInternal({
+      options: { ...ARGS, handlers: [shadow] },
+      tracerName: 'test',
+      providerName: () => 'openai',
+    });
+    const run = resolution.startRun({ userInput: 'hi' });
+    run.holdAfterSuccess();
+    run.succeed('answer');
+    // A second copy registers the shutdown hook last, so its hook is the one shutdown() runs.
+    vi.resetModules();
+    await import('../code-defined.js');
+    await shutdown();
+    run.releaseAfterSuccess();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).toEqual([]);
+  });
+
   it('runs no judge for a failed run, or a response shape it cannot read', async () => {
     const judge = recordingHandler('OpenAI', 'messages', '{"score": 1, "reasoning": "x"}');
     const calls = vi.fn();

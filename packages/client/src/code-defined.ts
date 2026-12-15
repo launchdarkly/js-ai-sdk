@@ -111,12 +111,16 @@ type CodeDefinedState = {
   logged: Set<string>;
   openRuns: Set<{ unfinished(): Promise<void> }>;
   background: Set<Promise<unknown>>;
+  /** Bumped by `shutdown()`, so judges and shadows still waiting to start never start after it. */
+  shutdownGeneration: number;
 };
 const STATE_KEY = Symbol.for('@launchdarkly/ai-server:code-defined');
 function shared(): CodeDefinedState {
   // biome-ignore lint/suspicious/noExplicitAny: symbol-keyed property on globalThis has no typed accessor
   const g = globalThis as any;
-  g[STATE_KEY] ??= { logged: new Set(), openRuns: new Set(), background: new Set() };
+  g[STATE_KEY] ??= { logged: new Set(), openRuns: new Set(), background: new Set(), shutdownGeneration: 0 };
+  // A copy loaded before the generation existed left the slot without it.
+  g[STATE_KEY].shutdownGeneration ??= 0;
   return g[STATE_KEY];
 }
 
@@ -324,14 +328,12 @@ export const UNFINISHED_CLEANUP_MS = 2000;
 type RunState = { unfinished(): Promise<void> };
 
 /** Runs that have started and not ended, for `shutdown()`, and background judges and shadows, held until they settle. */
-const { openRuns, background } = shared();
+const processState = shared();
+const { openRuns, background } = processState;
 
 // Returns the runs' ends, which shutdown() awaits before it flushes the client.
-/** Bumped by `shutdown()`, so judges and shadows still waiting to start never start after it. */
-let shutdownGeneration = 0;
-
 registerShutdownHook('Code-defined runs', () => {
-  shutdownGeneration++;
+  processState.shutdownGeneration++;
   background.clear();
   const ends = [...openRuns].map((run) => run.unfinished());
   return Promise.allSettled(ends).then(() => undefined);
@@ -726,7 +728,7 @@ function startRun(
     };
     // Shadows wait for the run's judges, as for config(), and run in the caller's trace.
     const caller = otelContext.active();
-    const generation = shutdownGeneration;
+    const generation = processState.shutdownGeneration;
     hold(
       (async () => {
         // A framework whose runner goes on after the run's end holds them until the runner returns,
@@ -745,8 +747,10 @@ function startRun(
         // A macrotask later, so the framework hands the app its result before any judge or shadow starts.
         await new Promise((resolve) => setTimeout(resolve, 0));
         // shutdown() came first: the client they would report to is closed.
-        if (generation !== shutdownGeneration) return;
+        if (generation !== processState.shutdownGeneration) return;
         await runJudgesStep();
+        // Checked again: a shutdown() while the judges ran stops the shadows too.
+        if (generation !== processState.shutdownGeneration) return;
         otelContext.with(caller, runShadowsStep);
       })(),
     );
