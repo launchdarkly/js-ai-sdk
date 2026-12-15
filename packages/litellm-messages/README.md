@@ -36,7 +36,7 @@ const result = await config({
 }).invoke('Hello', { kind: 'user', key: 'user-123' });
 ```
 
-Like `config()`, `litellmMessages` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It has only this package's handler, which serves any provider in messages mode, so a shadow in agent mode is skipped. To run those shadows too, call `config()` with a handler for each.
+Like `config()`, `litellmMessages` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It brings only this package's handler, which serves any provider in messages mode, so a shadow in agent mode runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
 
 The handler advertises `['*', 'messages']`, supports tools, structured output,
 multimodal history, streaming, and `captureContent` (unset follows the `configure()`
