@@ -189,9 +189,10 @@ describe('resolveClaudeAgentOptions: what each served condition returns', () => 
     expect(copy.allowedTools).toEqual(['mcp__tools__lookup']);
     // allowedTools only pre-approves: the unselected code tools are removed from the model's context.
     expect(copy.disallowedTools).toEqual(['mcp__tools__write', 'Read']);
-    // The code left `tools` unset, so Claude Code would offer its default built-ins: the built-ins
-    // offered become the selected ones, none here. The code's MCP servers are kept.
-    expect(copy.tools).toEqual([]);
+    // The code left `tools` unset, so Claude Code would offer its default built-ins: `tools` becomes
+    // the selected keys, which Claude Code reads as built-in names and ignores otherwise. The code's
+    // MCP servers are kept.
+    expect(copy.tools).toEqual(['lookup']);
   });
 
   it('denies calls to the tools the variation does not select, after the code PreToolUse hooks run', async () => {
@@ -418,6 +419,32 @@ describe('tracking a run', () => {
     expect(spans().filter((s) => s.name.startsWith('chat '))).toHaveLength(2);
     const failedTool = spans().find((s) => s.name === 'execute_tool Read' && s.status.code === 2);
     expect(failedTool?.attributes['error.type']).toBe('tool_error');
+  });
+
+  it("ends a run at maxTurns when the last allowed turn's call is denied, with no follow-up hook", async () => {
+    await serve(
+      variation('candidate', {
+        tools: { lookup: { name: 'lookup', type: 'function', parameters: { type: 'object', properties: {} } } },
+      }),
+    );
+    const copy = await resolveClaudeAgentOptions(
+      { ...codeOptions(), maxTurns: 1 },
+      { ...ARGS, runTimeoutSeconds: 600 },
+    );
+    writeFileSync(transcript, '');
+    await fire(copy, 'UserPromptSubmit', { prompt: 'hi' });
+    assistant(
+      'm1',
+      'claude-sonnet-4-5',
+      { input_tokens: 10, output_tokens: 2 },
+      [{ type: 'tool_use', id: 't-denied', name: 'Read', input: {} }],
+      '2026-01-01T00:00:01.000Z',
+    );
+    // `Read` is not selected: the copy's hook denies it, and Claude Code sends nothing after.
+    await fire(copy, 'PreToolUse', { tool_name: 'Read', tool_input: {}, tool_use_id: 't-denied' });
+    await new Promise((r) => setTimeout(r, 450));
+    expect(names(client)).toContain('$ld:ai:generation:error');
+    expect(roots()[0].attributes['error.type']).toBe('error_max_turns');
   });
 
   it('waits for a transcript that lags behind the hooks before ending a run at maxTurns', async () => {
@@ -758,7 +785,7 @@ describe('mapVariationOntoOptions', () => {
     const servers = { tools: { type: 'stdio' as const, command: 'x' } };
     for (const tools of [undefined, { type: 'preset' as const, preset: 'claude_code' as const }]) {
       const changes = mapVariationOntoOptions({ allowedTools, tools, mcpServers: servers }, selecting, undefined);
-      expect(changes.tools).toEqual(['Read']);
+      expect(changes.tools).toEqual(['Read', 'lookup']);
       expect(changes.allowedTools).toEqual(['mcp__tools__lookup', 'Read']);
       expect(changes.disallowedTools).toEqual(['Bash']);
       expect(changes).not.toHaveProperty('mcpServers');
@@ -779,9 +806,21 @@ describe('mapVariationOntoOptions', () => {
       selecting,
       undefined,
     );
-    // Every selected default built-in stays; the code's MCP tool comes from its server, not `tools`.
-    expect(changes.tools).toEqual(['Read', 'WebSearch', 'Task']);
+    // Every selected default built-in stays.
+    expect(changes.tools).toEqual(['Read', 'WebSearch', 'Task', 'lookup']);
     expect(changes.disallowedTools).toEqual(['Bash']);
+  });
+
+  it('keeps a selected built-in whose key also names one of the code MCP tools', () => {
+    const changes = mapVariationOntoOptions(
+      { allowedTools: ['mcp__files__Read'] },
+      config({ tools: { Read: { name: 'Read', type: 'function' } } }),
+      undefined,
+    );
+    // `Read` names both the built-in and `mcp__files__Read`: both stay.
+    expect(changes.tools).toEqual(['Read']);
+    expect(changes.allowedTools).toEqual(['mcp__files__Read']);
+    expect(changes).not.toHaveProperty('disallowedTools');
   });
 
   it('adds no disallowedTools when the variation selects every code tool', () => {

@@ -80,17 +80,13 @@ export function mapVariationOntoOptions(
     if (Array.isArray(options.tools)) changes.tools = options.tools.filter(selected);
     else {
       // No list (unset, or a preset): Claude Code would offer its default built-in tools, which the
-      // selection could not otherwise remove. The built-ins offered become the selected ones: those
-      // in `allowedTools`, and every other key the variation selects that names none of the code's
-      // MCP tools, since the code had its built-ins by default. Claude Code ignores a name in
-      // `tools` that is not one of its built-ins. MCP tools come from the code's MCP servers, which
-      // are kept.
-      const mcpKeys = new Set(
-        [...(options.allowedTools ?? []), ...listed].filter((name) => name.startsWith('mcp__')).map(toolKey),
-      );
+      // selection could not otherwise remove. The built-ins offered become the selected ones: every
+      // key the variation selects, since the code had its built-ins by default. A key can name both a
+      // built-in and an MCP tool (`Read` and `mcp__files__Read`), and Claude Code ignores a name in
+      // `tools` that is not one of its built-ins, so none is left out. MCP tools come from the code's
+      // MCP servers, which are kept.
       const fromAllowed = (options.allowedTools ?? []).filter((name) => selected(name) && !name.startsWith('mcp__'));
-      const byName = [...keys].filter((key) => !mcpKeys.has(key));
-      changes.tools = [...new Set([...fromAllowed, ...byName])];
+      changes.tools = [...new Set([...fromAllowed, ...keys])];
     }
     if (unselected.length > 0) {
       const disallowed = options.disallowedTools ?? [];
@@ -489,6 +485,13 @@ function withTrackingHooks(
       hooks: [
         async (input) => {
           if (input.hook_event_name !== 'PreToolUse' || !denied(input.tool_name)) return { continue: true };
+          // Claude Code may send no follow-up hook for a blocked call, so it is finished now: a
+          // denied call on the last allowed turn must not keep the run from ending at maxTurns.
+          const entry = runs.get(input.session_id);
+          if (entry) {
+            entry.settledTools.add(input.tool_use_id);
+            void checkMaxTurns(input.session_id, entry).catch(() => {});
+          }
           return {
             hookSpecificOutput: {
               hookEventName: 'PreToolUse',
