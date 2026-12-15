@@ -723,7 +723,9 @@ describe('createLiteLLMMessagesHandler', () => {
       for await (const _event of iterable) break;
       expect(cancel).toHaveBeenCalledOnce();
       expect(mockRootSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.stream.abandoned', true);
-      expect(mockRootSpan.setStatus).not.toHaveBeenCalledWith(expect.objectContaining({ code: SpanStatusCode.ERROR }));
+      expect(mockRootSpan.setStatus).toHaveBeenCalledWith(expect.objectContaining({ code: SpanStatusCode.ERROR }));
+      expect(mockRootSpan.setAttribute).toHaveBeenCalledWith('error.type', 'cancelled');
+      expect(mockRootSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.run.cancelled', true);
       expect(mockRootSpan.end).toHaveBeenCalledOnce();
     });
 

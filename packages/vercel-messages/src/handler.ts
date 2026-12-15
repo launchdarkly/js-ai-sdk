@@ -7,13 +7,17 @@ import {
   type config,
   configInternal,
   createHandlerInternal,
+  createRunUsage,
+  endSpanOnce,
   isFunctionTool,
   type LDContext,
   type Message,
   type MessageContent,
+  markSpanFailed,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  reportSpentUsage,
   reportUsage,
   setInputContentAttributes,
   setLdSpanAttributes,
@@ -74,6 +78,31 @@ function normalizeUsage(usage: unknown): Usage {
   const input = numberOrZero(raw.inputTokens ?? raw.input_tokens ?? raw.input);
   const output = numberOrZero(raw.outputTokens ?? raw.output_tokens ?? raw.output);
   return { input, output, total: numberOrZero(raw.totalTokens ?? raw.total_tokens) || input + output };
+}
+
+/**
+ * Sums each model step as it ends, so a run that fails or is cancelled after a step completed can
+ * still report what it spent: on its root span, and through `reportSpentUsage` into its token
+ * events. The AI SDK only reports a run total once the whole run succeeds.
+ */
+function trackStepSpend(variables: Record<string, unknown>) {
+  const runUsage = createRunUsage();
+  // Aborts when the caller cancels the run (a shadow's timeout), so the run fails as `cancelled`.
+  const signal = reportSpentUsage(variables, runUsage);
+  return {
+    runUsage,
+    signal,
+    onStepEnd(step: { usage?: unknown }) {
+      // A step that reported no usage adds nothing: zeros would claim it cost nothing.
+      if (step.usage == null) return;
+      const usage = normalizeUsage(step.usage);
+      runUsage.add({ input: usage.input, output: usage.output, cacheRead: 0, cacheCreation: 0 });
+    },
+    /** Writes the spend on a failed or abandoned root, when any step reported it. */
+    writeTo(span: Span) {
+      if (runUsage.reported) setUsageSpanAttributes(span, runUsage.total);
+    },
+  };
 }
 
 function returnedUsage(usage: Usage): Record<string, number> {
@@ -187,9 +216,7 @@ function markToolError(span: Span, error: unknown): void {
 }
 
 function failSpan(span: Span, error: unknown): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   span.end();
 }
 
@@ -311,6 +338,7 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
         setModelIdentityAttributes(rootSpan, servingProvider(configRep), configRep.model.name);
         setLdSpanAttributes(rootSpan, variables);
         let chatSpan: Span | undefined;
+        const spend = trackStepSpend(variables);
         try {
           const system = systemInstructions(configRep, variables);
           const messages = buildMessages(configRep, userInput, variables, history);
@@ -335,6 +363,8 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
             ...(system ? { system } : {}),
             ...(Object.keys(tools).length > 0 ? { tools, stopWhen: stepCountIs(MAX_STEPS) } : {}),
             ...(output ? { output } : {}),
+            onStepEnd: spend.onStepEnd,
+            ...(spend.signal && { abortSignal: spend.signal }),
           });
           const usage = resultUsage(result);
           const resultOutput = output ? JSON.stringify(result.output) : result.text;
@@ -352,6 +382,7 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
           return { output: resultOutput, usage: returnedUsage(usage) };
         } catch (error) {
           if (chatSpan) failSpan(chatSpan, error);
+          spend.writeTo(rootSpan);
           failSpan(rootSpan, error);
           throw error;
         }
@@ -362,6 +393,7 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
       rootSpan.setAttribute('gen_ai.operation.name', 'invoke_agent');
       setModelIdentityAttributes(rootSpan, servingProvider(configRep), configRep.model.name);
       setLdSpanAttributes(rootSpan, variables);
+      const spend = trackStepSpend(variables);
       let chatSpan: Span | undefined;
       let chatEnded = false;
       let rootEnded = false;
@@ -385,6 +417,7 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
           messages,
           ...(system ? { system } : {}),
           ...(Object.keys(tools).length > 0 ? { tools, stopWhen: stepCountIs(MAX_STEPS) } : {}),
+          onStepEnd: spend.onStepEnd,
         });
         iterator = result.textStream[Symbol.asyncIterator]();
         while (true) {
@@ -412,14 +445,19 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
           chatEnded = true;
         }
         if (!rootEnded) {
+          spend.writeTo(rootSpan);
           failSpan(rootSpan, error);
           rootEnded = true;
         }
         throw error;
       } finally {
         if (!completed) await iterator?.return?.();
-        if (chatSpan && !chatEnded) chatSpan.end();
-        if (!rootEnded) rootSpan.end();
+        if (chatSpan && !chatEnded) endSpanOnce(chatSpan, new Set(), true);
+        if (!rootEnded) {
+          // Abandoned: the steps that completed before the stop were billed.
+          spend.writeTo(rootSpan);
+          endSpanOnce(rootSpan, new Set(), true);
+        }
       }
     },
     options.captureContent,

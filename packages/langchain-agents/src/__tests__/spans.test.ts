@@ -234,7 +234,7 @@ describe('langchain-agents span tree against a real tracer', () => {
     expect(chat.parentSpanContext?.spanId).toBe(root()?.spanContext().spanId);
   });
 
-  it('ends every span when the consumer abandons the stream mid-flight', async () => {
+  it('ends every span as cancelled when the consumer abandons the stream mid-flight', async () => {
     const llm = makeLLM();
 
     const gen = createLangChainAgentsHandler(llm).stream?.(baseConfig as never, 'q', {}, {}) as AsyncGenerator<unknown>;
@@ -242,10 +242,11 @@ describe('langchain-agents span tree against a real tracer', () => {
 
     const rootSpan = root();
     expect(rootSpan).toBeDefined();
-    // Marked, not failed: stopping early is a normal consumer action and LaunchDarkly's own metrics
-    // record neither a success nor an error for it.
+    // A cancel is a failure: abandoned spans end ERROR with error.type `cancelled`, even outside config().
     expect(rootSpan?.attributes['launchdarkly.stream.abandoned']).toBe(true);
-    expect(rootSpan?.status.code).toBe(0); // UNSET
+    expect(rootSpan?.status.code).toBe(2); // ERROR
+    expect(rootSpan?.attributes['error.type']).toBe('cancelled');
+    expect(rootSpan?.attributes['launchdarkly.run.cancelled']).toBe(true);
   });
 
   // LangChain does not normalise the finish reason, so the handler reads the provider's own string

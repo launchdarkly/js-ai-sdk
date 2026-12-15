@@ -303,6 +303,7 @@ describe('createVercelAgentsHandler', () => {
         { role: 'assistant', content: 'earlier answer' },
         { role: 'user', content: 'follow up' },
       ],
+      onStepEnd: expect.any(Function),
     });
     expect(JSON.stringify(aiMocks.agentArguments[0].instructions)).not.toContain('Conversation History');
   });
@@ -493,7 +494,10 @@ describe('createVercelAgentsHandler', () => {
     const events = await collect(
       createVercelAgentsHandler().stream?.(baseConfig as any, 'q', {}, {}) as AsyncIterable<any>,
     );
-    expect(aiMocks.stream).toHaveBeenCalledWith({ messages: [{ role: 'user', content: 'q' }] });
+    expect(aiMocks.stream).toHaveBeenCalledWith({
+      messages: [{ role: 'user', content: 'q' }],
+      onStepEnd: expect.any(Function),
+    });
     expect(events).toEqual([
       { type: 'chunk', text: 'agent ' },
       { type: 'chunk', text: 'answer' },

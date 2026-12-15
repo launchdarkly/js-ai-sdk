@@ -13,6 +13,7 @@ import {
   type Message,
   makeGraphTrackData,
   makeNodeTrackData,
+  markSpanFailed,
   type NativeTool,
   type ProviderGraphResponse,
   parseTemplate,
@@ -145,6 +146,20 @@ const trackNode = (
   if (usage.total > 0) getClient().track('$ld:ai:tokens:total', ldContext, trackData, usage.total);
   if (usage.input > 0) getClient().track('$ld:ai:tokens:input', ldContext, trackData, usage.input);
   if (usage.output > 0) getClient().track('$ld:ai:tokens:output', ldContext, trackData, usage.output);
+};
+
+/** A model call that failed or was cancelled: its duration and one `$ld:ai:generation:error`, under the visit's run id. */
+const trackNodeFailure = (
+  node: GraphNode,
+  startTime: number,
+  ldContext: LDContext | undefined,
+  def: GraphDefinition,
+  runId: string,
+) => {
+  if (!ldContext) return;
+  const trackData = makeNodeTrackData(node, def.key, runId);
+  getClient().track('$ld:ai:duration:total', ldContext, trackData, Date.now() - startTime);
+  getClient().track('$ld:ai:generation:error', ldContext, trackData, 1);
 };
 
 const extractUsage = (msg: AIMessage) => {
@@ -331,7 +346,14 @@ export const toLangGraph = (
                   (chatModel as any).bindTools(allTools)
                 : chatModel;
 
-            const result = (await boundModel.invoke(fullMessages)) as AIMessage;
+            let result: AIMessage;
+            try {
+              result = (await boundModel.invoke(fullMessages)) as AIMessage;
+            } catch (err) {
+              // The visit's earlier model calls already sent their tokens; this call reported none.
+              trackNodeFailure(node, nodeStartTime, ldContext, def, routing.runId);
+              throw err;
+            }
             routing.first = result.tool_calls?.find((tc) => tc.name.startsWith('transfer_to_'))?.id;
             routing.handedOff = false;
             routing.callIds = new Set(result.tool_calls?.map((tc) => tc.id));
@@ -413,11 +435,11 @@ export const toLangGraph = (
         span.setStatus({ code: SpanStatusCode.OK });
         return { response: finalOutput, usage: totalUsage };
       } catch (err) {
-        const exception = err instanceof Error ? err : new Error(String(err));
-        span.recordException(exception);
-        span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+        markSpanFailed(span, err);
         if (ldContext) {
-          getClient().track('$ld:ai:graph:invocation_failure', ldContext, makeGraphTrackData(def.key, runId), 1);
+          const graphTrackData = makeGraphTrackData(def.key, runId);
+          getClient().track('$ld:ai:graph:duration:total', ldContext, graphTrackData, Date.now() - startTime);
+          getClient().track('$ld:ai:graph:invocation_failure', ldContext, graphTrackData, 1);
         }
         throw err;
       } finally {

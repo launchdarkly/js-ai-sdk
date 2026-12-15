@@ -142,14 +142,16 @@ describe('bedrock-agents span tree against a real tracer', () => {
     exporter.reset();
   });
 
-  it('ends every span when the consumer abandons the stream mid-flight', async () => {
+  it('ends every span as cancelled when the consumer abandons the stream mid-flight', async () => {
     const gen = createBedrockAgentsHandler().stream?.(baseConfig as never, 'q', {}, {}) as AsyncGenerator<unknown>;
     for await (const _chunk of gen) break;
 
     const rootSpan = root();
     expect(rootSpan).toBeDefined();
     expect(rootSpan?.attributes['launchdarkly.stream.abandoned']).toBe(true);
-    expect(rootSpan?.status.code).toBe(0); // UNSET
+    expect(rootSpan?.status.code).toBe(2); // ERROR
+    expect(rootSpan?.attributes['error.type']).toBe('cancelled');
+    expect(rootSpan?.attributes['launchdarkly.run.cancelled']).toBe(true);
 
     const [chat] = named('chat');
     const [tool] = named('execute_tool');
@@ -157,8 +159,8 @@ describe('bedrock-agents span tree against a real tracer', () => {
     expect(tool).toBeDefined();
     expect(chat.attributes['launchdarkly.stream.abandoned']).toBe(true);
     expect(tool.attributes['launchdarkly.stream.abandoned']).toBe(true);
-    expect(chat.status.code).toBe(0);
-    expect(tool.status.code).toBe(0);
+    expect(chat.status.code).toBe(2);
+    expect(tool.status.code).toBe(2);
     expect(agentInstances[0].cancel).toHaveBeenCalled();
   });
 

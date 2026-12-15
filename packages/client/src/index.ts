@@ -27,6 +27,7 @@ export {
   setConversationIdIfAbsent,
   withConversationId,
 } from './conversation.js';
+export { markSpanFailed } from './errors.js';
 export type {
   AIConfig,
   CriterionSummary,
@@ -70,6 +71,7 @@ export { compose, globalRegistry, Registry } from './registry.js';
 export { registerAiSdkPackage } from './sdk-info.js';
 export { configure, effectiveCaptureContent, noteAiInvocation } from './sdk-options.js';
 export { reportUsage } from './sdk-usage.js';
+export { runShadow } from './shadow-requests.js';
 export {
   allSkills,
   getSkill,
@@ -135,6 +137,8 @@ export type {
   RouteResult,
   RunNodeOptions,
   SDKOptions,
+  ShadowResult,
+  ShadowTask,
   Skill,
   SkillOutcome,
   SkillOutcomeReason,
@@ -175,6 +179,7 @@ export {
   parseJSONWithPossibleFences,
   parseTemplate,
   pickForwardedModelParameters,
+  reportSpentUsage,
   setLdSpanAttributes,
   setModelIdentityAttributes,
   setUsageSpanAttributes,

@@ -58,7 +58,7 @@ describe('bedrock-messages span tree against a real tracer', () => {
     exporter.reset();
   });
 
-  it('ends every span when the consumer abandons the stream mid-flight', async () => {
+  it('ends every span as cancelled when the consumer abandons the stream mid-flight', async () => {
     mockSend.mockResolvedValue({
       stream: (async function* () {
         yield { contentBlockDelta: { delta: { text: 'one' } } };
@@ -72,12 +72,14 @@ describe('bedrock-messages span tree against a real tracer', () => {
     const rootSpan = root();
     expect(rootSpan).toBeDefined();
     expect(rootSpan?.attributes['launchdarkly.stream.abandoned']).toBe(true);
-    expect(rootSpan?.status.code).toBe(0); // UNSET
+    expect(rootSpan?.status.code).toBe(2); // ERROR
+    expect(rootSpan?.attributes['error.type']).toBe('cancelled');
+    expect(rootSpan?.attributes['launchdarkly.run.cancelled']).toBe(true);
 
     const [chat] = named('chat');
     expect(chat).toBeDefined();
     expect(chat.attributes['launchdarkly.stream.abandoned']).toBe(true);
-    expect(chat.status.code).toBe(0);
+    expect(chat.status.code).toBe(2);
   });
 
   it('captures content by default, honours an explicit override, and resolves it per call', async () => {

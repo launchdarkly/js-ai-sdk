@@ -14,11 +14,13 @@ import {
   isFunctionTool,
   type LDContext,
   type Message,
+  markSpanFailed,
   type NativeTool,
   normalizeModelParameters,
   type ProviderHandler,
   parseTemplate,
   pickForwardedModelParameters,
+  reportSpentUsage,
   reportUsage,
   type SpanMessage,
   type SpanMessagePart,
@@ -125,9 +127,7 @@ function markToolError(span: Span, error: unknown): void {
  * same span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
 function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -548,12 +548,15 @@ function createOpenAIMessagesHandlerInternal({
         // the run had already spent. Each turn is added by `runModelTurn` at the moment the provider
         // reports it, which is also the only place that can count a turn twice or forget one.
         const runUsage = createRunUsage();
+        // Aborts when the caller cancels the run (a shadow's timeout): the turn fails as `cancelled`.
+        const signal = reportSpentUsage(variables, runUsage);
 
         // Runs one provider turn under its own `chat` child span.
         const runModelTurn = async (
           params: OpenAI.Responses.ResponseCreateParamsNonStreaming,
           toolDefinitions: ToolDefinitionInput[],
         ): Promise<OpenAI.Responses.Response> => {
+          signal?.throwIfAborted();
           const modelSpan = startModelSpan(config, parentContext);
           // Written before the call, so an in-flight or failed turn still shows what it was asked.
           if (captureContent) {
@@ -564,7 +567,9 @@ function createOpenAIMessagesHandlerInternal({
           }
           let response: OpenAI.Responses.Response;
           try {
-            response = (await openai.responses.create(params)) as OpenAI.Responses.Response;
+            response = (await (signal
+              ? openai.responses.create(params, { signal })
+              : openai.responses.create(params))) as OpenAI.Responses.Response;
           } catch (err) {
             failSpan(modelSpan, err);
             throw err;
@@ -698,6 +703,7 @@ function createOpenAIMessagesHandlerInternal({
       // Outside the `try` for the same reason as the non-streaming path: the failure path has to be
       // able to report the tokens the completed turns already spent, and the model that answered.
       const runUsage = createRunUsage();
+      reportSpentUsage(variables, runUsage);
       let lastResponseModel = config.model.name;
 
       try {

@@ -23,9 +23,11 @@ import {
   isFunctionTool,
   type LDContext,
   type Message,
+  markSpanFailed,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  reportSpentUsage,
   reportUsage,
   type SpanMessage,
   type SpanMessagePart,
@@ -329,9 +331,7 @@ function finishModelSpan(
 }
 
 function failSpan(span: Span, error: unknown, ended?: Set<Span>) {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   if (ended) endSpanOnce(span, ended);
   else span.end();
 }
@@ -432,14 +432,22 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
         const totalUsage = emptyUsage();
         let usageReported = false;
         let output = '';
+        // A run that fails after a completed turn still spent that turn's tokens.
+        // Aborts when the caller cancels the run (a shadow's timeout): the turn fails as `cancelled`.
+        const signal = reportSpentUsage(variables, () =>
+          usageReported ? addCachedTokensToInput(totalUsage) : undefined,
+        );
 
         try {
           for (let step = 0; step <= MAX_STEPS; step++) {
+            signal?.throwIfAborted();
             const request = buildRequest(options, config, modelId, conversation, built.system, tools);
             const modelSpan = startModelSpan(modelId, parentContext, captureContent, request);
             let response: ConverseCommandOutput;
             try {
-              response = await client.send(new ConverseCommand(request));
+              response = await (signal
+                ? client.send(new ConverseCommand(request), { abortSignal: signal })
+                : client.send(new ConverseCommand(request)));
             } catch (error) {
               failSpan(modelSpan, error);
               throw error;
@@ -495,6 +503,7 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
       let usageReported = false;
       let output = '';
       let openModelSpan: Span | undefined;
+      reportSpentUsage(variables, () => (usageReported ? addCachedTokensToInput(totalUsage) : undefined));
 
       try {
         for (let step = 0; step <= MAX_STEPS; step++) {
@@ -578,6 +587,8 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
         throw error;
       } finally {
         if (openModelSpan) endSpanOnce(openModelSpan, ended, true);
+        // Abandoned: the completed turns were still billed, and the root is where a cost query looks.
+        if (!ended.has(root) && usageReported) setUsageSpanAttributes(root, addCachedTokensToInput(totalUsage));
         endSpanOnce(root, ended, true);
       }
     },
