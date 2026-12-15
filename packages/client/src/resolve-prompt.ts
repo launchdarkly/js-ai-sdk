@@ -97,10 +97,12 @@ export type ResolvedPrompt<P extends string | Message[] = string | Message[]> = 
    * an `invoke_agent` span with one `chat` child, and the variation's judges and shadows in the
    * background. Returns the call's response unchanged, or rejects with its error. Usage and output
    * are read from OpenAI Chat Completions and Responses, Anthropic Messages, Bedrock Converse and
-   * LangChain `AIMessage` responses. Pass `input`, the user's message, for judges and shadows.
-   * On `fallback` it runs `call` and records nothing.
+   * LangChain `AIMessage` responses. Pass `input`, the user's message, for judges and shadows, and
+   * `history`, the conversation's earlier turns, for shadows. A shadow runs the candidate on
+   * `input` and `history` only, never on the resolved prompt's messages, which on another variation
+   * are its template turns rather than conversation. On `fallback` it runs `call` and records nothing.
    */
-  track<R>(call: () => R | Promise<R>, options?: { input?: string }): Promise<R>;
+  track<R>(call: () => R | Promise<R>, options?: { input?: string; history?: Message[] }): Promise<R>;
 };
 
 /**
@@ -164,9 +166,9 @@ export async function resolvePrompt<P extends string | Message[]>(
     } else {
       served = typeof prompt === 'string' ? resolution.instructions() : resolution.messages();
     }
-    if (served === undefined) {
-      resolution.cannotRun('it has no prompt');
-      return fallback();
+    // A variation that defines no prompt (empty instructions, or no messages) keeps the code's.
+    if (served === undefined || served === '' || (Array.isArray(served) && served.length === 0)) {
+      served = typeof prompt === 'string' ? prompt : [...prompt];
     }
     const model = linked ? (args.model ?? config.model.name) : config.model.name;
     const provider = linked ? (args.provider ?? config.provider?.name) : config.provider?.name;
@@ -182,8 +184,8 @@ export async function resolvePrompt<P extends string | Message[]>(
       parameters,
       source: resolution.source,
       variationKey: resolution.variationKey,
-      track: <R>(call: () => R | Promise<R>, options: { input?: string } = {}) =>
-        trackCall(resolution, servedPrompt, model ?? '', provider, call, options.input),
+      track: <R>(call: () => R | Promise<R>, options: { input?: string; history?: Message[] } = {}) =>
+        trackCall(resolution, servedPrompt, model ?? '', provider, call, options.input, options.history),
     });
   } catch (err) {
     resolution.failed(err);
@@ -198,14 +200,15 @@ async function trackCall<R>(
   provider: string | undefined,
   call: () => R | Promise<R>,
   input: string | undefined,
+  history: Message[] | undefined,
 ): Promise<R> {
   let run: ReturnType<CodeResolution['startRun']> | undefined;
   let chat: ReturnType<ReturnType<typeof trace.getTracer>['startSpan']> | undefined;
   try {
-    const history = typeof prompt === 'string' ? undefined : prompt.filter((m) => m.role !== 'system');
     run = resolution.startRun({
       userInput: input,
-      history: history?.length ? history : undefined,
+      // Only the history the app passed: never the prompt's own messages.
+      history: Array.isArray(history) && history.length ? [...history] : undefined,
       systemInstructions: typeof prompt === 'string' ? prompt : systemPromptText(prompt),
       inputMessages: spanMessages(prompt, input),
     });

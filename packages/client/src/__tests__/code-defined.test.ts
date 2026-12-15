@@ -193,6 +193,31 @@ describe('resolvePrompt: what each served condition returns', () => {
     expect((await resolvePrompt(CODE_PROMPT, ARGS)).parameters).toEqual({ temperature: 0.3, max_tokens: 50 });
   });
 
+  it('keeps the code prompt, tracked under the served variation, when it has empty instructions', async () => {
+    const client = makeClient({ 'prompt-key': variation('candidate', { instructions: '' }) });
+    await initClient(client);
+    const asText = await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(asText).toMatchObject({
+      prompt: CODE_PROMPT,
+      source: 'variation',
+      variationKey: 'candidate',
+      model: 'gpt-4o',
+    });
+    const codeMessages = [{ role: 'system', content: CODE_PROMPT }] as Message[];
+    expect((await resolvePrompt(codeMessages, ARGS)).prompt).toEqual(codeMessages);
+    await asText.track(() => chatResponse(), { input: 'hi' });
+    expect(events(client)[0][1]).toMatchObject({ variationKey: 'candidate' });
+  });
+
+  it('keeps the code instruction string when the served variation has no system text to give it', async () => {
+    const onlyTurns = variation('candidate', {
+      instructions: undefined,
+      messages: [{ role: 'user', content: 'Example question.' }],
+    });
+    await initClient(makeClient({ 'prompt-key': onlyTurns }));
+    expect(await resolvePrompt(CODE_PROMPT, ARGS)).toMatchObject({ prompt: CODE_PROMPT, source: 'variation' });
+  });
+
   it('treats a key that differs from linkedVariation only by case as another variation', async () => {
     await initClient(makeClient({ 'prompt-key': variation('Code') }));
     const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
@@ -575,6 +600,71 @@ describe('judges on a tracked run', () => {
     run.releaseAfterSuccess();
     await new Promise((r) => setTimeout(r, 20));
     expect(order).toEqual([]);
+  });
+
+  describe("a shadow's history", () => {
+    // The served variation's prompt has template turns, which are not conversation.
+    const templated = variation('candidate', {
+      instructions: undefined,
+      messages: [
+        { role: 'system', content: 'Served system.' },
+        { role: 'user', content: 'Example question.' },
+        { role: 'assistant', content: 'Example answer.' },
+      ],
+      shadowConfiguration: {
+        shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+        variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+      },
+    });
+    const earlier: Message[] = [
+      { role: 'user', content: 'Earlier question.' },
+      { role: 'assistant', content: 'Earlier answer.' },
+    ];
+    const codeMessages = [{ role: 'system', content: CODE_PROMPT }] as Message[];
+
+    it('is the history passed to track, for background shadows and deferred tasks alike', async () => {
+      const histories: unknown[] = [];
+      const shadow = (async (_c: unknown, _i: unknown, _t: unknown, _v: unknown, history: unknown) => {
+        histories.push(history);
+        return { output: 'shadow', usage: { input_tokens: 1, output_tokens: 1 } };
+      }) as unknown as ProviderHandler;
+      shadow.providesFor = ['ShadowProvider', 'messages'];
+      await initClient(makeClient({ 'prompt-key': templated }));
+      const resolved = await resolvePrompt(codeMessages, { ...ARGS, handlers: [shadow] });
+      expect(resolved.prompt).toHaveLength(3);
+      await resolved.track(() => chatResponse(), { input: 'hi', history: earlier });
+      await waitForCodeRunsForTesting();
+      while (histories.length === 0) await new Promise((r) => setTimeout(r, 1));
+      expect(histories).toEqual([earlier]);
+
+      const tasks: ShadowTask[] = [];
+      const deferred = await resolvePrompt(codeMessages, {
+        ...ARGS,
+        handlers: [shadow],
+        skipShadows: true,
+        onShadowTask: (task) => tasks.push(task),
+      });
+      await deferred.track(() => chatResponse(), { input: 'hi', history: earlier });
+      await waitForCodeRunsForTesting();
+      expect(tasks.map((t) => t.history)).toEqual([earlier]);
+    });
+
+    it("is empty without one: the resolved prompt's template turns never become history", async () => {
+      const tasks: ShadowTask[] = [];
+      const shadow = recordingHandler('ShadowProvider', 'messages', 'shadow');
+      await initClient(makeClient({ 'prompt-key': templated }));
+      const resolved = await resolvePrompt(codeMessages, {
+        ...ARGS,
+        handlers: [shadow],
+        skipShadows: true,
+        onShadowTask: (task) => tasks.push(task),
+      });
+      await resolved.track(() => chatResponse(), { input: 'hi' });
+      await waitForCodeRunsForTesting();
+      expect(tasks).toHaveLength(1);
+      expect(tasks[0].history).toBeUndefined();
+      expect(tasks[0].userInput).toBe('hi');
+    });
   });
 
   it('runs no judge for a failed run, or a response shape it cannot read', async () => {

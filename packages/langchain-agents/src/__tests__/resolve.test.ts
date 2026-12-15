@@ -8,6 +8,7 @@ import {
   type LDClientInterface,
   type LDContext,
   type ProviderHandler,
+  type ShadowTask,
   shutdown,
 } from '@launchdarkly/ai-server';
 import { context, trace } from '@opentelemetry/api';
@@ -158,6 +159,53 @@ describe('resolveLangChainPrompt: what each served condition returns', () => {
     expect((resolved.model as unknown as { temperature: number }).temperature).toBe(0.4);
     await resolveLangChainPrompt(CODE_PROMPT, ARGS);
     expect(codeLogs('warn')).toHaveLength(1);
+  });
+
+  it('keeps the code prompt when the served variation defines none', async () => {
+    await serve(
+      variation('candidate', { instructions: '', messages: [{ role: 'user', content: 'Example question.' }] }),
+    );
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, ARGS);
+    expect(resolved).toMatchObject({ prompt: CODE_PROMPT, source: 'variation', variationKey: 'candidate' });
+  });
+
+  it("gives a shadow the conversation the app passes, never the served variation's template turns", async () => {
+    const templated = variation('candidate', {
+      instructions: undefined,
+      messages: [
+        { role: 'system', content: 'Served system.' },
+        { role: 'user', content: 'Example question.' },
+        { role: 'assistant', content: 'Example answer.' },
+      ],
+      shadowConfiguration: {
+        shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+        variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+      },
+    });
+    await serve(templated);
+    const tasks: ShadowTask[] = [];
+    const shadow = (async () => ({ output: 'x', usage: {} })) as unknown as ProviderHandler;
+    shadow.providesFor = ['ShadowProvider', 'agent'];
+    const model = new ScriptedModel([reply('answer')]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, {
+      ...ARGS,
+      model: model as never,
+      handlers: [shadow],
+      skipShadows: true,
+      onShadowTask: (task) => tasks.push(task),
+    });
+    const agent = createAgent({ model, tools: [lookup], systemPrompt: resolved.prompt });
+    await agent.invoke(
+      { messages: [new HumanMessage('Earlier question.'), new AIMessage('Earlier answer.'), new HumanMessage('now')] },
+      { callbacks: resolved.callbacks },
+    );
+    await waitForCodeRunsForTesting();
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0].userInput).toBe('now');
+    expect(tasks[0].history).toEqual([
+      { role: 'user', content: 'Earlier question.' },
+      { role: 'assistant', content: 'Earlier answer.' },
+    ]);
   });
 
   it('returns the code values, untracked, for a provider with no LangChain integration here', async () => {

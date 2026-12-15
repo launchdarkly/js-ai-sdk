@@ -860,6 +860,7 @@ export type ResolvedPrompt<P extends string | Message[] = string | Message[]> = 
     readonly variationKey?: string;
     track<R>(call: () => R | Promise<R>, options?: {
         input?: string;
+        history?: Message[];
     }): Promise<R>;
 };
 
