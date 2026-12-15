@@ -8,7 +8,7 @@ import {
   configInternal,
   createHandlerInternal,
   createRunUsage,
-  endAbandonedRunSpan,
+  endSpanOnce,
   isFunctionTool,
   type LDContext,
   type Message,
@@ -438,11 +438,11 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
         throw error;
       } finally {
         if (!completed) await iterator?.return?.();
-        if (chatSpan && !chatEnded) chatSpan.end();
+        if (chatSpan && !chatEnded) endSpanOnce(chatSpan, new Set(), true);
         if (!rootEnded) {
           // Abandoned: the steps that completed before the stop were billed.
           spend.writeTo(rootSpan);
-          endAbandonedRunSpan(rootSpan, new Set(), variables);
+          endSpanOnce(rootSpan, new Set(), true);
         }
       }
     },

@@ -223,11 +223,6 @@ export type DatasetRow = {
 // @internal
 export function effectiveCaptureContent(override: boolean | undefined): boolean;
 
-// Warning: (ae-internal-missing-underscore) The name "endAbandonedRunSpan" should be prefixed with an underscore because the declaration is marked as @internal
-//
-// @internal
-export function endAbandonedRunSpan(span: Span, tracker: Set<Span>, variables: Record<string, unknown> | undefined): void;
-
 // @public
 export function endSpanOnce(span: Span, tracker: Set<Span>, abandoned?: boolean): void;
 

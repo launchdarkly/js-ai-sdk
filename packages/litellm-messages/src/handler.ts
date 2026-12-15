@@ -5,7 +5,6 @@ import {
   configInternal,
   contentToText,
   createHandlerInternal,
-  endAbandonedRunSpan,
   endSpanOnce,
   imageBlockToUrl,
   isFunctionTool,
@@ -605,7 +604,7 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
           if (!ended) {
             // The turns that completed before the stop were billed.
             if (usageReported) setUsageSpanAttributes(span, rootUsage(usage));
-            endAbandonedRunSpan(span, new Set(), variables);
+            endSpanOnce(span, new Set(), true);
           }
         }
       }

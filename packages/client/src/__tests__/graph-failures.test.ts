@@ -19,7 +19,7 @@ import { markSpanFailed } from '../errors.js';
 import { graph } from '../graph.js';
 import { initClient, shutdown } from '../lifecycle.js';
 import type { GraphStreamEvent, LDClientInterface, LDContext, ProviderHandler } from '../types.js';
-import { createRunUsage, endAbandonedRunSpan, endSpanOnce, reportSpentUsage } from '../utils.js';
+import { createRunUsage, endSpanOnce, reportSpentUsage } from '../utils.js';
 
 const CONTEXT: LDContext = { kind: 'user', key: 'u1' };
 const IGNORED = new Set(['$ld:ai:sdk:usage', '$ld:ai:sdk:info', '$ld:ai:tool_call']);
@@ -46,7 +46,7 @@ type Behaviour = { turns: Array<[number, number]>; error?: unknown };
 
 /**
  * A streaming handler like the LaunchDarkly packages build: one root span, a run total handed to
- * `reportSpentUsage`, `markSpanFailed` on a throw, `endAbandonedRunSpan` when abandoned. Each turn
+ * `reportSpentUsage`, `markSpanFailed` on a throw, `endSpanOnce(span, ended, true)` when abandoned. Each turn
  * yields a chunk, then adds its usage. The node is told apart by its instructions.
  */
 function handlerFor(behaviour: Record<string, Behaviour>): ProviderHandler {
@@ -78,7 +78,7 @@ function handlerFor(behaviour: Record<string, Behaviour>): ProviderHandler {
       endSpanOnce(span, ended);
       throw err;
     } finally {
-      endAbandonedRunSpan(span, ended, variables);
+      endSpanOnce(span, ended, true);
     }
   };
   return h;

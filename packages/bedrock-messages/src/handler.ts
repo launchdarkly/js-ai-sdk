@@ -19,7 +19,6 @@ import {
   type config,
   configInternal,
   createHandlerInternal,
-  endAbandonedRunSpan,
   endSpanOnce,
   isFunctionTool,
   type LDContext,
@@ -573,7 +572,7 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
         if (openModelSpan) endSpanOnce(openModelSpan, ended, true);
         // Abandoned: the completed turns were still billed, and the root is where a cost query looks.
         if (!ended.has(root) && usageReported) setUsageSpanAttributes(root, addCachedTokensToInput(totalUsage));
-        endAbandonedRunSpan(root, ended, variables);
+        endSpanOnce(root, ended, true);
       }
     },
     options.captureContent,

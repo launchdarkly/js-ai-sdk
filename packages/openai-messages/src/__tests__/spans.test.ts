@@ -203,7 +203,7 @@ describe('openai-messages span tree against a real tracer', () => {
     expect(attrs['gen_ai.provider.name']).toBe('openai');
   });
 
-  it('ends every span when the consumer abandons the stream mid-flight', async () => {
+  it('ends every span as cancelled when the consumer abandons the stream mid-flight', async () => {
     mockResponsesStream.mockReturnValue(
       makeStreamMock(
         [
@@ -222,11 +222,11 @@ describe('openai-messages span tree against a real tracer', () => {
 
     const rootSpan = root();
     expect(rootSpan).toBeDefined();
-    // Marked, not failed. Stopping early is a normal consumer action, and LaunchDarkly's own
-    // metrics record neither a success nor an error for it — an ERROR status here would leave the
-    // trace and the AI Config dashboard disagreeing about the same run.
+    // A cancel is a failure: abandoned spans end ERROR with error.type `cancelled`, even outside config().
     expect(rootSpan?.attributes['launchdarkly.stream.abandoned']).toBe(true);
-    expect(rootSpan?.status.code).toBe(0); // UNSET
+    expect(rootSpan?.status.code).toBe(2); // ERROR
+    expect(rootSpan?.attributes['error.type']).toBe('cancelled');
+    expect(rootSpan?.attributes['launchdarkly.run.cancelled']).toBe(true);
     expect(named('chat')).toHaveLength(1); // the in-flight chat span is closed too
   });
 

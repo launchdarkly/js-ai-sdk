@@ -19,7 +19,6 @@ import {
   configInternal,
   contentToText,
   createHandlerInternal,
-  endAbandonedRunSpan,
   endSpanOnce,
   type LDContext,
   type Message,
@@ -1360,7 +1359,7 @@ export function createClaudeAgentsHandlerInternal(
               finishRootSpan(span, config, inference.runUsage.total);
             }
           }
-          endAbandonedRunSpan(span, endedSpans, variables);
+          endSpanOnce(span, endedSpans, true);
         } finally {
           // Its own finally, after the span tree is closed: a throw while closing it (a span
           // processor's `onEnd`, say) still removes the run's skills directory.

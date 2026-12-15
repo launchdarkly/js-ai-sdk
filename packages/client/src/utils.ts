@@ -529,15 +529,19 @@ export function setModelIdentityAttributes(
  * a diagnostic error, and double-ending would also hide a genuine leak, so the guard is
  * explicit.
  *
- * An abandoned span is marked with `launchdarkly.stream.abandoned` and left at `UNSET`. That is
- * right for a child span. A handler's root span uses {@link endAbandonedRunSpan} instead: a
- * `config()` stream the app abandons is a cancelled call, reported as a failure, and its root
- * must agree with the `$ld:ai:generation:error` event that reports it.
+ * An abandoned span is one whose stream the app stopped reading before it finished. That is a
+ * cancelled call, and a cancel is a failure: the span ends ERROR with `error.type` `cancelled`,
+ * `launchdarkly.run.cancelled` and `launchdarkly.stream.abandoned`, whoever called the handler.
+ * Under `config()` and `graph()` the client also sends the `$ld:ai:generation:error` that reports
+ * it; a handler called directly sends no events.
  */
 export function endSpanOnce(span: Span, tracker: Set<Span>, abandoned = false): void {
   if (tracker.has(span)) return;
   tracker.add(span);
-  if (abandoned) span.setAttribute('launchdarkly.stream.abandoned', true);
+  if (abandoned) {
+    markSpanFailed(span, cancelledError(), CANCELLED_ERROR_TYPE);
+    span.setAttribute('launchdarkly.stream.abandoned', true);
+  }
   span.end();
 }
 
@@ -581,26 +585,6 @@ export function reportSpentUsage(
   const report = runReportOf(variables);
   if (!report) return;
   report.spentUsage = typeof spent === 'function' ? spent : () => (spent.reported ? { ...spent.total } : undefined);
-}
-
-/**
- * Ends a handler's root span when its stream was abandoned: the app stopped reading before the
- * run finished. Under a caller that reports failures in full (see {@link RunReport}), which is
- * `config().stream()`, that is a cancelled call, so the root ends ERROR with `error.type`
- * `cancelled` and `launchdarkly.run.cancelled`, matching the `$ld:ai:generation:error` the client
- * sends for it. Under any other caller it ends as {@link endSpanOnce} ends an abandoned span. A
- * no-op when the span has already ended. `launchdarkly.stream.abandoned` is set either way.
- *
- * @internal Exported for the LaunchDarkly handler packages.
- */
-export function endAbandonedRunSpan(
-  span: Span,
-  tracker: Set<Span>,
-  variables: Record<string, unknown> | undefined,
-): void {
-  if (tracker.has(span)) return;
-  if (runReportOf(variables)) markSpanFailed(span, cancelledError(), CANCELLED_ERROR_TYPE);
-  endSpanOnce(span, tracker, true);
 }
 
 /**

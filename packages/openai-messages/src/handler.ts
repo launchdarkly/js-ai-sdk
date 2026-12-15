@@ -8,7 +8,6 @@ import {
   contentToText,
   createHandlerInternal,
   createRunUsage,
-  endAbandonedRunSpan,
   endSpanOnce,
   imageBlockToUrl,
   isContentBlocks,
@@ -822,7 +821,7 @@ function createOpenAIMessagesHandlerInternal({
         if (!endedSpans.has(span) && runUsage.reported) {
           finishRootSpan(span, lastResponseModel, runUsage.total);
         }
-        endAbandonedRunSpan(span, endedSpans, variables);
+        endSpanOnce(span, endedSpans, true);
       }
     },
     captureContent,

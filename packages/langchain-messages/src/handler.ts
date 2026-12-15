@@ -9,7 +9,6 @@ import {
   configInternal,
   createHandlerInternal,
   createRunUsage,
-  endAbandonedRunSpan,
   endSpanOnce,
   imageBlockToUrl,
   isContentBlocks,
@@ -820,7 +819,7 @@ function createLangChainMessagesHandlerInternal(
         // close the tree — and to report what the completed turns already cost.
         if (openModelSpan) endSpanOnce(openModelSpan, endedSpans, true);
         if (!endedSpans.has(span) && runUsage.reported) finishRootSpan(span, config, runUsage.total);
-        endAbandonedRunSpan(span, endedSpans, variables);
+        endSpanOnce(span, endedSpans, true);
       }
     },
     captureContent,

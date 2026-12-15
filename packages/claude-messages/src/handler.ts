@@ -14,7 +14,6 @@ import {
   type config,
   configInternal,
   createHandlerInternal,
-  endAbandonedRunSpan,
   endSpanOnce,
   isContentBlocks,
   isFunctionTool,
@@ -853,7 +852,7 @@ function createClaudeMessagesHandlerInternal({
         // close the tree — and to report what the completed turns already cost.
         if (openModelSpan) endSpanOnce(openModelSpan, endedSpans, true);
         if (!endedSpans.has(span) && runUsage.spentAny) finishRootSpan(span, config, runUsage.spent());
-        endAbandonedRunSpan(span, endedSpans, variables);
+        endSpanOnce(span, endedSpans, true);
       }
     },
     captureContent,

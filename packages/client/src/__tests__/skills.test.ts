@@ -393,7 +393,6 @@ const ROOT_VALUES = [
   'createHandlerInternal',
   'createRunUsage',
   'effectiveCaptureContent',
-  'endAbandonedRunSpan',
   'endSpanOnce',
   'getClient',
   'globalRegistry',

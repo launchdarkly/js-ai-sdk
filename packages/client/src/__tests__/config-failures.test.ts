@@ -7,7 +7,8 @@
  * - A failed or cancelled call sends the token events for what it spent before it ended, once. A
  *   failure before any usage sends none.
  * - Shadow requests follow the same rules under their `$ld:ai-shadow:` keys.
- * - Judges and graph nodes are unchanged.
+ * - Judges are unchanged. A handler called directly still ends its abandoned spans cancelled, and
+ *   sends no events.
  */
 import { context as otelContext, type Span, SpanStatusCode } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
@@ -28,7 +29,7 @@ import { initClient, shutdown } from '../lifecycle.js';
 import { waitForShadowsForTesting } from '../shadow-requests.js';
 import { executeAndStream, executeAndTrack } from '../tracking.js';
 import type { LDClientInterface, LDContext, ProviderHandler, StreamEvent } from '../types.js';
-import { createRunUsage, endAbandonedRunSpan, endSpanOnce, reportSpentUsage, type SpanUsage } from '../utils.js';
+import { createRunUsage, endSpanOnce, reportSpentUsage, type SpanUsage } from '../utils.js';
 
 const CONTEXT: LDContext = { kind: 'user', key: 'u1' };
 const BOOKKEEPING = new Set(['$ld:ai:sdk:usage', '$ld:ai:sdk:info']);
@@ -83,7 +84,7 @@ const abortError = () => {
 
 /**
  * A provider handler built the way the LaunchDarkly handler packages build theirs: a root span, a
- * `createRunUsage()` run total handed to `reportSpentUsage`, `markSpanFailed` on a throw, `endAbandonedRunSpan` when its
+ * `createRunUsage()` run total handed to `reportSpentUsage`, `markSpanFailed` on a throw, `endSpanOnce(span, ended, true)` when its
  * stream is abandoned. `turns` is what each model turn reports; `failAfter` throws after that many.
  */
 function agentHandler(
@@ -145,7 +146,7 @@ function agentHandler(
       endSpanOnce(span, ended);
       throw err;
     } finally {
-      endAbandonedRunSpan(span, ended, variables);
+      endSpanOnce(span, ended, true);
     }
   };
   return handler;
@@ -500,7 +501,7 @@ describe('callers outside config() are unchanged', () => {
     expect(keys(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
   });
 
-  it('leaves an abandoned stream without the report UNSET and sends no error', async () => {
+  it('marks an abandoned stream without the report cancelled and sends no error', async () => {
     const handler = agentHandler({ turns: [turn(8, 2), turn(1, 1)] });
     const cfg = { model: { name: 'm' }, provider: { name: 'TestProvider' } };
 
@@ -516,21 +517,24 @@ describe('callers outside config() are unchanged', () => {
 
     expect(keys(client)).toEqual([]);
     const root = rootSpan();
-    expect(root.status.code).toBe(SpanStatusCode.UNSET);
+    expect(root.status.code).toBe(SpanStatusCode.ERROR);
+    expect(root.attributes['error.type']).toBe('cancelled');
     expect(root.attributes['launchdarkly.stream.abandoned']).toBe(true);
-    expect(root.attributes['launchdarkly.run.cancelled']).toBeUndefined();
+    expect(root.attributes['launchdarkly.run.cancelled']).toBe(true);
   });
 
-  it('ends an abandoned root UNSET for a handler called directly', async () => {
+  it('ends an abandoned root cancelled for a handler called directly, with no events', async () => {
     const handler = agentHandler({ turns: [turn(8, 2)] });
     const stream = handler.stream?.({} as never, 'hi', {}, {});
     await stream?.next();
     await stream?.return(undefined);
 
+    expect(keys(client)).toEqual([]);
     const root = rootSpan();
-    expect(root.status.code).toBe(SpanStatusCode.UNSET);
+    expect(root.status.code).toBe(SpanStatusCode.ERROR);
+    expect(root.attributes['error.type']).toBe('cancelled');
     expect(root.attributes['launchdarkly.stream.abandoned']).toBe(true);
-    expect(root.attributes['launchdarkly.run.cancelled']).toBeUndefined();
+    expect(root.attributes['launchdarkly.run.cancelled']).toBe(true);
   });
 });
 

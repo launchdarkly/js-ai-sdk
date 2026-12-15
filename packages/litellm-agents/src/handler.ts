@@ -6,7 +6,6 @@ import {
   contentToText,
   createHandlerInternal,
   createRunUsage,
-  endAbandonedRunSpan,
   endSpanOnce,
   imageBlockToUrl,
   isFunctionTool,
@@ -583,7 +582,7 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
           await run?.cancel?.();
           toolSpans.close(new Error('stream abandoned before completion'));
           if (model.runUsage.reported) setUsageSpanAttributes(span, model.runUsage.total);
-          endAbandonedRunSpan(span, new Set(), variables);
+          endSpanOnce(span, new Set(), true);
         }
       }
     },

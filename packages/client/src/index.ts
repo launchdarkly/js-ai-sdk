@@ -168,7 +168,6 @@ export {
   createHandler,
   createHandlerInternal,
   createRunUsage,
-  endAbandonedRunSpan,
   endSpanOnce,
   isFunctionTool,
   langChainSpanUsage,

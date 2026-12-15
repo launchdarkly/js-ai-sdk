@@ -9,7 +9,6 @@ import {
   contentToText,
   createHandlerInternal,
   createRunUsage,
-  endAbandonedRunSpan,
   endSpanOnce,
   imageBlockToUrl,
   isFunctionTool,
@@ -826,7 +825,7 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
           const spent = spend.spent();
           if (spent) finishRootSpanUsage(span, config, spent);
         }
-        endAbandonedRunSpan(span, endedSpans, variables);
+        endSpanOnce(span, endedSpans, true);
       }
     },
     captureContent,

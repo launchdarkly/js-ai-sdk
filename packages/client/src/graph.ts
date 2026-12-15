@@ -1,7 +1,7 @@
 import type { Context, Span } from '@opentelemetry/api';
 import { context as otelContext, SpanStatusCode, trace } from '@opentelemetry/api';
 import { bindConversationId, bindSpanContext } from './conversation.js';
-import { CANCELLED_ERROR_TYPE, cancelledError, markSpanFailed } from './errors.js';
+import { markSpanFailed } from './errors.js';
 import { runJudges } from './judges.js';
 import { extractVariation, getClient, initClient } from './lifecycle.js';
 import { resolveHandlers, resolveTools } from './registry.js';
@@ -869,14 +869,15 @@ export const graphInternal = (key: string, options: GraphOptions): GraphCaller =
         throw err;
       } finally {
         // Still open: the app stopped reading before `done`, which cancels the run.
-        if (!ended.has(span)) failGraph(cancelledError(), true);
+        if (!ended.has(span)) failGraph(undefined, true);
       }
 
       /** One `$ld:ai:graph:duration:total` and one `invocation_failure`, and the span ends ERROR with `error.type`. */
       function failGraph(err: unknown, abandoned = false): void {
         getClient().track('$ld:ai:graph:duration:total', context, graphTrackData, Date.now() - startTime);
         getClient().track('$ld:ai:graph:invocation_failure', context, graphTrackData, 1);
-        markSpanFailed(span, err, abandoned ? CANCELLED_ERROR_TYPE : undefined);
+        // An abandoned span is marked cancelled by `endSpanOnce` itself.
+        if (!abandoned) markSpanFailed(span, err);
         endSpanOnce(span, ended, abandoned);
       }
     }

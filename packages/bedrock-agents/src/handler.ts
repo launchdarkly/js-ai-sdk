@@ -7,7 +7,6 @@ import {
   type config,
   configInternal,
   createHandlerInternal,
-  endAbandonedRunSpan,
   endSpanOnce,
   isFunctionTool,
   type LDContext,
@@ -460,8 +459,8 @@ function attachSpans(
       drain();
     },
     // Early `break`/`return` from `for await` runs `finally` without `catch`. Ending these
-    // spans as abandoned (UNSET + `launchdarkly.stream.abandoned`) matches the rest of the
-    // repo: stopping early is not a failure, and ERROR here would disagree with LD metrics.
+    // spans as abandoned marks them cancelled (ERROR, `error.type` `cancelled`), as every
+    // handler does: a cancel is a failure.
     abandon(ended) {
       for (const span of modelSpans) endSpanOnce(span, ended, true);
       for (const span of toolSpans.values()) endSpanOnce(span, ended, true);
@@ -617,7 +616,7 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
         throw error;
       } finally {
         // Success and failure already put `root` in `ended`. Abandonment is the remaining
-        // path: cancel the in-flight Strands run and close open children without ERROR. The
+        // path: cancel the in-flight Strands run and close open children as cancelled. The
         // root reports what the completed turns spent, and ends as a cancelled run.
         if (!ended.has(root)) {
           agent.cancel();
@@ -625,7 +624,7 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
           const spent = hooks.spent();
           if (spent) setUsageSpanAttributes(root, addCachedTokensToInput(spent));
         }
-        endAbandonedRunSpan(root, ended, variables);
+        endSpanOnce(root, ended, true);
       }
     },
     options.captureContent,

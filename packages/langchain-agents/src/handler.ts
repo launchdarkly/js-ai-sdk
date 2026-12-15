@@ -11,7 +11,6 @@ import {
   configInternal,
   createHandlerInternal,
   createRunUsage,
-  endAbandonedRunSpan,
   endSpanOnce,
   isFunctionTool,
   type LDContext,
@@ -616,7 +615,7 @@ export function createLangChainAgentsHandlerInternal(
           spanCallbacks.closeOpenSpans(new Error('stream abandoned before completion'));
           if (spanCallbacks.runUsage.reported) finishRootSpan(span, config, spanCallbacks.runUsage.total);
         }
-        endAbandonedRunSpan(span, endedSpans, variables);
+        endSpanOnce(span, endedSpans, true);
       }
     },
     captureContent,
