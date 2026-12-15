@@ -254,6 +254,7 @@ function buildTools(
   handlers: Record<string, ToolHandlerFn | NativeTool>,
   parentSpan: Span,
   captureContent: boolean,
+  signal: AbortSignal | undefined,
 ): { tools: ToolSet; definitions: ToolDefinitionInput[] } {
   const available = Object.entries(configTools ?? {}).filter(
     ([name]) => Object.hasOwn(handlers, name) && isFunctionTool(name, handlers[name]),
@@ -280,7 +281,7 @@ function buildTools(
               toolSpan.end();
               return result;
             } catch (error) {
-              failToolSpan(toolSpan, error);
+              failToolSpan(toolSpan, error, signal?.aborted);
               throw error;
             }
           },
@@ -302,10 +303,11 @@ async function buildAgent(
   parentSpan: Span,
   options: VercelAgentsOptions,
   captureContent: boolean,
+  signal: AbortSignal | undefined,
   structuredOutput = true,
 ) {
   const system = instructions(config, variables);
-  const { tools, definitions } = buildTools(config.tools, toolHandlers, parentSpan, captureContent);
+  const { tools, definitions } = buildTools(config.tools, toolHandlers, parentSpan, captureContent, signal);
   const output =
     structuredOutput && config.outputFormat
       ? Output.object({ schema: jsonSchema(normalizeOutputSchema(config.outputFormat)) })
@@ -348,6 +350,7 @@ export function createVercelAgentsHandlerInternal(options: VercelAgentsOptions =
             rootSpan,
             options,
             captureContent,
+            spend.signal,
           );
           setInputContentAttributes(rootSpan, captureContent, {
             systemInstructions: system,
@@ -403,6 +406,7 @@ export function createVercelAgentsHandlerInternal(options: VercelAgentsOptions =
           rootSpan,
           options,
           captureContent,
+          spend.signal,
           false,
         );
         setInputContentAttributes(rootSpan, captureContent, {

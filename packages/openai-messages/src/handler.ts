@@ -649,7 +649,7 @@ function createOpenAIMessagesHandlerInternal({
                     output: toolResultString(result),
                   };
                 } catch (err) {
-                  failToolSpan(toolSpan, err);
+                  failToolSpan(toolSpan, err, signal?.aborted);
                   throw err;
                 }
               }),
@@ -711,7 +711,8 @@ function createOpenAIMessagesHandlerInternal({
       // Outside the `try` for the same reason as the non-streaming path: the failure path has to be
       // able to report the tokens the completed turns already spent, and the model that answered.
       const runUsage = createRunUsage();
-      reportSpentUsage(variables, runUsage);
+      // Aborts when the caller cancels the run (a shadow's timeout): a tool failing after it is `cancelled`.
+      const signal = reportSpentUsage(variables, runUsage);
       let lastResponseModel = config.model.name;
 
       try {
@@ -812,7 +813,7 @@ function createOpenAIMessagesHandlerInternal({
                 toolSpan.end();
                 return { type: 'function_call_output' as const, call_id: tc.call_id, output: toolResultString(result) };
               } catch (err) {
-                failToolSpan(toolSpan, err);
+                failToolSpan(toolSpan, err, signal?.aborted);
                 throw err;
               }
             }),

@@ -136,6 +136,66 @@ describe('vercel-messages tool spans against a real tracer and the real AI SDK',
       assertToolSpans(model, 'doGenerateCalls');
     });
 
+    // The run's signal is the caller's cancellation (a shadow's timeout). Once it has aborted, whatever
+    // a tool throws, even a plain Error, is that cancellation; with the signal live it is a tool failure.
+    const runSignalCases = [
+      { aborted: true, errorType: 'cancelled' },
+      { aborted: false, errorType: 'tool_error' },
+    ];
+    const withRunSignal = (aborted: boolean) => {
+      const controller = new AbortController();
+      const variables = { [Symbol.for('@launchdarkly/ai-server:run-report')]: { signal: controller.signal } };
+      const toolHandlers = handlers();
+      toolHandlers.badTool.mockImplementation(async () => {
+        if (aborted) controller.abort();
+        throw new Error('tool broke');
+      });
+      return { variables, toolHandlers };
+    };
+    // The AI SDK may stop on the aborted signal instead of answering the tool error to the model, so
+    // only the tool span is asserted; how the run itself ends is the AI SDK's.
+    const assertPlainErrorSpan = (aborted: boolean) => {
+      const [bad] = named('execute_tool badTool');
+      expect(bad.status.code).toBe(SpanStatusCode.ERROR);
+      expect(bad.attributes['error.type']).toBe(aborted ? 'cancelled' : 'tool_error');
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(aborted ? true : undefined);
+      expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(bad.events.map((e) => e.name)).toContain('exception');
+    };
+
+    it.each(runSignalCases)('ends a plain tool Error $errorType when the run signal aborted is $aborted', async ({
+      aborted,
+    }) => {
+      const { variables, toolHandlers } = withRunSignal(aborted);
+
+      await createVercelMessagesHandler({ model: twoTurnModel(), captureContent: true })(
+        config as never,
+        'q',
+        toolHandlers,
+        variables,
+      ).catch(() => undefined);
+
+      assertPlainErrorSpan(aborted);
+    });
+
+    it.each(runSignalCases)('does the same on the streaming path with the run signal aborted is $aborted', async ({
+      aborted,
+    }) => {
+      const { variables, toolHandlers } = withRunSignal(aborted);
+
+      const gen = createVercelMessagesHandler({ model: twoTurnModel(), captureContent: true }).stream?.(
+        config as never,
+        'q',
+        toolHandlers,
+        variables,
+      ) as AsyncGenerator<unknown>;
+      await (async () => {
+        for await (const _event of gen);
+      })().catch(() => undefined);
+
+      assertPlainErrorSpan(aborted);
+    });
+
     it('does the same on the streaming path', async () => {
       const model = twoTurnModel();
       const events: Array<{ type: string; output?: string }> = [];

@@ -380,6 +380,7 @@ async function executeTools(
   execute: Map<string, ToolExecutable>,
   parentContext: Context,
   captureContent: boolean,
+  signal: AbortSignal | undefined,
 ): Promise<ContentBlock[]> {
   return Promise.all(
     content
@@ -406,7 +407,7 @@ async function executeTools(
             },
           } as ContentBlock;
         } catch (error) {
-          failToolSpan(span, error);
+          failToolSpan(span, error, signal?.aborted);
           throw error;
         }
       }),
@@ -476,7 +477,7 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
             conversation.push(response.output?.message ?? { role: 'assistant', content });
             conversation.push({
               role: 'user',
-              content: await executeTools(content, execute, parentContext, captureContent),
+              content: await executeTools(content, execute, parentContext, captureContent, signal),
             });
           }
 
@@ -511,7 +512,10 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
       let usageReported = false;
       let output = '';
       let openModelSpan: Span | undefined;
-      reportSpentUsage(variables, () => (usageReported ? addCachedTokensToInput(totalUsage) : undefined));
+      // Aborts when the caller cancels the run (a shadow's timeout): a tool failing after it is `cancelled`.
+      const signal = reportSpentUsage(variables, () =>
+        usageReported ? addCachedTokensToInput(totalUsage) : undefined,
+      );
 
       try {
         for (let step = 0; step <= MAX_STEPS; step++) {
@@ -576,7 +580,7 @@ export function createBedrockMessagesHandlerInternal(options: BedrockMessagesHan
           conversation.push({ role: 'assistant', content });
           conversation.push({
             role: 'user',
-            content: await executeTools(content, execute, parentContext, captureContent),
+            content: await executeTools(content, execute, parentContext, captureContent, signal),
           });
         }
 

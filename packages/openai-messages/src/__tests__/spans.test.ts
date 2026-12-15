@@ -360,6 +360,57 @@ describe('openai-messages span tree against a real tracer', () => {
       assertToolSpans(true);
     });
 
+    // The run's signal is the caller's cancellation (a shadow's timeout). Once it has aborted, whatever
+    // a tool throws, even a plain Error, is that cancellation; with the signal live it is a tool failure.
+    const runSignalCases = [
+      { aborted: true, errorType: 'cancelled' },
+      { aborted: false, errorType: 'tool_error' },
+    ];
+    const withRunSignal = (aborted: boolean) => {
+      const controller = new AbortController();
+      const variables = { [Symbol.for('@launchdarkly/ai-server:run-report')]: { signal: controller.signal } };
+      const toolHandlers = handlers();
+      toolHandlers.badTool.mockImplementation(async () => {
+        if (aborted) controller.abort();
+        throw new Error('tool broke');
+      });
+      return { variables, toolHandlers };
+    };
+
+    it.each(runSignalCases)('ends a plain tool Error $errorType when the run signal aborted is $aborted', async ({
+      aborted,
+    }) => {
+      mockResponsesCreate
+        .mockResolvedValueOnce(toolTurn('call_ok', 'okTool'))
+        .mockResolvedValueOnce(toolTurn('call_bad', 'badTool'));
+      const { variables, toolHandlers } = withRunSignal(aborted);
+
+      await expect(
+        createOpenAIMessagesHandler({ captureContent: true })(twoToolConfig as never, 'q', toolHandlers, variables),
+      ).rejects.toThrow('tool broke');
+
+      assertToolSpans(aborted);
+    });
+
+    it.each(runSignalCases)('does the same on the streaming path with the run signal aborted is $aborted', async ({
+      aborted,
+    }) => {
+      mockResponsesStream
+        .mockReturnValueOnce(makeStreamMock([], toolTurn('call_ok', 'okTool')))
+        .mockReturnValueOnce(makeStreamMock([], toolTurn('call_bad', 'badTool')));
+      const { variables, toolHandlers } = withRunSignal(aborted);
+
+      const gen = createOpenAIMessagesHandler({ captureContent: true }).stream?.(
+        twoToolConfig as never,
+        'q',
+        toolHandlers,
+        variables,
+      ) as AsyncGenerator<unknown>;
+      await expect(collectStream(gen)).rejects.toThrow('tool broke');
+
+      assertToolSpans(aborted);
+    });
+
     it('does the same on the streaming path', async () => {
       mockResponsesStream
         .mockReturnValueOnce(makeStreamMock([], toolTurn('call_ok', 'okTool')))

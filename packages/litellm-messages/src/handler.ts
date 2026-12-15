@@ -469,7 +469,7 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
                     content: typeof result === 'string' ? result : JSON.stringify(result),
                   };
                 } catch (error) {
-                  failToolSpan(toolSpan, error);
+                  failToolSpan(toolSpan, error, signal?.aborted);
                   throw error;
                 }
               }),
@@ -515,7 +515,8 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
         : { tools: [], executableTools: new Map<string, ExecutableTool>() };
       const usage = { input_tokens: 0, output_tokens: 0 };
       let usageReported = false;
-      reportSpentUsage(variables, () => (usageReported ? rootUsage(usage) : undefined));
+      // Aborts when the caller cancels the run (a shadow's timeout): a tool failing after it is `cancelled`.
+      const signal = reportSpentUsage(variables, () => (usageReported ? rootUsage(usage) : undefined));
       let client: CompatibleClient;
       let activeStream: ChatStream | undefined;
       let output = '';
@@ -591,7 +592,7 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
                   content: typeof result === 'string' ? result : JSON.stringify(result),
                 };
               } catch (error) {
-                failToolSpan(toolSpan, error);
+                failToolSpan(toolSpan, error, signal?.aborted);
                 throw error;
               }
             }),

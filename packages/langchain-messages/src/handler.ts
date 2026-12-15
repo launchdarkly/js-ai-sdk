@@ -593,7 +593,7 @@ function createLangChainMessagesHandlerInternal(
                   toolSpan.end();
                   return new ToolMessage({ tool_call_id: tc.id ?? tc.name, content: toolResultString(result) });
                 } catch (err) {
-                  failToolSpan(toolSpan, err);
+                  failToolSpan(toolSpan, err, signal?.aborted);
                   throw err;
                 }
               }),
@@ -639,7 +639,8 @@ function createLangChainMessagesHandlerInternal(
       const endedSpans = new Set<Span>();
       let openModelSpan: Span | undefined;
       const runUsage = createRunUsage();
-      reportSpentUsage(variables, runUsage);
+      // Aborts when the caller cancels the run (a shadow's timeout): a tool failing after it is `cancelled`.
+      const signal = reportSpentUsage(variables, runUsage);
 
       const initialMessages = buildMessages(config, userInput, variables, history);
       if (captureContent) {
@@ -812,7 +813,7 @@ function createLangChainMessagesHandlerInternal(
                 toolSpan.end();
                 return new ToolMessage({ tool_call_id: tc.id ?? tc.name, content: toolResultString(result) });
               } catch (err) {
-                failToolSpan(toolSpan, err);
+                failToolSpan(toolSpan, err, signal?.aborted);
                 throw err;
               }
             }),

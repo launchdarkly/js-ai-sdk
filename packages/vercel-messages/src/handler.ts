@@ -254,6 +254,7 @@ function buildTools(
   handlers: Record<string, ToolHandlerFn | NativeTool>,
   parentSpan: Span,
   captureContent: boolean,
+  signal: AbortSignal | undefined,
 ): { tools: ToolSet; definitions: ToolDefinitionInput[] } {
   const available = toolDefinitions(configTools ?? {}, handlers);
   const tools = Object.fromEntries(
@@ -278,7 +279,7 @@ function buildTools(
             toolSpan.end();
             return result;
           } catch (error) {
-            failToolSpan(toolSpan, error);
+            failToolSpan(toolSpan, error, signal?.aborted);
             throw error;
           }
         },
@@ -350,7 +351,13 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
         try {
           const system = systemInstructions(configRep, variables);
           const messages = buildMessages(configRep, userInput, variables, history);
-          const { tools, definitions } = buildTools(configRep.tools, toolHandlers, rootSpan, captureContent);
+          const { tools, definitions } = buildTools(
+            configRep.tools,
+            toolHandlers,
+            rootSpan,
+            captureContent,
+            spend.signal,
+          );
           setInputContentAttributes(rootSpan, captureContent, {
             systemInstructions: system,
             messages: spanMessages(messages),
@@ -411,7 +418,13 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
       try {
         const system = systemInstructions(configRep, variables);
         const messages = buildMessages(configRep, userInput, variables, history);
-        const { tools, definitions } = buildTools(configRep.tools, toolHandlers, rootSpan, captureContent);
+        const { tools, definitions } = buildTools(
+          configRep.tools,
+          toolHandlers,
+          rootSpan,
+          captureContent,
+          spend.signal,
+        );
         setInputContentAttributes(rootSpan, captureContent, {
           systemInstructions: system,
           messages: spanMessages(messages),

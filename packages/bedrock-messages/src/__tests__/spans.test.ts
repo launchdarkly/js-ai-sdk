@@ -233,5 +233,73 @@ describe('bedrock-messages span tree against a real tracer', () => {
       expect(tool.attributes['gen_ai.tool.call.result']).toBeUndefined();
       expect(tool.events.map((e) => e.name)).toContain('exception');
     });
+
+    // The run's signal is the caller's cancellation (a shadow's timeout). Once it has aborted, whatever
+    // a tool throws, even a plain Error, is that cancellation; with the signal live it is a tool failure.
+    const runSignalCases = [
+      { aborted: true, errorType: 'cancelled' },
+      { aborted: false, errorType: 'tool_error' },
+    ];
+    const withRunSignal = (aborted: boolean) => {
+      const controller = new AbortController();
+      const variables = { [Symbol.for('@launchdarkly/ai-server:run-report')]: { signal: controller.signal } };
+      const toolHandlers = {
+        badTool: vi.fn().mockImplementation(async () => {
+          if (aborted) controller.abort();
+          throw new Error('tool broke');
+        }),
+      };
+      return { variables, toolHandlers };
+    };
+    const assertPlainErrorSpan = (aborted: boolean) => {
+      const [tool] = named('execute_tool');
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
+      expect(tool.attributes['error.type']).toBe(aborted ? 'cancelled' : 'tool_error');
+      expect(tool.attributes['launchdarkly.run.cancelled']).toBe(aborted ? true : undefined);
+      expect(tool.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(tool.events.map((e) => e.name)).toContain('exception');
+    };
+
+    it.each(runSignalCases)('ends a plain tool Error $errorType when the run signal aborted is $aborted', async ({
+      aborted,
+    }) => {
+      mockSend.mockResolvedValueOnce(toolTurn('badTool'));
+      const { variables, toolHandlers } = withRunSignal(aborted);
+
+      await expect(
+        createBedrockMessagesHandler({ captureContent: true })(config as never, 'q', toolHandlers, variables),
+      ).rejects.toThrow('tool broke');
+
+      assertPlainErrorSpan(aborted);
+    });
+
+    it.each(runSignalCases)('does the same on the streaming path with the run signal aborted is $aborted', async ({
+      aborted,
+    }) => {
+      mockSend.mockResolvedValueOnce({
+        stream: (async function* () {
+          yield {
+            contentBlockStart: { contentBlockIndex: 0, start: { toolUse: { toolUseId: 'tu_1', name: 'badTool' } } },
+          };
+          yield { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: '{"q":1}' } } } };
+          yield { messageStop: { stopReason: 'tool_use' } };
+        })(),
+      });
+      const { variables, toolHandlers } = withRunSignal(aborted);
+
+      const gen = createBedrockMessagesHandler({ captureContent: true }).stream?.(
+        config as never,
+        'q',
+        toolHandlers,
+        variables,
+      ) as AsyncGenerator<unknown>;
+      await expect(
+        (async () => {
+          for await (const _event of gen);
+        })(),
+      ).rejects.toThrow('tool broke');
+
+      assertPlainErrorSpan(aborted);
+    });
   });
 });

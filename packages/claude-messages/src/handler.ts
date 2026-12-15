@@ -666,7 +666,7 @@ function createClaudeMessagesHandlerInternal({
               toolSpan.end();
               return { type: 'tool_result' as const, tool_use_id: toolUse.id, content: toolResultString(result) };
             } catch (err) {
-              failToolSpan(toolSpan, err);
+              failToolSpan(toolSpan, err, signal?.aborted);
               throw err;
             }
           }),
@@ -849,7 +849,7 @@ function createClaudeMessagesHandlerInternal({
                   toolSpan.end();
                   return { type: 'tool_result' as const, tool_use_id: toolUse.id, content: toolResultString(result) };
                 } catch (err) {
-                  failToolSpan(toolSpan, err);
+                  failToolSpan(toolSpan, err, runUsage.signal?.aborted);
                   throw err;
                 }
               }),
