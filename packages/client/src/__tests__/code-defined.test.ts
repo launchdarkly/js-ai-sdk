@@ -242,13 +242,35 @@ describe('resolvePrompt: what each served condition returns', () => {
     expect(events(client)).toEqual([]);
   });
 
-  it('keeps the code instruction string when the served variation has no system text to give it', async () => {
+  it('runs the variation messages, not the code prompt, when it has empty instructions and messages', async () => {
+    const withMessages = variation('candidate', {
+      instructions: '',
+      messages: [
+        { role: 'system', content: 'Served system for {{ldContext.key}}.' },
+        { role: 'user', content: 'Example question.' },
+      ],
+    });
+    await initClient(makeClient({ 'prompt-key': withMessages }));
+    // An instruction string holds the system text; the non-system message is dropped with a warning.
+    expect(await resolvePrompt(CODE_PROMPT, ARGS)).toMatchObject({
+      prompt: 'Served system for u1.',
+      source: 'variation',
+    });
+    const codeMessages = [{ role: 'system', content: CODE_PROMPT }] as Message[];
+    expect((await resolvePrompt(codeMessages, ARGS)).prompt).toEqual([
+      { role: 'system', content: 'Served system for u1.' },
+      { role: 'user', content: 'Example question.' },
+    ]);
+  });
+
+  it('maps only non-system variation messages to an empty instruction string, not the code prompt', async () => {
     const onlyTurns = variation('candidate', {
       instructions: undefined,
       messages: [{ role: 'user', content: 'Example question.' }],
     });
     await initClient(makeClient({ 'prompt-key': onlyTurns }));
-    expect(await resolvePrompt(CODE_PROMPT, ARGS)).toMatchObject({ prompt: CODE_PROMPT, source: 'variation' });
+    expect(await resolvePrompt(CODE_PROMPT, ARGS)).toMatchObject({ prompt: '', source: 'variation' });
+    expect(codeLogs('warn').some((c) => String(c[0]).includes('non-system messages'))).toBe(true);
   });
 
   it('treats a key that differs from linkedVariation only by case as another variation', async () => {

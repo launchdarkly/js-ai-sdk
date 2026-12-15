@@ -161,12 +161,24 @@ describe('resolveLangChainPrompt: what each served condition returns', () => {
     expect(codeLogs('warn')).toHaveLength(1);
   });
 
-  it('keeps the code prompt when the served variation defines none', async () => {
-    await serve(
-      variation('candidate', { instructions: '', messages: [{ role: 'user', content: 'Example question.' }] }),
-    );
+  it('keeps the code prompt when the served variation has empty instructions and no messages', async () => {
+    await serve(variation('candidate', { instructions: '' }));
     const resolved = await resolveLangChainPrompt(CODE_PROMPT, ARGS);
     expect(resolved).toMatchObject({ prompt: CODE_PROMPT, source: 'variation', variationKey: 'candidate' });
+  });
+
+  it('runs the variation messages when it has empty instructions and messages', async () => {
+    await serve(
+      variation('candidate', {
+        instructions: '',
+        messages: [
+          { role: 'system', content: 'Served system.' },
+          { role: 'user', content: 'Example question.' },
+        ],
+      }),
+    );
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, ARGS);
+    expect(resolved).toMatchObject({ prompt: 'Served system.', source: 'variation' });
   });
 
   it('keeps the code prompt, tracked under the served variation, when it defines neither instructions nor messages', async () => {

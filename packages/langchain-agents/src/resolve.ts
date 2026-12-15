@@ -119,7 +119,7 @@ export async function resolveLangChainPrompt(
         return fallback();
       }
       // A variation that defines no prompt keeps the code's.
-      servedPrompt = resolution.instructions() || prompt;
+      servedPrompt = resolution.instructions() ?? prompt;
       if (config.tools && Object.keys(config.tools).length > 0) {
         resolution.warnOnce(
           `langchain-tools\0${resolution.variationKey}`,

@@ -40,6 +40,7 @@ export function mapVariationOntoOptions(
   options: Options,
   config: AiConfigRep,
   instructions: string | undefined,
+  warnOnce: (id: string, message: string) => void = () => {},
 ): Partial<Options> {
   const provider = (config.provider?.name ?? '').toLowerCase();
   if (provider !== 'anthropic' && provider !== 'bedrock') {
@@ -67,26 +68,22 @@ export function mapVariationOntoOptions(
     changes.env = options.env ? { ...options.env, [MAX_OUTPUT_TOKENS_ENV]: env[MAX_OUTPUT_TOKENS_ENV] } : env;
   }
 
-  if (config.tools) {
-    // The variation selects among the code's tools: the names in `allowedTools` and in a `tools`
-    // list. `allowedTools` only pre-approves a tool and does not take it out of the model's context,
-    // so a tool the variation does not select also goes into `disallowedTools`, which removes it,
+  const selection = toolSelection(options, config, warnOnce);
+  if (selection) {
+    // `allowedTools` only pre-approves a tool and does not take it out of the model's context, so a
+    // code tool the variation does not select also goes into `disallowedTools`, which removes it,
     // and out of a `tools` list.
-    const keys = new Set(Object.keys(config.tools));
-    const selected = (name: string) => keys.has(toolKey(name));
-    const listed = Array.isArray(options.tools) ? options.tools : [];
-    const unselected = [...new Set([...(options.allowedTools ?? []), ...listed])].filter((name) => !selected(name));
+    const { selected, unselected } = selection;
     if (options.allowedTools) changes.allowedTools = options.allowedTools.filter(selected);
     if (Array.isArray(options.tools)) changes.tools = options.tools.filter(selected);
     else {
       // No list (unset, or a preset): Claude Code would offer its default built-in tools, which the
-      // selection could not otherwise remove. The built-ins offered become the selected ones: every
-      // key the variation selects, since the code had its built-ins by default. A key can name both a
-      // built-in and an MCP tool (`Read` and `mcp__files__Read`), and Claude Code ignores a name in
-      // `tools` that is not one of its built-ins, so none is left out. MCP tools come from the code's
-      // MCP servers, which are kept.
-      const fromAllowed = (options.allowedTools ?? []).filter((name) => selected(name) && !name.startsWith('mcp__'));
-      changes.tools = [...new Set([...fromAllowed, ...keys])];
+      // selection could not otherwise remove. `tools` becomes every selected name: each key, since
+      // the code had its built-ins by default, and the qualified MCP names the keys matched. A key
+      // can name both a built-in and an MCP tool (`Read` and `mcp__files__Read`), and Claude Code
+      // ignores a name in `tools` that is not one of its built-ins, so none is left out. MCP tools
+      // come from the code's MCP servers, which are kept.
+      changes.tools = [...selection.names];
     }
     if (unselected.length > 0) {
       const disallowed = options.disallowedTools ?? [];
@@ -99,6 +96,68 @@ export function mapVariationOntoOptions(
 /** The reason a call to a tool the served variation does not select is denied with. */
 export const UNSELECTED_TOOL_REASON = 'This tool is not enabled for this configuration.';
 
+/** The selection a variation with `tools` makes among the code's tools. */
+type ToolSelection = {
+  /** Whether the variation selects `name`, a tool name as Claude Code reports it. */
+  selected: (name: string) => boolean;
+  /** The code tools (from `allowedTools` and a `tools` list) the variation does not select. */
+  unselected: string[];
+  /** The selected names for `tools`: each key, the qualified MCP names they matched, and `Skill`. */
+  names: Set<string>;
+};
+
+/**
+ * Matches a variation's tool keys against the code's tools. A key matches a tool by its own name.
+ * For a custom tool on one of the code's MCP servers, which Claude names `mcp__<server>__<tool>`,
+ * the short `<tool>` key matches it and is translated to the qualified name. When two of the
+ * code's servers define the same short name, only the qualified key matches: the short key
+ * matches neither, and is logged once per variation key. When the code enables skills, `Skill`
+ * stays selected whatever the variation selects. `undefined` when the variation selects nothing.
+ */
+function toolSelection(
+  options: Options,
+  config: AiConfigRep,
+  warnOnce: (id: string, message: string) => void = () => {},
+): ToolSelection | undefined {
+  if (!config.tools) return undefined;
+  const keys = Object.keys(config.tools);
+  const listed = Array.isArray(options.tools) ? options.tools : [];
+  const codeNames = [...new Set([...(options.allowedTools ?? []), ...listed])];
+  const qualifiedByShort = new Map<string, string[]>();
+  for (const name of codeNames) {
+    if (!name.startsWith('mcp__') || toolKey(name) === name) continue;
+    const short = toolKey(name);
+    qualifiedByShort.set(short, [...(qualifiedByShort.get(short) ?? []), name]);
+  }
+  const names = new Set<string>();
+  for (const key of keys) {
+    names.add(key);
+    const qualified = qualifiedByShort.get(key) ?? [];
+    if (qualified.length === 1) names.add(qualified[0]);
+    else if (qualified.length > 1) {
+      warnOnce(
+        `ambiguous-tool\0${key}`,
+        `The variation's tool "${key}" names a tool on more than one MCP server (${qualified.join(', ')}). It matches none of them; use the qualified name.`,
+      );
+    }
+  }
+  const skills = options.skills;
+  const skillsOn = skills === 'all' || (Array.isArray(skills) && skills.length > 0) || codeNames.includes('Skill');
+  if (skillsOn) names.add('Skill');
+  const ambiguous = new Set(
+    [...qualifiedByShort].filter(([, qualified]) => qualified.length > 1).map(([short]) => short),
+  );
+  const selected = (name: string) => {
+    if (names.has(name)) return true;
+    // An MCP tool the code did not list (one of an in-process server's tools, say) matches its
+    // short key, unless that short name is ambiguous among the code's servers.
+    if (!name.startsWith('mcp__') || codeNames.includes(name)) return false;
+    const short = toolKey(name);
+    return keys.includes(short) && !ambiguous.has(short);
+  };
+  return { selected, unselected: codeNames.filter((name) => !selected(name)), names };
+}
+
 /**
  * Which tool calls to deny when the served variation selects among the code's tools: a code tool
  * it does not select (from `allowedTools` and a `tools` list), and any MCP tool it does not select.
@@ -110,12 +169,10 @@ export function unselectedToolCalls(
   options: Options,
   config: AiConfigRep,
 ): ((toolName: string) => boolean) | undefined {
-  if (!config.tools) return undefined;
-  const keys = new Set(Object.keys(config.tools));
-  const selected = (name: string) => keys.has(toolKey(name));
-  const listed = Array.isArray(options.tools) ? options.tools : [];
-  const unselected = new Set([...(options.allowedTools ?? []), ...listed].filter((name) => !selected(name)));
-  return (name) => unselected.has(name) || (name.startsWith('mcp__') && !selected(name));
+  const selection = toolSelection(options, config);
+  if (!selection) return undefined;
+  const unselected = new Set(selection.unselected);
+  return (name) => unselected.has(name) || (name.startsWith('mcp__') && !selection.selected(name));
 }
 
 type Resolution = Awaited<ReturnType<typeof resolveCodeDefinedInternal>>;
@@ -201,7 +258,7 @@ export async function resolveClaudeAgentOptions(options: Options, args: ResolveO
     let denied: ((toolName: string) => boolean) | undefined;
     if (resolution.source === 'variation') {
       try {
-        changes = mapVariationOntoOptions(options, resolution.config, resolution.instructions());
+        changes = mapVariationOntoOptions(options, resolution.config, resolution.instructions(), resolution.warnOnce);
         denied = unselectedToolCalls(options, resolution.config);
       } catch (err) {
         if (err instanceof CannotRunError) {

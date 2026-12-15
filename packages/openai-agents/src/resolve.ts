@@ -294,6 +294,16 @@ type HeldRun = { holdAfterSuccess(): void; releaseAfterSuccess(): void };
 /** The runs of one `Runner.run` call whose judges and shadows wait for it to return. */
 const runnerCalls = new AsyncLocalStorage<{ held: Set<HeldRun> }>();
 let runnerWatched = false;
+let unwrappedRun: ((...args: unknown[]) => Promise<unknown>) | undefined;
+
+/**
+ * @internal For tests: runs `Runner.prototype.run` as it was before this package wrapped it, as a
+ * Runner from another copy of `@openai/agents` would.
+ */
+export function runUnwrappedForTesting(runner: unknown, ...args: unknown[]): Promise<unknown> {
+  if (!unwrappedRun) throw new Error('Runner.prototype.run is not wrapped yet');
+  return unwrappedRun.apply(runner, args);
+}
 
 /**
  * Wraps `Runner.prototype.run` once, process-wide, so a copy's judges and shadows start only once
@@ -308,6 +318,7 @@ function watchRunnerCalls(): void {
   runnerWatched = true;
   const proto = Runner.prototype as unknown as { run: (...args: unknown[]) => Promise<unknown> };
   const original = proto.run;
+  unwrappedRun = original;
   proto.run = function (this: unknown, ...args: unknown[]) {
     const scope = { held: new Set<HeldRun>() };
     const release = () => {
@@ -339,12 +350,15 @@ function watchRunnerCalls(): void {
   };
 }
 
-/** Holds `run`'s judges and shadows until the `Runner.run` call it runs in returns. */
+/**
+ * Holds `run`'s judges and shadows until the `Runner.run` call it runs in returns. A run outside
+ * any wrapped call (a Runner from another copy of `@openai/agents`) gives no such signal, so its
+ * judges and shadows wait for `runTimeoutSeconds`, and `shutdown()` drops them: they never start
+ * while that Runner may still be working.
+ */
 function holdUntilRunnerReturns(run: HeldRun): void {
-  const scope = runnerCalls.getStore();
-  if (!scope) return;
   run.holdAfterSuccess();
-  scope.held.add(run);
+  runnerCalls.getStore()?.held.add(run);
 }
 
 /**

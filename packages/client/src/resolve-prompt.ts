@@ -166,8 +166,8 @@ export async function resolvePrompt<P extends string | Message[]>(
     } else {
       served = typeof prompt === 'string' ? resolution.instructions() : resolution.messages();
     }
-    // A variation that defines no prompt (empty instructions, or no messages) keeps the code's.
-    if (served === undefined || served === '' || (Array.isArray(served) && served.length === 0)) {
+    // A variation that defines no prompt (empty or missing instructions and no messages) keeps the code's.
+    if (served === undefined) {
       served = typeof prompt === 'string' ? prompt : [...prompt];
     }
     const model = linked ? (args.model ?? config.model.name) : config.model.name;

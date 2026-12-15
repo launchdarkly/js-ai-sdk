@@ -17,7 +17,7 @@ import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-ho
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetCodeDefinedForTesting, waitForCodeRunsForTesting } from '../../../client/src/code-defined.js';
-import { mapVariationOntoOptions, readTurns, resolveClaudeAgentOptions } from '../resolve.js';
+import { mapVariationOntoOptions, readTurns, resolveClaudeAgentOptions, unselectedToolCalls } from '../resolve.js';
 
 const CONTEXT: LDContext = { kind: 'user', key: 'u1' };
 const BOOKKEEPING = new Set(['$ld:ai:sdk:usage', '$ld:ai:sdk:info']);
@@ -192,7 +192,7 @@ describe('resolveClaudeAgentOptions: what each served condition returns', () => 
     // The code left `tools` unset, so Claude Code would offer its default built-ins: `tools` becomes
     // the selected keys, which Claude Code reads as built-in names and ignores otherwise. The code's
     // MCP servers are kept.
-    expect(copy.tools).toEqual(['lookup']);
+    expect(copy.tools).toEqual(['lookup', 'mcp__tools__lookup']);
   });
 
   it('denies calls to the tools the variation does not select, after the code PreToolUse hooks run', async () => {
@@ -268,6 +268,19 @@ describe('resolveClaudeAgentOptions: what each served condition returns', () => 
     expect(copy.systemPrompt).toBe(CODE_PROMPT);
     expect(copy.model).toBe('claude-sonnet-4-5');
     expect(copy.hooks?.Stop).toHaveLength(2);
+  });
+
+  it('runs the variation messages as the system prompt when it has empty instructions and messages', async () => {
+    await serve(
+      variation('candidate', {
+        instructions: '',
+        messages: [
+          { role: 'system', content: 'Served system.' },
+          { role: 'user', content: 'Example.' },
+        ],
+      }),
+    );
+    expect((await resolveClaudeAgentOptions(codeOptions(), ARGS)).systemPrompt).toBe('Served system.');
   });
 
   it('returns the code options, untracked, on a variation with no prompt that is invalid for another reason', async () => {
@@ -785,7 +798,7 @@ describe('mapVariationOntoOptions', () => {
     const servers = { tools: { type: 'stdio' as const, command: 'x' } };
     for (const tools of [undefined, { type: 'preset' as const, preset: 'claude_code' as const }]) {
       const changes = mapVariationOntoOptions({ allowedTools, tools, mcpServers: servers }, selecting, undefined);
-      expect(changes.tools).toEqual(['Read', 'lookup']);
+      expect(changes.tools).toEqual(['lookup', 'mcp__tools__lookup', 'Read']);
       expect(changes.allowedTools).toEqual(['mcp__tools__lookup', 'Read']);
       expect(changes.disallowedTools).toEqual(['Bash']);
       expect(changes).not.toHaveProperty('mcpServers');
@@ -807,7 +820,7 @@ describe('mapVariationOntoOptions', () => {
       undefined,
     );
     // Every selected default built-in stays.
-    expect(changes.tools).toEqual(['Read', 'WebSearch', 'Task', 'lookup']);
+    expect(changes.tools).toEqual(['Read', 'WebSearch', 'Task', 'lookup', 'mcp__tools__lookup']);
     expect(changes.disallowedTools).toEqual(['Bash']);
   });
 
@@ -818,9 +831,73 @@ describe('mapVariationOntoOptions', () => {
       undefined,
     );
     // `Read` names both the built-in and `mcp__files__Read`: both stay.
-    expect(changes.tools).toEqual(['Read']);
+    expect(changes.tools).toEqual(['Read', 'mcp__files__Read']);
     expect(changes.allowedTools).toEqual(['mcp__files__Read']);
     expect(changes).not.toHaveProperty('disallowedTools');
+  });
+
+  describe('MCP tool keys', () => {
+    const selecting = (...keys: string[]) =>
+      config({ tools: Object.fromEntries(keys.map((key) => [key, { name: key, type: 'function' }])) });
+
+    it('translates a short key to the qualified name of the one MCP tool it names, everywhere', () => {
+      const code = { allowedTools: ['mcp__files__search', 'mcp__files__write', 'Read'] };
+      const changes = mapVariationOntoOptions(code, selecting('search'), undefined);
+      expect(changes.allowedTools).toEqual(['mcp__files__search']);
+      expect(changes.tools).toEqual(['search', 'mcp__files__search']);
+      expect(changes.disallowedTools).toEqual(['mcp__files__write', 'Read']);
+      const denied = unselectedToolCalls(code, selecting('search'));
+      expect(denied?.('mcp__files__search')).toBe(false);
+      expect(denied?.('mcp__files__write')).toBe(true);
+    });
+
+    it('matches neither tool for a short key two servers define, logging once, and only the qualified key', () => {
+      const code = { allowedTools: ['mcp__a__search', 'mcp__b__search'] };
+      const warn = vi.fn();
+      const short = mapVariationOntoOptions(code, selecting('search'), undefined, warn);
+      expect(short.allowedTools).toEqual([]);
+      expect(short.disallowedTools).toEqual(['mcp__a__search', 'mcp__b__search']);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toBe('ambiguous-tool\0search');
+      expect(unselectedToolCalls(code, selecting('search'))?.('mcp__a__search')).toBe(true);
+
+      const qualified = mapVariationOntoOptions(code, selecting('mcp__b__search'), undefined);
+      expect(qualified.allowedTools).toEqual(['mcp__b__search']);
+      expect(qualified.disallowedTools).toEqual(['mcp__a__search']);
+      const denied = unselectedToolCalls(code, selecting('mcp__b__search'));
+      expect(denied?.('mcp__b__search')).toBe(false);
+      expect(denied?.('mcp__a__search')).toBe(true);
+    });
+
+    it('matches an unlisted tool of an MCP server by its short key at call time', () => {
+      const denied = unselectedToolCalls({ allowedTools: ['Read'] }, selecting('lookup'));
+      expect(denied?.('mcp__tools__lookup')).toBe(false);
+      expect(denied?.('mcp__tools__write')).toBe(true);
+    });
+
+    it('logs an ambiguous short key once per variation key through the resolved copy', async () => {
+      await serve(variation('candidate', { tools: { search: { name: 'search', type: 'function', parameters: {} } } }));
+      const options: Options = { allowedTools: ['mcp__a__search', 'mcp__b__search'] };
+      await resolveClaudeAgentOptions(options, ARGS);
+      await resolveClaudeAgentOptions(options, ARGS);
+      expect(codeLogs('warn').filter((c) => String(c[0]).includes('more than one MCP server'))).toHaveLength(1);
+    });
+  });
+
+  it('keeps Skill in tools when the code enables skills, whatever the variation selects', () => {
+    const selecting = config({ tools: { Read: { name: 'Read', type: 'function' } } });
+    for (const code of [
+      { skills: 'all' as const },
+      { skills: ['review'] },
+      { allowedTools: ['Read', 'Skill'] },
+      { tools: ['Read', 'Skill'] },
+    ]) {
+      const changes = mapVariationOntoOptions(code, selecting, undefined);
+      expect(changes.tools).toContain('Skill');
+      expect(changes.disallowedTools ?? []).not.toContain('Skill');
+      expect(unselectedToolCalls(code, selecting)?.('Skill')).toBe(false);
+    }
+    expect(mapVariationOntoOptions({}, selecting, undefined).tools).not.toContain('Skill');
   });
 
   it('adds no disallowedTools when the variation selects every code tool', () => {

@@ -31,7 +31,7 @@ import { resetCodeDefinedForTesting, waitForCodeRunsForTesting } from '../../../
 import { mapVariationOntoAgent } from '../agent-mapping.js';
 import { createOpenAIAgentsHandler } from '../handler.js';
 import { toOpenAIAgents } from '../native-graph.js';
-import { resolveOpenAIAgent } from '../resolve.js';
+import { resolveOpenAIAgent, runUnwrappedForTesting } from '../resolve.js';
 
 process.env.OPENAI_API_KEY ??= 'test-key-not-used';
 
@@ -367,6 +367,19 @@ describe('tracking the app runs', () => {
     expect(events(client)[0][1]).toMatchObject({ variationKey: 'candidate' });
   });
 
+  it('runs the variation messages, as instructions, when it has empty instructions and messages', async () => {
+    await serve(
+      variation('candidate', {
+        instructions: '',
+        messages: [
+          { role: 'system', content: 'Served system.' },
+          { role: 'user', content: 'Example.' },
+        ],
+      }),
+    );
+    expect((await resolveOpenAIAgent(codeAgent(), ARGS)).instructions).toBe('Served system.');
+  });
+
   it('runs the code agent untracked on a variation with no prompt that is invalid for another reason', async () => {
     await serve(variation('candidate', { instructions: undefined, model: 'not-an-object' }));
     const agent = codeAgent();
@@ -592,6 +605,66 @@ describe('judges and shadows', () => {
       } finally {
         setTracingDisabled(true);
       }
+    });
+
+    it('starts the shadows, and no judge, when the call rejects after the copy handed off', async () => {
+      const order: string[] = [];
+      const shadowed = {
+        ...variation('code', { judgeConfiguration: { judges: [{ key: 'judge', samplingRate: 1 }] } }),
+        shadowConfiguration: {
+          shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+          variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+        },
+      };
+      const judge = handlerFor('JudgeProvider', 'messages', '{"score":1,"reasoning":"ok"}', () => order.push('judge'));
+      const shadow = handlerFor('ShadowProvider', 'agent', 'shadow', () => order.push('shadow'));
+      await serve(shadowed, { judge: judgeVariation });
+      const copy = await resolveOpenAIAgent(codeAgent(), { ...ARGS, handlers: [judge, shadow] });
+      const other = new Agent({ name: 'other', instructions: 'Other.', model: 'gpt-4o' });
+      copy.handoffs = [handoff(other)];
+      script.push(
+        () => call('transfer_to_other', '{}'),
+        async () => {
+          await new Promise((r) => setTimeout(r, 30));
+          throw new Error('other agent down');
+        },
+      );
+      await expect(run(copy, 'hi')).rejects.toThrow('other agent down');
+      order.push('rejected');
+      const rejectedAt = Date.now();
+      while (!order.includes('shadow') && Date.now() - rejectedAt < 1000) await new Promise((r) => setTimeout(r, 1));
+      await waitForCodeRunsForTesting();
+      expect(order).toEqual(['rejected', 'shadow']);
+      expect(Date.now() - rejectedAt).toBeLessThan(200);
+      // The copy's own run succeeded at the handoff.
+      expect(names(client).filter((n) => n === '$ld:ai:generation:success')).toHaveLength(1);
+    });
+
+    it('holds the judges of a copy run by a Runner it did not wrap until runTimeoutSeconds, never before', async () => {
+      const order: string[] = [];
+      const judge = handlerFor('JudgeProvider', 'messages', '{"score":1,"reasoning":"ok"}', () => order.push('judge'));
+      await serve(withJudge, { judge: judgeVariation });
+      const copy = await resolveOpenAIAgent(codeAgent(), { ...ARGS, handlers: [judge], runTimeoutSeconds: 0.3 });
+      script.push(() => text('answer'));
+      const startedAt = Date.now();
+      await runUnwrappedForTesting(new Runner(), copy, 'hi');
+      await new Promise((r) => setTimeout(r, 100));
+      expect(order).toEqual([]);
+      while (!order.includes('judge') && Date.now() - startedAt < 2000) await new Promise((r) => setTimeout(r, 5));
+      expect(order).toEqual(['judge']);
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(290);
+    });
+
+    it('drops the held judges of a copy run by a Runner it did not wrap at shutdown()', async () => {
+      const order: string[] = [];
+      const judge = handlerFor('JudgeProvider', 'messages', '{"score":1,"reasoning":"ok"}', () => order.push('judge'));
+      await serve(withJudge, { judge: judgeVariation });
+      const copy = await resolveOpenAIAgent(codeAgent(), { ...ARGS, handlers: [judge], runTimeoutSeconds: 0.2 });
+      script.push(() => text('answer'));
+      await runUnwrappedForTesting(new Runner(), copy, 'hi');
+      await shutdown();
+      await new Promise((r) => setTimeout(r, 350));
+      expect(order).toEqual([]);
     });
 
     it('starts the judges of a copy handed back to only once Runner.run has returned', async () => {
