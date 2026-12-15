@@ -290,10 +290,19 @@ function withTrackingHooks(
               maxTurnsCheck: 0,
               toolSpans: new Map(),
             };
-            run.onUnfinished((error) => {
+            // Ended by the fallback (timeout, release, shutdown(), beforeExit): the turns it completed
+            // are read from the transcript first, so their tokens are tracked too. The core bounds the wait.
+            run.onUnfinished(async (error) => {
+              if (runs.get(input.session_id) !== entry) return;
               runs.delete(input.session_id);
-              for (const { span } of entry.toolSpans.values()) failSpan(span, error);
+              for (const { span, settle } of entry.toolSpans.values()) {
+                span.setAttribute('error.type', 'tool_error');
+                failSpan(span, error);
+                settle({ error });
+              }
               entry.toolSpans.clear();
+              const turns = await readTurns(entry.transcriptPath, entry.transcriptOffset);
+              emitChatSpans(entry.run, turns, modelName(), captureContent);
             });
             runs.set(input.session_id, entry);
           }),

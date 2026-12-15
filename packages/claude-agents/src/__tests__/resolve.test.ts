@@ -417,6 +417,105 @@ describe('tracking a run', () => {
     expect(names(client).filter((n) => n === '$ld:ai:generation:success')).toHaveLength(1);
   });
 
+  describe('a run ended by the fallback tracks the tokens in its transcript', () => {
+    /** Starts a run and writes one completed model response, then nothing more. */
+    const startSilentRun = async (copy: Options) => {
+      writeFileSync(transcript, '');
+      await fire(copy, 'UserPromptSubmit', { prompt: 'hi' });
+      assistant(
+        'm1',
+        'claude-haiku-4-5',
+        { input_tokens: 10, output_tokens: 2 },
+        [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }],
+        '2026-01-01T00:00:01.000Z',
+      );
+      await fire(copy, 'PreToolUse', { tool_name: 'Read', tool_input: {}, tool_use_id: 't1' });
+    };
+    const FALLBACK = [
+      '$ld:ai:tool_call',
+      '$ld:ai:duration:total',
+      '$ld:ai:generation:error',
+      '$ld:ai:tokens:total',
+      '$ld:ai:tokens:input',
+      '$ld:ai:tokens:output',
+    ];
+    const expectTokens = () => {
+      expect(events(client).find(([n]) => n === '$ld:ai:tokens:total')?.[2]).toBe(12);
+      expect(roots()[0].attributes['error.type']).toBe('run_unfinished');
+      expect(roots()[0].attributes['gen_ai.usage.input_tokens']).toBe(10);
+      expect(spans().filter((sp) => sp.name.startsWith('chat '))).toHaveLength(1);
+      expect(spans().find((sp) => sp.name === 'execute_tool Read')?.attributes['error.type']).toBe('tool_error');
+    };
+
+    it('after runTimeoutSeconds', async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), { ...ARGS, runTimeoutSeconds: 0.02 });
+      await startSilentRun(copy);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(names(client)).toEqual(FALLBACK);
+      expectTokens();
+    });
+
+    it('on shutdown(), before the client is flushed', async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), { ...ARGS, runTimeoutSeconds: 600 });
+      await startSilentRun(copy);
+      let atFlush: string[] = [];
+      client.flush.mockImplementation(async () => {
+        atFlush = names(client);
+      });
+      await shutdown();
+      expect(atFlush).toEqual(FALLBACK);
+      expectTokens();
+    });
+
+    it('on beforeExit, before the client is flushed', async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), { ...ARGS, runTimeoutSeconds: 600 });
+      await startSilentRun(copy);
+      let atFlush: string[] = [];
+      client.flush.mockImplementation(async () => {
+        atFlush = names(client);
+      });
+      process.emit('beforeExit', 0);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(atFlush).toEqual(FALLBACK);
+      expectTokens();
+    });
+
+    it('when the options are released', async () => {
+      let finalize: ((held: unknown) => void) | undefined;
+      const registered: unknown[] = [];
+      vi.stubGlobal(
+        'FinalizationRegistry',
+        class {
+          constructor(cb: (held: unknown) => void) {
+            finalize = cb;
+          }
+          register(_target: object, held: unknown) {
+            registered.push(held);
+          }
+        },
+      );
+      vi.resetModules();
+      try {
+        const server = await import('@launchdarkly/ai-server');
+        const fresh = await import('../resolve.js');
+        client = makeClient({ 'agent-key': variation('code') });
+        await server.initClient(client);
+        const copy = await fresh.resolveClaudeAgentOptions(codeOptions(), { ...ARGS, runTimeoutSeconds: 600 });
+        await startSilentRun(copy);
+        finalize?.(registered[0]);
+        await new Promise((r) => setTimeout(r, 40));
+        expect(names(client)).toEqual(FALLBACK);
+        expectTokens();
+        await server.shutdown();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+  });
+
   it('ends a run with no end signal once, after runTimeoutSeconds', async () => {
     await serve(variation('code'));
     const copy = await resolveClaudeAgentOptions(codeOptions(), { ...ARGS, runTimeoutSeconds: 0.02 });

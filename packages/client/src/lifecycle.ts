@@ -675,7 +675,8 @@ export async function shutdown(): Promise<void> {
   // and an init can be in flight without one, so shutdown() always leaves the
   // next initClient() starting from scratch. Dropping the init promise abandons
   // that attempt: it closes its own client when it finishes (see `startInit`).
-  runShutdownHooks();
+  // Run synchronously, before any await; what a hook still has to send is awaited below.
+  const hooksDone = runShutdownHooks();
   singleton.initPromise = null;
   // With or without a client: `configure` does not need one, so its defaults and the invocation
   // lock are reset here, before any await, on the same path as the rest of the singleton state.
@@ -688,6 +689,9 @@ export async function shutdown(): Promise<void> {
     resetAiSdkInfo();
     resetSdkUsage();
   }
+  // A hook's pending work, such as code-defined runs ended by shutdown, sends its events and ends
+  // its spans before telemetry shuts down and the client is flushed.
+  await hooksDone;
   // With or without a client: an in-flight init has already built its
   // provider, and the next init would otherwise reuse it with the old options.
   await shutdownTelemetry();

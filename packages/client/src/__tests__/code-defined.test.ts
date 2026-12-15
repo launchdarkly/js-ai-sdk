@@ -709,7 +709,63 @@ describe('the end-of-run fallback', () => {
     process.emit('beforeExit', 0);
     expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
     expect(root().attributes['error.type']).toBe('run_unfinished');
+    await new Promise((r) => setTimeout(r, 0));
     expect(client.flush).toHaveBeenCalled();
+  });
+
+  it('awaits an async cleanup before it sends the events, on beforeExit before the flush', async () => {
+    const { client, resolution } = await start();
+    const run = resolution.startRun();
+    const order: string[] = [];
+    client.flush.mockImplementation(async () => {
+      order.push('flush');
+    });
+    run.onUnfinished(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      run.addUsage({ input: 4, output: 2 });
+      order.push('usage read');
+    });
+    process.emit('beforeExit', 0);
+    expect(names(client)).toEqual([]);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(order).toEqual(['usage read', 'flush']);
+    expect(names(client)).toEqual([
+      '$ld:ai:duration:total',
+      '$ld:ai:generation:error',
+      '$ld:ai:tokens:total',
+      '$ld:ai:tokens:input',
+      '$ld:ai:tokens:output',
+    ]);
+  });
+
+  it('awaits an async cleanup on shutdown() before the client is flushed', async () => {
+    const { client, resolution } = await start();
+    const run = resolution.startRun();
+    run.onUnfinished(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      run.addUsage({ input: 4, output: 2 });
+    });
+    let tokensAtFlush = 0;
+    client.flush.mockImplementation(async () => {
+      tokensAtFlush = names(client).filter((n) => n.startsWith('$ld:ai:tokens:')).length;
+    });
+    await shutdown();
+    expect(tokensAtFlush).toBe(3);
+    expect(names(client).filter((n) => n === '$ld:ai:generation:error')).toHaveLength(1);
+  });
+
+  it('ends the run after a bounded wait when an async cleanup never settles', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, resolution } = await start(1);
+      resolution.startRun().onUnfinished(() => new Promise<void>(() => {}));
+      vi.advanceTimersByTime(1000);
+      expect(names(client)).toEqual([]);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('ends an open run when the returned copy is released', async () => {
@@ -737,11 +793,18 @@ describe('the end-of-run fallback', () => {
         tracerName: 'test',
         providerName: () => 'openai',
       });
-      resolution.startRun();
+      const run = resolution.startRun();
+      // An async cleanup, as a Claude copy reads its transcript, completes before the run ends.
+      run.onUnfinished(async () => {
+        await new Promise((r) => setTimeout(r, 5));
+        run.addUsage({ input: 3, output: 1 });
+      });
       resolution.watch({});
       finalize?.(registered[0]);
       finalize?.(registered[0]);
+      await new Promise((r) => setTimeout(r, 20));
       expect(client.track.mock.calls.filter((c) => c[0] === '$ld:ai:generation:error')).toHaveLength(1);
+      expect(client.track.mock.calls.find((c) => c[0] === '$ld:ai:tokens:total')?.[3]).toBe(4);
     } finally {
       await lifecycle.shutdown();
       vi.unstubAllGlobals();

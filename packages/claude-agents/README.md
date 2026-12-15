@@ -140,7 +140,7 @@ Your options are never changed. The copy's `hooks` gain LaunchDarkly's matchers 
 - **An abort** through the `abortController` you pass in your options ends every open run of those options as `cancelled`. Without one, Claude Code aborts with no signal the SDK can see.
 - **An interrupted run** (`query.interrupt()`) that you follow with another prompt on the same session ends as `cancelled` when that prompt arrives.
 - **A tool call that fails** marks its `execute_tool` span ERROR with `error.type` `tool_error`; the run goes on.
-- **A run that reports nothing more**, such as an interrupt with no next prompt, ends as `run_unfinished` when the options are released, after `runTimeoutSeconds` (default 600), on `shutdown()`, or when the process is about to exit with nothing left to do.
+- **A run that reports nothing more**, such as an interrupt with no next prompt, ends as `run_unfinished` when the options are released, after `runTimeoutSeconds` (default 600), on `shutdown()`, or when the process is about to exit with nothing left to do. The SDK first reads the turns the run completed from the transcript, waiting at most 2 seconds, so their tokens are tracked too, before `shutdown()` or the exit flushes the client.
 
 ## Agent Skills
 

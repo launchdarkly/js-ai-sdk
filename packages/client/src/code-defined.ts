@@ -108,7 +108,7 @@ type LogLevel = 'debug' | 'info' | 'warn' | 'error';
  */
 type CodeDefinedState = {
   logged: Set<string>;
-  openRuns: Set<{ unfinished(): void }>;
+  openRuns: Set<{ unfinished(): Promise<void> }>;
   background: Set<Promise<unknown>>;
 };
 const STATE_KEY = Symbol.for('@launchdarkly/ai-server:code-defined');
@@ -244,8 +244,12 @@ export type CodeRun = {
   addUsage(usage: Partial<SpanUsage>): void;
   /** Replaces the run total, when the framework reports one. */
   setUsage(usage: Partial<SpanUsage>): void;
-  /** Called once if the run is ended by the fallback, so the package can end its open child spans. */
-  onUnfinished(cleanup: (error: Error) => void): void;
+  /**
+   * Called once if the run is ended by the fallback, so the package can end its open child spans
+   * and report the usage it can still read. A cleanup that returns a promise is awaited, for at most
+   * {@link UNFINISHED_CLEANUP_MS}, before the run's events are sent.
+   */
+  onUnfinished(cleanup: (error: Error) => void | Promise<void>): void;
   /**
    * Ends the run as a success with its final output, and starts its judges and shadows. With
    * `outputKnown: false` the output could not be read, so the judges are skipped.
@@ -299,14 +303,23 @@ export function assertResolveOptions(options: ResolveOptions): void {
   assertSeconds('runTimeoutSeconds', options.runTimeoutSeconds ?? DEFAULT_RUN_TIMEOUT_SECONDS);
 }
 
-type RunState = { unfinished(): void };
+/**
+ * How long the fallback waits for a package's cleanup, such as reading the usage a Claude run
+ * wrote to its transcript, before it ends the run anyway. Bounded so a fallback never hangs.
+ */
+export const UNFINISHED_CLEANUP_MS = 2000;
+
+/** Ends a run through the fallback. Resolves once its events are tracked. */
+type RunState = { unfinished(): Promise<void> };
 
 /** Runs that have started and not ended, for `shutdown()`, and background judges and shadows, held until they settle. */
 const { openRuns, background } = shared();
 
+// Returns the runs' ends, which shutdown() awaits before it flushes the client.
 registerShutdownHook('Code-defined runs', () => {
-  for (const run of [...openRuns]) run.unfinished();
   background.clear();
+  const ends = [...openRuns].map((run) => run.unfinished());
+  return Promise.allSettled(ends).then(() => undefined);
 });
 
 /**
@@ -325,12 +338,14 @@ function watchProcessExit(): void {
   const onBeforeExit = () => {
     slot[key] = false;
     if (openRuns.size === 0) return;
-    for (const run of [...openRuns]) run.unfinished();
-    try {
-      void Promise.resolve(getClient().flush()).catch(() => {});
-    } catch {
-      // No client: nothing to flush.
-    }
+    // The pending ends keep the event loop alive until they settle; then the client is flushed.
+    void Promise.allSettled([...openRuns].map((run) => run.unfinished())).then(() => {
+      try {
+        return Promise.resolve(getClient().flush()).catch(() => {});
+      } catch {
+        // No client: nothing to flush.
+      }
+    });
   };
   g.process.once('beforeExit', onBeforeExit);
 }
@@ -338,7 +353,7 @@ function watchProcessExit(): void {
 const finalizer =
   typeof FinalizationRegistry === 'function'
     ? new FinalizationRegistry<Set<RunState>>((runs) => {
-        for (const run of [...runs]) run.unfinished();
+        for (const run of [...runs]) void run.unfinished();
       })
     : undefined;
 
@@ -570,10 +585,18 @@ function startRun(
   const usage: SpanUsage = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
   const recorder = new TrajectoryRecorder();
   if (start.availableTools) recorder.available.push(...start.availableTools);
-  const cleanups: Array<(error: Error) => void> = [];
+  const cleanups: Array<(error: Error) => void | Promise<void>> = [];
 
+  // The run's events go to the client it started on, so a fallback that ends it after shutdown()
+  // has released the client still sends them before that client is flushed.
+  let ldClient: ReturnType<typeof getClient> | undefined;
+  try {
+    ldClient = getClient();
+  } catch {
+    ldClient = undefined;
+  }
   const track = (eventKey: string, value: number, data: TrackData = trackData) =>
-    safely(eventKey, () => getClient().track(eventKey, userContext, data, value));
+    safely(eventKey, () => (ldClient ?? getClient()).track(eventKey, userContext, data, value));
 
   safely('root span', () => {
     noteAiInvocation();
@@ -595,7 +618,10 @@ function startRun(
     });
   });
 
-  const timer = setTimeout(() => state.unfinished(), (options.runTimeoutSeconds ?? DEFAULT_RUN_TIMEOUT_SECONDS) * 1000);
+  const timer = setTimeout(
+    () => void state.unfinished(),
+    (options.runTimeoutSeconds ?? DEFAULT_RUN_TIMEOUT_SECONDS) * 1000,
+  );
   (timer as { unref?: () => void }).unref?.();
 
   const finish = (): boolean => {
@@ -629,10 +655,32 @@ function startRun(
 
   const state: RunState = {
     unfinished() {
-      if (!finish()) return;
+      if (!finish()) return Promise.resolve();
       const error = new Error('The run reported no end: it failed, or was abandoned.');
-      for (const cleanup of cleanups) safely('child spans', () => cleanup(error));
-      endFailed(error, 'run_unfinished', lastSignalAt - startedAt);
+      const end = () => endFailed(error, 'run_unfinished', lastSignalAt - startedAt);
+      const pending: Promise<unknown>[] = [];
+      for (const cleanup of cleanups) {
+        safely('child spans', () => {
+          const result = cleanup(error);
+          if (result && typeof (result as Promise<void>).then === 'function') pending.push(result as Promise<void>);
+        });
+      }
+      // Synchronous cleanups end the run at once; an async one is awaited, bounded.
+      if (pending.length === 0) {
+        end();
+        return Promise.resolve();
+      }
+      let bound: ReturnType<typeof setTimeout> | undefined;
+      const waited = Promise.race([
+        Promise.allSettled(pending),
+        new Promise((resolve) => {
+          bound = setTimeout(resolve, UNFINISHED_CLEANUP_MS);
+        }),
+      ]);
+      return waited.then(() => {
+        clearTimeout(bound);
+        end();
+      });
     },
   };
   openRuns.add(state);
@@ -767,7 +815,13 @@ function startRun(
     },
     fail(error, { type, cancelled = false } = {}) {
       if (!finish()) return;
-      for (const cleanup of cleanups) safely('child spans', () => cleanup(asError(error)));
+      for (const cleanup of cleanups) {
+        safely('child spans', () => {
+          const result = cleanup(asError(error));
+          if (result && typeof (result as Promise<void>).catch === 'function')
+            void (result as Promise<void>).catch(() => {});
+        });
+      }
       endFailed(error, type ?? (cancelled ? 'cancelled' : codeRunErrorType(error)), Date.now() - startedAt);
     },
   };

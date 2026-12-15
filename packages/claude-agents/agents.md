@@ -287,7 +287,7 @@ The plugin's name comes from its directory's base name, so no manifest is writte
   - **`maxTurns`.** After each `PostToolUse` / `PostToolUseFailure`, when no tool call is open, the transcript is read: `maxTurns` responses whose last asks for tools that have all settled means the CLI is ending with `error_max_turns`, and the run fails with that type. The CLI writes the transcript a little behind its hooks, so the check repeats every 50 ms for up to 2 seconds while the run stays open and no tool call starts.
   - **Abort.** The copy listens on the app's own `abortController` (the options' field, when set) and fails every open run of the copy as `cancelled`.
   - **The next prompt.** A `UserPromptSubmit` on a session whose last run never ended fails that run first: `cancelled` when the transcript has Claude Code's `[Request interrupted by user` marker, `run_unfinished` otherwise.
-  - An interrupt in single-prompt mode, or any other end with no signal, goes to the core's fallback (`run_unfinished`).
+  - An interrupt in single-prompt mode, or any other end with no signal, goes to the core's fallback (`run_unfinished`). The copy's `onUnfinished` cleanup is async: it reads the run's turns from the transcript for `chat` spans and usage, and the core awaits it, for at most 2 seconds, before it sends the run's events.
 - **Tools** are tracked from `PreToolUse` / `PostToolUse` / `PostToolUseFailure`, under the tool key with any `mcp__<server>__` prefix removed.
 - **Thinking.** The handler turns thinking off when a config does not set it. On the code's options, the code's own `thinking` stays unless the variation sets one.
 
