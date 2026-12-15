@@ -270,6 +270,19 @@ describe('resolveClaudeAgentOptions: what each served condition returns', () => 
     expect(copy.hooks?.Stop).toHaveLength(2);
   });
 
+  it('keeps the code system prompt when the variation messages are only user and assistant turns', async () => {
+    await serve(
+      variation('candidate', {
+        instructions: '',
+        messages: [
+          { role: 'user', content: 'Example question.' },
+          { role: 'assistant', content: 'Example answer.' },
+        ],
+      }),
+    );
+    expect((await resolveClaudeAgentOptions(codeOptions(), ARGS)).systemPrompt).toBe(CODE_PROMPT);
+  });
+
   it('runs the variation messages as the system prompt when it has empty instructions and messages', async () => {
     await serve(
       variation('candidate', {

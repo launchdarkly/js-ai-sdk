@@ -319,8 +319,8 @@ export type CodeResolution = {
   readonly drift: boolean;
   /**
    * The served variation's prompt as one instruction string, rendered. Drops non-system messages
-   * with a warning. `undefined` only when the variation defines no prompt (empty or missing
-   * instructions and no messages): the code's prompt then runs.
+   * with a warning. `undefined` when it gives the string no prompt (empty or missing instructions
+   * and no system messages): the code's prompt then runs.
    */
   instructions(): string | undefined;
   /** The served variation's prompt as messages, rendered. */
@@ -575,8 +575,10 @@ export async function resolveCodeDefinedInternal(args: CodeDefinedArgs): Promise
           `Variation "${variationKey}" of "${key}" has non-system messages, which an instruction string cannot hold. They are dropped.`,
         );
       }
-      // The variation's messages run, mapped to one string: their system text, which may be empty.
-      return render(systemText(served.config) ?? '');
+      // Only system messages can become one string. With none, the variation gives the string no
+      // prompt, so the code's runs.
+      const text = systemText(served.config);
+      return text === undefined ? undefined : render(text);
     },
     messages() {
       if (served.config.messages?.length) {

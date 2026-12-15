@@ -167,6 +167,19 @@ describe('resolveLangChainPrompt: what each served condition returns', () => {
     expect(resolved).toMatchObject({ prompt: CODE_PROMPT, source: 'variation', variationKey: 'candidate' });
   });
 
+  it('keeps the code prompt when the variation messages are only user and assistant turns', async () => {
+    await serve(
+      variation('candidate', {
+        instructions: '',
+        messages: [
+          { role: 'user', content: 'Example question.' },
+          { role: 'assistant', content: 'Example answer.' },
+        ],
+      }),
+    );
+    expect(await resolveLangChainPrompt(CODE_PROMPT, ARGS)).toMatchObject({ prompt: CODE_PROMPT, source: 'variation' });
+  });
+
   it('runs the variation messages when it has empty instructions and messages', async () => {
     await serve(
       variation('candidate', {

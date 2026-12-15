@@ -367,6 +367,19 @@ describe('tracking the app runs', () => {
     expect(events(client)[0][1]).toMatchObject({ variationKey: 'candidate' });
   });
 
+  it('keeps the code instructions when the variation messages are only user and assistant turns', async () => {
+    await serve(
+      variation('candidate', {
+        instructions: '',
+        messages: [
+          { role: 'user', content: 'Example question.' },
+          { role: 'assistant', content: 'Example answer.' },
+        ],
+      }),
+    );
+    expect((await resolveOpenAIAgent(codeAgent(), ARGS)).instructions).toBe(CODE_PROMPT);
+  });
+
   it('runs the variation messages, as instructions, when it has empty instructions and messages', async () => {
     await serve(
       variation('candidate', {

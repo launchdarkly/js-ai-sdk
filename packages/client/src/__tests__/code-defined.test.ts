@@ -263,14 +263,23 @@ describe('resolvePrompt: what each served condition returns', () => {
     ]);
   });
 
-  it('maps only non-system variation messages to an empty instruction string, not the code prompt', async () => {
+  it('keeps the code instruction string when the variation messages are only user and assistant turns', async () => {
     const onlyTurns = variation('candidate', {
-      instructions: undefined,
-      messages: [{ role: 'user', content: 'Example question.' }],
+      instructions: '',
+      messages: [
+        { role: 'user', content: 'Example question.' },
+        { role: 'assistant', content: 'Example answer.' },
+      ],
     });
     await initClient(makeClient({ 'prompt-key': onlyTurns }));
-    expect(await resolvePrompt(CODE_PROMPT, ARGS)).toMatchObject({ prompt: '', source: 'variation' });
-    expect(codeLogs('warn').some((c) => String(c[0]).includes('non-system messages'))).toBe(true);
+    // Only system messages can become one string.
+    expect(await resolvePrompt(CODE_PROMPT, ARGS)).toMatchObject({ prompt: CODE_PROMPT, source: 'variation' });
+    // A message-list prompt runs them.
+    const codeMessages = [{ role: 'system', content: CODE_PROMPT }] as Message[];
+    expect((await resolvePrompt(codeMessages, ARGS)).prompt).toEqual([
+      { role: 'user', content: 'Example question.' },
+      { role: 'assistant', content: 'Example answer.' },
+    ]);
   });
 
   it('treats a key that differs from linkedVariation only by case as another variation', async () => {
