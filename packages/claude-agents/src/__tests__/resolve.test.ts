@@ -925,14 +925,15 @@ describe('mapVariationOntoOptions', () => {
         ),
       });
 
-    it('are read from the server itself, and the server still connects afterwards', async () => {
+    it('are read from the server itself, without connecting to it', () => {
       const files = server('search', 'write');
-      expect(await sdkServerToolNames({ files, ext: { type: 'stdio', command: 'x' } })).toEqual([
+      const connect = vi.spyOn(files.instance, 'connect');
+      expect(sdkServerToolNames({ files, ext: { type: 'stdio', command: 'x' } })).toEqual([
         'mcp__files__search',
         'mcp__files__write',
       ]);
-      // Read twice: the first read closed its connection, so the server can be connected again.
-      expect(await sdkServerToolNames({ files })).toEqual(['mcp__files__search', 'mcp__files__write']);
+      expect(connect).not.toHaveBeenCalled();
+      expect(files.instance.isConnected()).toBe(false);
     });
 
     it('are known for key matching and denied when unselected, though the code never lists them', async () => {
