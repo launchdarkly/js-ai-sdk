@@ -109,6 +109,7 @@ LDVariationMeta
 - makeRunTrackData
 MANIFEST_FILENAME
 MANIFEST_VERSION
+- markSpanFailed
 Message
 MessageContent
 - NATIVE_TOOL_KEY
@@ -131,6 +132,7 @@ ReconcileReport
 - registerAiSdkPackage
 Registry
 - RegistryInput  # internal: alias of Registry; ConfigArgs.registry and GraphOptions.registry take Registry
+- reportSpentUsage
 - reportUsage  # internal: plumbing for the handler packages; moves to the internal entry point
 resolveGraph  usage=client.resolveGraph
 - RouteResult

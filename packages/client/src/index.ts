@@ -27,6 +27,7 @@ export {
   setConversationIdIfAbsent,
   withConversationId,
 } from './conversation.js';
+export { markSpanFailed } from './errors.js';
 export type {
   AIConfig,
   CriterionSummary,
@@ -178,6 +179,7 @@ export {
   parseJSONWithPossibleFences,
   parseTemplate,
   pickForwardedModelParameters,
+  reportSpentUsage,
   setLdSpanAttributes,
   setModelIdentityAttributes,
   setUsageSpanAttributes,

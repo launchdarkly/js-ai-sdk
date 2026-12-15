@@ -7,6 +7,7 @@ import {
   type Message,
   makeGraphTrackData,
   makeNodeTrackData,
+  markSpanFailed,
   NATIVE_TOOL_KEY,
   NativeTool,
   type ProviderGraphResponse,
@@ -91,6 +92,8 @@ const runQuery = async (
   // Root-only: prior conversation turns, streamed to `query()` as multimodal-native
   // input. Sub-agents are reached through tool calls and never receive `history`.
   history?: Message[],
+  // Filled as the node's responses arrive, so a node that fails still reports what it spent.
+  spent: NodeSpend = {},
 ): Promise<{ output: string; usage: { input: number; output: number; total: number } }> => {
   const trackData = makeNodeTrackData(node, graphKey, runId);
   const wrappedHandlers = wrapNativeTools(toolHandlers, ldContext, trackData);
@@ -141,7 +144,14 @@ const runQuery = async (
     // On `type`, not `'result' in message`: an error-subtype result has no `result` field, so that
     // gate let a failed node answer with an empty string, and an API failure answered with its
     // error text. Throwing fails the graph at the root, and fails the tool call at a sub-agent.
+    if (message.type === 'assistant') {
+      // Every block of one response repeats that response's usage, so each id is counted once.
+      const response = (message as unknown as { message?: { id?: string; usage?: Record<string, unknown> } }).message;
+      if (response?.usage) spent.responses = { ...spent.responses, [response.id ?? '']: response.usage };
+    }
     if (message.type === 'result') {
+      // The CLI's run total, even on an error result.
+      spent.result = (message.usage as Record<string, unknown>) ?? {};
       assertRunSucceeded(message);
       output = message.result;
       rawUsage = (message.usage as Record<string, unknown>) ?? {};
@@ -152,6 +162,40 @@ const runQuery = async (
   const outputTokens = Number(rawUsage.output_tokens ?? rawUsage.output ?? 0);
 
   return { output, usage: { input: inputTokens, output: outputTokens, total: inputTokens + outputTokens } };
+};
+
+/** What one node has spent: the CLI's run total once a `result` arrives, else each response's usage. */
+type NodeSpend = { result?: Record<string, unknown>; responses?: Record<string, Record<string, unknown>> };
+
+const spentUsage = (spent: NodeSpend): { input: number; output: number; total: number } | undefined => {
+  const bags = spent.result ? [spent.result] : Object.values(spent.responses ?? {});
+  if (bags.length === 0) return undefined;
+  const input = bags.reduce((sum, bag) => sum + Number(bag.input_tokens ?? bag.input ?? 0), 0);
+  const output = bags.reduce((sum, bag) => sum + Number(bag.output_tokens ?? bag.output ?? 0), 0);
+  return { input, output, total: input + output };
+};
+
+/**
+ * A node that failed or was cancelled: its duration, one `$ld:ai:generation:error`, and the tokens
+ * it spent (none when nothing was reported), under the node's run id.
+ */
+const trackNodeFailure = (
+  node: GraphNode,
+  graphKey: string,
+  runId: string,
+  ldContext: LDContext | undefined,
+  duration: number,
+  spent: NodeSpend,
+): void => {
+  if (!ldContext) return;
+  const trackData = makeNodeTrackData(node, graphKey, runId);
+  getClient().track('$ld:ai:duration:total', ldContext, trackData, duration);
+  getClient().track('$ld:ai:generation:error', ldContext, trackData, 1);
+  const usage = spentUsage(spent);
+  if (!usage) return;
+  if (usage.total > 0) getClient().track('$ld:ai:tokens:total', ldContext, trackData, usage.total);
+  if (usage.input > 0) getClient().track('$ld:ai:tokens:input', ldContext, trackData, usage.input);
+  if (usage.output > 0) getClient().track('$ld:ai:tokens:output', ldContext, trackData, usage.output);
 };
 
 const isAnthropicProvider = (node: GraphNode): boolean => {
@@ -234,18 +278,26 @@ export const toClaudeAgents = (
           nodeHistory?: Message[],
         ): Promise<{ output: string; usage: { input: number; output: number; total: number } }> => {
           if (isAnthropicProvider(node)) {
-            return runQuery(
-              node,
-              nodeInput,
-              variables,
-              rawHandlers,
-              ldContext,
-              def.key,
-              nodeRunId,
-              childSubAgentTools,
-              hostOptions,
-              nodeHistory,
-            );
+            const spent: NodeSpend = {};
+            const nodeStartTime = Date.now();
+            try {
+              return await runQuery(
+                node,
+                nodeInput,
+                variables,
+                rawHandlers,
+                ldContext,
+                def.key,
+                nodeRunId,
+                childSubAgentTools,
+                hostOptions,
+                nodeHistory,
+                spent,
+              );
+            } catch (err) {
+              trackNodeFailure(node, def.key, nodeRunId, ldContext, Date.now() - nodeStartTime, spent);
+              throw err;
+            }
           }
           // `nodeRunId` (the root's `rootRunId` too) is unused here: runNode mints its own run id
           // and tracks the call under it.
@@ -386,11 +438,11 @@ export const toClaudeAgents = (
         span.setStatus({ code: SpanStatusCode.OK });
         return { response: finalOutput, usage: totalUsage };
       } catch (err) {
-        const exception = err instanceof Error ? err : new Error(String(err));
-        span.recordException(exception);
-        span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+        markSpanFailed(span, err);
         if (ldContext) {
-          getClient().track('$ld:ai:graph:invocation_failure', ldContext, makeGraphTrackData(def.key, runId), 1);
+          const graphTrackData = makeGraphTrackData(def.key, runId);
+          getClient().track('$ld:ai:graph:duration:total', ldContext, graphTrackData, Date.now() - startTime);
+          getClient().track('$ld:ai:graph:invocation_failure', ldContext, graphTrackData, 1);
         }
         throw err;
       } finally {

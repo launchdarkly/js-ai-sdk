@@ -11,10 +11,12 @@ import {
   isFunctionTool,
   type LDContext,
   type Message,
+  markSpanFailed,
   type NativeTool,
   normalizeModelParameters,
   type ProviderHandler,
   parseTemplate,
+  reportSpentUsage,
   reportUsage,
   type SpanMessage,
   type SpanMessagePart,
@@ -94,6 +96,14 @@ function emptyUsage(): RawUsage {
     cache_read_input_tokens: 0,
     cache_creation_input_tokens: 0,
   };
+}
+
+function addUsage(total: RawUsage, turn: RawUsage): void {
+  total.input_tokens += turn.input_tokens;
+  total.output_tokens += turn.output_tokens;
+  total.total_tokens += turn.total_tokens;
+  total.cache_read_input_tokens += turn.cache_read_input_tokens;
+  total.cache_creation_input_tokens += turn.cache_creation_input_tokens;
 }
 
 function responseUsage(usage: RawUsage): Record<string, number> {
@@ -358,9 +368,7 @@ function spanMessages(messages: ReadonlyArray<unknown>): SpanMessage[] {
 }
 
 function failSpan(span: Span, error: unknown, ended?: Set<Span>): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   if (ended) endSpanOnce(span, ended);
   else span.end();
 }
@@ -370,12 +378,15 @@ function attachSpans(
   modelId: string,
   parentContext: Context,
   captureContent: boolean,
-): { close(error: unknown): void; abandon(ended: Set<Span>): void } {
+): { close(error: unknown): void; abandon(ended: Set<Span>): void; spent(): RawUsage | undefined } {
   const modelSpans: Span[] = [];
   const toolSpans = new Map<string, Span>();
+  // What the model turns that completed have spent, for a run that then fails or is cancelled.
+  let spent: RawUsage | undefined;
   const empty = {
     close() {},
     abandon() {},
+    spent: () => undefined,
   };
   if (typeof agent.addHook !== 'function') return empty;
 
@@ -405,7 +416,11 @@ function attachSpans(
     const finishReason = toSemconvFinishReason(event.stopData?.stopReason);
     if (finishReason) span.setAttribute('gen_ai.response.finish_reasons', [finishReason]);
     // Absent usage stays absent: writing zeros would claim the turn cost nothing.
-    if (usage) setUsageSpanAttributes(span, addCachedTokensToInput(usage));
+    if (usage) {
+      setUsageSpanAttributes(span, addCachedTokensToInput(usage));
+      spent = spent ?? emptyUsage();
+      addUsage(spent, usage);
+    }
     setOutputContentAttributes(span, captureContent, [
       { role: 'assistant', parts: textParts(event.stopData?.message.content) },
     ]);
@@ -444,13 +459,14 @@ function attachSpans(
       drain();
     },
     // Early `break`/`return` from `for await` runs `finally` without `catch`. Ending these
-    // spans as abandoned (UNSET + `launchdarkly.stream.abandoned`) matches the rest of the
-    // repo: stopping early is not a failure, and ERROR here would disagree with LD metrics.
+    // spans as abandoned marks them cancelled (ERROR, `error.type` `cancelled`), as every
+    // handler does: a cancel is a failure.
     abandon(ended) {
       for (const span of modelSpans) endSpanOnce(span, ended, true);
       for (const span of toolSpans.values()) endSpanOnce(span, ended, true);
       drain();
     },
+    spent: () => spent,
   };
 }
 
@@ -477,6 +493,9 @@ function createAgent(
   suppressStrandsOtel(agent);
   return { agent, modelId, prompt };
 }
+
+/** Spent usage as `SpanUsage`, cache folded into input, or `undefined` when nothing was spent. */
+const spentSpanUsage = (usage: RawUsage | undefined) => (usage ? addCachedTokensToInput(usage) : undefined);
 
 function finishRoot(
   root: Span,
@@ -517,9 +536,15 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
               : spanMessages(input),
         });
         const hooks = attachSpans(agent, modelId, trace.setSpan(context.active(), root), captureContent);
+        // Aborts when the caller cancels the run (a shadow's timeout). Strands stops at its next
+        // checkpoint and returns `stopReason: 'cancelled'`, which then fails the run as `cancelled`.
+        const signal = reportSpentUsage(variables, () => spentSpanUsage(hooks.spent()));
         const limit = turnLimit(config.model.parameters);
+        const invokeOptions: InvokeOptions | undefined =
+          limit || signal ? { ...limit?.options, ...(signal && { cancelSignal: signal }) } : undefined;
         try {
-          const result = limit ? await agent.invoke(input, limit.options) : await agent.invoke(input);
+          const result = invokeOptions ? await agent.invoke(input, invokeOptions) : await agent.invoke(input);
+          if (result.stopReason === 'cancelled') signal?.throwIfAborted();
           if (limit && result.stopReason === 'limitTurns') throw turnsLimitError(limit.turns);
           const output =
             result.structuredOutput !== undefined ? result.structuredOutput : messageText(result.lastMessage);
@@ -531,6 +556,9 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
           return { output, usage: responseUsage(usage ?? emptyUsage()) };
         } catch (error) {
           hooks.close(error);
+          // The turns that completed were billed; the root is where a config-scoped cost query looks.
+          const spent = hooks.spent();
+          if (spent) setUsageSpanAttributes(root, addCachedTokensToInput(spent));
           failSpan(root, error);
           throw error;
         }
@@ -553,6 +581,7 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
             : spanMessages(input),
       });
       const hooks = attachSpans(agent, modelId, trace.setSpan(context.active(), root), captureContent);
+      reportSpentUsage(variables, () => spentSpanUsage(hooks.spent()));
       const limit = turnLimit(config.model.parameters);
       let output = '';
       let usage: RawUsage | undefined;
@@ -586,14 +615,19 @@ export function createBedrockAgentsHandlerInternal(options: BedrockAgentsHandler
         yield { type: 'done' as const, output, usage: responseUsage(usage ?? emptyUsage()) };
       } catch (error) {
         hooks.close(error);
+        const spent = hooks.spent();
+        if (spent) setUsageSpanAttributes(root, addCachedTokensToInput(spent));
         failSpan(root, error, ended);
         throw error;
       } finally {
         // Success and failure already put `root` in `ended`. Abandonment is the remaining
-        // path: cancel the in-flight Strands run and close open children without ERROR.
+        // path: cancel the in-flight Strands run and close open children as cancelled. The
+        // root reports what the completed turns spent, and ends as a cancelled run.
         if (!ended.has(root)) {
           agent.cancel();
           hooks.abandon(ended);
+          const spent = hooks.spent();
+          if (spent) setUsageSpanAttributes(root, addCachedTokensToInput(spent));
         }
         endSpanOnce(root, ended, true);
       }

@@ -19,9 +19,11 @@ import {
   langChainSpanMessages,
   langChainSpanUsage,
   type Message,
+  markSpanFailed,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  reportSpentUsage,
   reportUsage,
   type SpanUsage,
   setInputContentAttributes,
@@ -127,9 +129,7 @@ function startToolSpan(toolName: string, toolCallId: string, parentContext: Cont
  * span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
 function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -163,6 +163,8 @@ export function buildSpanCallbacks(
   parentContext: Context,
   captureContent = false,
   toolDefinitions: ReadonlyArray<ToolDefinitionInput> = [],
+  /** The handler's variables, so a run that fails or is cancelled can report what its turns spent. */
+  variables?: Record<string, unknown>,
 ) {
   const modelSpans = new Map<string, Span>();
   const toolSpans = new Map<string, Span>();
@@ -175,6 +177,8 @@ export function buildSpanCallbacks(
    * place their usage was ever visible.
    */
   const runUsage = createRunUsage();
+  // Aborts when the caller cancels the run (a shadow's timeout), so the run fails as `cancelled`.
+  const signal = reportSpentUsage(variables, runUsage);
 
   const startModel = (runId: string, messages?: unknown) => {
     if (modelSpans.has(runId)) return;
@@ -270,6 +274,7 @@ export function buildSpanCallbacks(
       toolSpans.clear();
     },
     runUsage,
+    signal,
   };
 }
 
@@ -477,13 +482,17 @@ export function createLangChainAgentsHandlerInternal(
           parentContext,
           captureContent,
           toToolDefinitions(config.tools),
+          variables,
         );
         try {
           // Inside the try so a missing provider package or key fails and ends the root span.
           const baseModel = await resolveBaseModel(config, llm);
           const tools = config.tools ? buildAgentTools(config.tools, toolHandlers) : [];
           const agent = createAgent({ model: baseModel, tools, ...(systemPrompt ? { systemPrompt } : {}) });
-          const result = await agent.invoke({ messages: initialMessages }, { callbacks: spanCallbacks.callbacks });
+          const result = await agent.invoke(
+            { messages: initialMessages },
+            { callbacks: spanCallbacks.callbacks, ...(spanCallbacks.signal && { signal: spanCallbacks.signal }) },
+          );
 
           const runUsage = createRunUsage();
           for (const msg of result.messages as BaseMessage[]) {
@@ -546,7 +555,13 @@ export function createLangChainAgentsHandlerInternal(
         });
       }
 
-      const spanCallbacks = buildSpanCallbacks(config, parentContext, captureContent, toToolDefinitions(config.tools));
+      const spanCallbacks = buildSpanCallbacks(
+        config,
+        parentContext,
+        captureContent,
+        toToolDefinitions(config.tools),
+        variables,
+      );
       try {
         const baseModel = await resolveBaseModel(config, llm);
         const tools = config.tools ? buildAgentTools(config.tools, toolHandlers) : [];

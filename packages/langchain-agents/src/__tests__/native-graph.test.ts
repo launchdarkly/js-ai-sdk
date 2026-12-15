@@ -1156,4 +1156,49 @@ describe('toLangGraph default model', () => {
     expect(MockChatAnthropic).not.toHaveBeenCalled();
     expect(MockChatBedrockConverse).not.toHaveBeenCalled();
   });
+  describe('a node that fails or is cancelled', () => {
+    const ctx = { kind: 'user' as const, key: 'u1' };
+
+    /** Runs the root node function directly, as the compiled graph would, with a model that fails. */
+    const failingRoot = async (error: unknown) => {
+      const mockModel = { invoke: vi.fn().mockRejectedValue(error), bindTools: vi.fn().mockReturnThis() };
+      const root = makeNode('root', '', []);
+      const def = makeGraphDef([root], {}, 'root');
+      mockCompiledInvoke.mockImplementation(async (state: unknown) => {
+        const rootFn = mockAddNode.mock.calls.find((c: any[]) => c[0] === 'root')?.[1];
+        return rootFn(state);
+      });
+      mockTrack.mockClear();
+      await expect(
+        toLangGraph(Promise.resolve(def), { context: ctx, modelFactory: () => mockModel } as any).invoke('hi'),
+      ).rejects.toBe(error);
+      return mockTrack.mock.calls.map((c: any[]) => [c[0], c[2].runId, c[3]]);
+    };
+
+    it('reports the failing model call under the node run id, then the graph failure', async () => {
+      const events = await failingRoot(Object.assign(new Error('rate limited'), { status: 429 }));
+
+      const names = events.map(([name]) => name).filter((n) => n !== '$ld:ai:graph:node');
+      expect(names).toEqual([
+        '$ld:ai:duration:total',
+        '$ld:ai:generation:error',
+        '$ld:ai:graph:duration:total',
+        '$ld:ai:graph:invocation_failure',
+      ]);
+      const nodeRunId = events.find(([n]) => n === '$ld:ai:generation:error')?.[1];
+      const graphRunId = events.find(([n]) => n === '$ld:ai:graph:invocation_failure')?.[1];
+      expect(nodeRunId).not.toBe(graphRunId);
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('error.type', 'Error');
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('http.response.status_code', 429);
+    });
+
+    it('reports a cancelled model call and marks the graph span cancelled', async () => {
+      const abort = Object.assign(new Error('aborted'), { name: 'AbortError' });
+      const events = await failingRoot(abort);
+
+      expect(events.map(([n]) => n)).toContain('$ld:ai:generation:error');
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('error.type', 'cancelled');
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.run.cancelled', true);
+    });
+  });
 });

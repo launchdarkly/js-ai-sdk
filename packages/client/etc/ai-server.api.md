@@ -690,6 +690,11 @@ export const MANIFEST_FILENAME = ".launchdarkly-skills.json";
 // @public
 export const MANIFEST_VERSION = 1;
 
+// Warning: (ae-internal-missing-underscore) The name "markSpanFailed" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function markSpanFailed(span: Span, error: unknown, type?: string): void;
+
 // @public
 export type Message = {
     role: 'user' | 'assistant' | 'system';
@@ -820,6 +825,11 @@ export class Registry {
 
 // @public (undocumented)
 export type RegistryInput = Registry;
+
+// Warning: (ae-internal-missing-underscore) The name "reportSpentUsage" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function reportSpentUsage(variables: Record<string, unknown> | undefined, spent: RunUsage | (() => SpanUsage | undefined)): AbortSignal | undefined;
 
 // @public
 export function reportUsage(helper: string): void;

@@ -368,6 +368,11 @@ fallthrough in the background on the same input, or, with `skipShadows: true`, r
 `shadowTasks` (on the `done` event for `stream()`). `shadowTimeoutSeconds` (default 30) and a
 task's `timeoutSeconds` are in seconds; they become milliseconds only at the `setTimeout` in
 `withDeadline`. The deprecated `shadowConfig` keeps `shadowTimeoutMs` and divides it by 1000.
+A timeout is a cancellation: `withDeadline` aborts the `signal` on the run report, which each
+handler gets back from `reportSpentUsage` and passes to its provider calls, then, when the handler
+called `reportSpentUsage`, waits up to two seconds for it to settle before it rejects with
+`timeout`, so the shadow's spans end `cancelled` and its spent tokens are known. A handler package
+must pass that signal on.
 A shadow's events use the `$ld:ai-shadow:*` keys instead of `$ld:ai:*` (a key already under
 `$ld:ai-shadow:` is unchanged), and they carry `isShadow: true` plus the served call's `runId`. The
 shadow variation's judges score the shadow's answer, and their scores and judge model calls are also
@@ -456,7 +461,10 @@ Handlers may return any of these — the client normalizes them before emitting 
       - Records wall-clock duration, emits `$ld:ai:duration:total`
       - Calls `handler(config, userInput, toolHandlers, variables, history)`
       - On success: emits `$ld:ai:generation:success` + token tracks
-      - On error: emits `$ld:ai:generation:error` then re-throws
+      - On error, a cancellation (an abort the handler raised) included: emits `$ld:ai:generation:error`, then the token tracks for what the handler spent before it failed (read from the `RunReport` the handler fills through `reportSpentUsage(variables, runUsage)`; none when nothing was reported), then re-throws. `trackSpentOnFailure` turns this on; judges leave it off.
+   d. On `.stream()`, `executeAndStream(..., { reportCancellation: true })` does the same for a stream that throws, and treats a stream the app stops reading before `done` as a cancelled call: one `$ld:ai:duration:total`, one `$ld:ai:generation:error`, and the token tracks for what it spent. The handler ends its abandoned spans with `endSpanOnce(span, tracker, true)`, which marks them ERROR with `error.type` `cancelled`, `launchdarkly.run.cancelled` and `launchdarkly.stream.abandoned`. That holds for a handler called directly too, which sends no events.
+   f. `graph()` runs each node through `executeAndStream` with `reportCancellation`, so a node follows the same rules under its own run id. The graph run sends `$ld:ai:graph:duration:total` then `$ld:ai:graph:invocation_failure` once for a failure and for a stream the app stops reading before `done`, and `launchdarkly.graph` ends ERROR through `markSpanFailed` (`cancelled` and `launchdarkly.run.cancelled` for a cancellation). The native graph runners (`toOpenAIAgents`, `toLiteLLMAgents`, `toClaudeAgents`, `toLangGraph`, `toVercelAgents`) report a failed node the same way and send the same graph events.
+   e. Every handler fails its spans with `markSpanFailed`: `error.type` is `failureErrorType(err)` (the class name, or `cancelled` for `AbortError` / `APIUserAbortError`), plus `http.response.status_code` when the error carries one.
 3. If `judgeConfiguration.judges` is present, runs each judge handler (its `message_history` carries the invocation's rendered tool-call trajectory, recorded inside the `$ld:ai:tool_call` wrapper) (sampled by `samplingRate`) against the primary response, tracks `evaluationMetricKey`, and emits a `gen_ai.evaluation.result` span event on the judge's `invoke_agent` span (`gen_ai.evaluation.name` / `.score.value` / `.explanation`).
 4. Returns `ProviderResponse`: `{ response: string, usage: { input, output, total }, trackData: TrackData, judgeResults?: Record<string, JudgeCallResult>, judgeTasks?: JudgeTask[] }`. `judgeResults` is populated when `skipJudges` is `false` (default) and judges ran; `judgeTasks` is populated when `skipJudges: true`.
 

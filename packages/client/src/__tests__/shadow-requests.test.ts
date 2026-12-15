@@ -28,7 +28,7 @@ import * as root from '../index.js';
 import { fetchVariation, initClient, shutdown } from '../lifecycle.js';
 import { inSample, runShadow, shadowEventKey, waitForShadowsForTesting } from '../shadow-requests.js';
 import type { LDClientInterface, LDContext, Message, ProviderHandler, ShadowTask, StreamEvent } from '../types.js';
-import { NO_FEATURE_FLAG_EVENT_KEY, SPAN_ATTRIBUTES_KEY, setLdSpanAttributes } from '../utils.js';
+import { NO_FEATURE_FLAG_EVENT_KEY, RUN_REPORT_KEY, SPAN_ATTRIBUTES_KEY, setLdSpanAttributes } from '../utils.js';
 
 const CONTEXT: LDContext = { kind: 'user', key: 'u1' };
 const FUTURE = Date.now() + 3_600_000;
@@ -989,7 +989,8 @@ describe('shadow events and spans', () => {
       'launchdarkly.shadow.primary.variation.key': 'a',
     });
     expect(a.calls[0].variables).not.toHaveProperty([SPAN_ATTRIBUTES_KEY]);
-    expect(Object.getOwnPropertySymbols(a.calls[0].variables)).toEqual([]);
+    // Only the run report, through which a failed call reports what it spent.
+    expect(Object.getOwnPropertySymbols(a.calls[0].variables)).toEqual([RUN_REPORT_KEY]);
   });
 
   it('writes no feature_flag event on the shadow root span', async () => {

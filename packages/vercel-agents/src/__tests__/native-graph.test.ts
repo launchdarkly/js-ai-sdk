@@ -323,6 +323,7 @@ describe('toVercelAgents', () => {
         { role: 'assistant', content: 'Earlier answer' },
         { role: 'user', content: 'New question' },
       ],
+      onStepEnd: expect.any(Function),
     });
     expect(leafAgent.generate).not.toHaveBeenCalled();
   });
@@ -532,5 +533,83 @@ describe('toVercelAgents', () => {
     };
     await expect(toVercelAgents(Promise.resolve(makeGraph() as any)).invoke('hi')).rejects.toThrow('cancelled');
     expect(telemetryMocks.span.end).toHaveBeenCalledOnce();
+  });
+  describe('a node that fails or is cancelled', () => {
+    const routeThenFail = (error: unknown, leafSteps: unknown[] = []) => {
+      aiMocks.generateImplementation = async (options, request) => {
+        if (options.model === 'openai/root-model') {
+          await options.tools.transfer_to_leaf.execute({}, { toolCallId: 'handoff-1' });
+          return { text: 'route', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } };
+        }
+        for (const usage of leafSteps) request.onStepEnd({ usage });
+        throw error;
+      };
+    };
+    const events = () => telemetryMocks.track.mock.calls.map((c) => [c[0], c[2].configKey, c[3]]);
+    const nodeEvents = (key: string) =>
+      events().filter(([name, node]) => node === key && !name.startsWith('$ld:ai:graph:'));
+
+    it('reports the failing node under its own run id with what its steps spent, and keeps the earlier success', async () => {
+      routeThenFail(Object.assign(new Error('rate limited'), { status: 429 }), [
+        { inputTokens: 30, outputTokens: 4, totalTokens: 34 },
+      ]);
+
+      await expect(
+        toVercelAgents(Promise.resolve(makeGraph() as any), { context } as any).invoke('hi'),
+      ).rejects.toThrow('rate limited');
+
+      expect(nodeEvents('root').map(([name]) => name)).toContain('$ld:ai:generation:success');
+      expect(nodeEvents('leaf')).toEqual([
+        ['$ld:ai:duration:total', 'leaf', expect.any(Number)],
+        ['$ld:ai:generation:error', 'leaf', 1],
+        ['$ld:ai:tokens:total', 'leaf', 34],
+        ['$ld:ai:tokens:input', 'leaf', 30],
+        ['$ld:ai:tokens:output', 'leaf', 4],
+      ]);
+      const leafRunId = telemetryMocks.track.mock.calls.find((c) => c[0] === '$ld:ai:generation:error')?.[2].runId;
+      const rootRunId = telemetryMocks.track.mock.calls.find((c) => c[0] === '$ld:ai:generation:success')?.[2].runId;
+      expect(leafRunId).not.toBe(rootRunId);
+      const graphNames = events()
+        .map(([name]) => name)
+        .filter((name) => name === '$ld:ai:graph:duration:total' || name === '$ld:ai:graph:invocation_failure');
+      expect(graphNames).toEqual(['$ld:ai:graph:duration:total', '$ld:ai:graph:invocation_failure']);
+      expect(telemetryMocks.span.setAttribute).toHaveBeenCalledWith('error.type', 'Error');
+      expect(telemetryMocks.span.setAttribute).toHaveBeenCalledWith('http.response.status_code', 429);
+    });
+
+    it('sends no node token events for a node that fails before any step', async () => {
+      routeThenFail(new TypeError('fetch failed'));
+
+      await expect(
+        toVercelAgents(Promise.resolve(makeGraph() as any), { context } as any).invoke('hi'),
+      ).rejects.toThrow();
+
+      expect(nodeEvents('leaf').map(([name]) => name)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+      expect(telemetryMocks.span.setAttribute).toHaveBeenCalledWith('error.type', 'TypeError');
+    });
+
+    it('reports a cancelled node as a failure and the graph span as cancelled', async () => {
+      routeThenFail(new DOMException('cancelled', 'AbortError'), [{ inputTokens: 5, outputTokens: 1, totalTokens: 6 }]);
+
+      await expect(
+        toVercelAgents(Promise.resolve(makeGraph() as any), { context } as any).invoke('hi'),
+      ).rejects.toThrow();
+
+      expect(nodeEvents('leaf').map(([name]) => name)).toEqual([
+        '$ld:ai:duration:total',
+        '$ld:ai:generation:error',
+        '$ld:ai:tokens:total',
+        '$ld:ai:tokens:input',
+        '$ld:ai:tokens:output',
+      ]);
+      expect(telemetryMocks.span.setAttribute).toHaveBeenCalledWith('error.type', 'cancelled');
+      expect(telemetryMocks.span.setAttribute).toHaveBeenCalledWith('launchdarkly.run.cancelled', true);
+      expect(telemetryMocks.track).toHaveBeenCalledWith(
+        '$ld:ai:graph:invocation_failure',
+        context,
+        expect.anything(),
+        1,
+      );
+    });
   });
 });
