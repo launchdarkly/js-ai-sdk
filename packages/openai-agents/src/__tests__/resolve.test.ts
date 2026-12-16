@@ -774,6 +774,22 @@ describe('judges and shadows', () => {
         return new Runner({ inputGuardrails: [block] }).run(copy, 'hi');
       },
     ],
+    [
+      'an output guardrail tripwire',
+      (copy: Agent) => {
+        script.push(() => text('answer'));
+        const block = { name: 'block', execute: async () => ({ tripwireTriggered: true, outputInfo: {} }) };
+        return new Runner({ outputGuardrails: [block] }).run(copy, 'hi');
+      },
+    ],
+    [
+      'an output guardrail tripwire under a Runner it did not wrap',
+      (copy: Agent) => {
+        script.push(() => text('answer'));
+        const block = { name: 'block', execute: async () => ({ tripwireTriggered: true, outputInfo: {} }) };
+        return runUnwrappedForTesting(new Runner({ outputGuardrails: [block] }), copy, 'hi');
+      },
+    ],
   ] as const)('starts no judge and no shadow for a run that fails by %s', async (_, fail) => {
     const calls: string[] = [];
     const judged = {

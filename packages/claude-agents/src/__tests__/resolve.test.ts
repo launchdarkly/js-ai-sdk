@@ -1015,6 +1015,57 @@ describe('mapVariationOntoOptions', () => {
       expect(qualified?.('mcp__a__search')).toBe(true);
     });
 
+    it('denies every call to a short key once a second unlisted server is seen, logging once through the copy', async () => {
+      await serve(
+        variation('candidate', {
+          tools: {
+            read: { name: 'read', type: 'function', parameters: {} },
+            Grep: { name: 'Grep', type: 'function', parameters: {} },
+          },
+        }),
+      );
+      const servers = { files: { type: 'stdio' as const, command: 'x' }, db: { type: 'stdio' as const, command: 'y' } };
+      const copy = await resolveClaudeAgentOptions({ mcpServers: servers }, ARGS);
+      const denied = async (toolName: string) => {
+        const out: unknown[] = [];
+        for (const matcher of copy.hooks?.PreToolUse ?? []) {
+          for (const hook of matcher.hooks) {
+            out.push(
+              await hook(
+                {
+                  session_id: 's1',
+                  transcript_path: transcript,
+                  cwd: '/',
+                  hook_event_name: 'PreToolUse',
+                  tool_name: toolName,
+                  tool_input: {},
+                  tool_use_id: 't1',
+                } as HookInput,
+                't1',
+                { signal: new AbortController().signal },
+              ),
+            );
+          }
+        }
+        return out.some(
+          (o) =>
+            (o as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision ===
+            'deny',
+        );
+      };
+      // The known limit: the first call, before a second server is seen, is allowed.
+      expect(await denied('mcp__files__read')).toBe(false);
+      expect(await denied('mcp__db__read')).toBe(true);
+      expect(await denied('mcp__files__read')).toBe(true);
+      expect(await denied('mcp__db__read')).toBe(true);
+      expect(codeLogs('warn').filter((c) => String(c[0]).includes('more than one MCP server'))).toHaveLength(1);
+      // A built-in's name is never ambiguous: `Grep` stays the built-in, on both servers.
+      expect(await denied('Grep')).toBe(false);
+      expect(await denied('mcp__files__Grep')).toBe(true);
+      expect(await denied('mcp__db__Grep')).toBe(true);
+      expect(codeLogs('warn').filter((c) => String(c[0]).includes('more than one MCP server'))).toHaveLength(1);
+    });
+
     it('treats a short name a listed tool shares as ambiguous for an unlisted call on another server', () => {
       const denied = unselectedToolCalls({ allowedTools: ['mcp__a__search'] }, selecting('search'));
       expect(denied?.('mcp__b__search')).toBe(true);

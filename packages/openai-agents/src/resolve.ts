@@ -481,8 +481,9 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
     if (outcome === 'handoff') entry.run.succeed('', { outputKnown: false });
     else {
       entry.run.succeed(outcome.output);
-      // Outside a wrapped call, the copy's final output is the best sign the call is returning:
-      // the Runner returns its result straight after `agent_end`, and the judges and shadows
+      // Outside a wrapped call, the copy's `agent_end` is the best sign the call is returning. It
+      // fires only after output guardrails pass (a tripped one fails the run, which starts
+      // nothing), the Runner returns its result straight after it, and the judges and shadows
       // start a macrotask later. After a handoff away, the Runner goes on, so they wait for
       // `runTimeoutSeconds` instead.
       if (!entry.inWrappedCall) entry.run.releaseAfterSuccess();
