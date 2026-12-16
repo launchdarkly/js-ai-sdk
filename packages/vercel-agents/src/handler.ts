@@ -378,12 +378,7 @@ export function createVercelAgentsHandlerInternal(options: VercelAgentsOptions =
           setOutputContentAttributes(chatSpan, captureContent, [textMessage('assistant', resultOutput)]);
           setOutputContentAttributes(rootSpan, captureContent, [textMessage('assistant', resultOutput)]);
           finishChatSpan(chatSpan, usage);
-          setUsageSpanAttributes(rootSpan, {
-            input: usage.input,
-            output: usage.output,
-            cacheRead: 0,
-            cacheCreation: 0,
-          });
+          setUsageSpanAttributes(rootSpan, usage);
           rootSpan.setStatus({ code: SpanStatusCode.OK });
           rootSpan.end();
           return { output: resultOutput, usage: returnedUsage(usage) };
@@ -441,7 +436,7 @@ export function createVercelAgentsHandlerInternal(options: VercelAgentsOptions =
         setOutputContentAttributes(rootSpan, captureContent, [textMessage('assistant', fullOutput)]);
         finishChatSpan(chatSpan, usage);
         chatEnded = true;
-        setUsageSpanAttributes(rootSpan, { input: usage.input, output: usage.output, cacheRead: 0, cacheCreation: 0 });
+        setUsageSpanAttributes(rootSpan, usage);
         rootSpan.setStatus({ code: SpanStatusCode.OK });
         rootSpan.end();
         rootEnded = true;

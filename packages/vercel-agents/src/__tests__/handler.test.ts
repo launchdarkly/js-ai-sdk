@@ -496,6 +496,8 @@ describe('createVercelAgentsHandler', () => {
       cache_creation_input_tokens: 100,
       total_tokens: 1010,
     });
+    expect(spanMocks.root.setAttribute).toHaveBeenCalledWith('gen_ai.usage.cache_read.input_tokens', 800);
+    expect(spanMocks.root.setAttribute).toHaveBeenCalledWith('gen_ai.usage.cache_creation.input_tokens', 100);
   });
 
   it('normalizes aggregate agent usage', async () => {

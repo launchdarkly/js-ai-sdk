@@ -603,6 +603,8 @@ describe('createVercelMessagesHandler', () => {
       cache_creation_input_tokens: 88,
       total_tokens: 1007,
     });
+    expect(spanMocks.root.setAttribute).toHaveBeenCalledWith('gen_ai.usage.cache_read.input_tokens', 900);
+    expect(spanMocks.root.setAttribute).toHaveBeenCalledWith('gen_ai.usage.cache_creation.input_tokens', 88);
   });
 
   it('normalizes and accumulates usage across model steps', async () => {
