@@ -1439,6 +1439,21 @@ describe('generation events', () => {
     expect('usage' in generationEvents()[0].data).toBe(false);
   });
 
+  it.each([
+    [
+      { input_tokens: 12, output_tokens: 4, cache_read_input_tokens: 900, cache_creation_input_tokens: 88 },
+      { inputTokens: 1000, outputTokens: 4, cacheReadInputTokens: 900, cacheCreationInputTokens: 88 },
+    ],
+    [
+      { input_tokens: 12, output_tokens: 4 },
+      { inputTokens: 12, outputTokens: 4 },
+    ],
+  ])('reports cache tokens beside the inclusive input for usage %j', async (usage, wire) => {
+    const handler = stubHandler('OpenAI', 'messages', async () => ({ output: 'generated', usage }));
+    await makeModule(routeHostedRun(new FakeApi())).run(hosted({ handler }));
+    expect(generationEvents()[0].data.usage).toEqual(wire);
+  });
+
   it('falls back to "Unknown error" for an error with no message', () => {
     const result = {
       row: { rowIndex: 0 },

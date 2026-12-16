@@ -948,7 +948,12 @@ type GeneratedContent = {
   output: unknown;
   error: RowResult['error'] | null;
   errorMessage?: string;
-  usage?: { inputTokens: number; outputTokens: number };
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadInputTokens?: number;
+    cacheCreationInputTokens?: number;
+  };
 };
 
 function generatedContent(result: RowResult): GeneratedContent {
@@ -962,7 +967,16 @@ function generatedContent(result: RowResult): GeneratedContent {
   if (result.status === 'ERROR') generated.errorMessage = result.error?.message || 'Unknown error';
   if (result.usage) {
     const usage = parseUsage(result.usage);
-    generated.usage = { inputTokens: usage.input, outputTokens: usage.output };
+    generated.usage = {
+      inputTokens: usage.input,
+      outputTokens: usage.output,
+      ...(usage.inputDetails
+        ? {
+            cacheReadInputTokens: usage.inputDetails.cacheRead,
+            cacheCreationInputTokens: usage.inputDetails.cacheCreation,
+          }
+        : {}),
+    };
   }
   return generated;
 }
