@@ -570,16 +570,52 @@ const GEMINI_TYPES: Record<string, string> = {
   array: 'ARRAY',
 };
 
+const GEMINI_CONSTRAINTS = [
+  'minimum',
+  'maximum',
+  'pattern',
+  'minLength',
+  'maxLength',
+  'minItems',
+  'maxItems',
+  'minProperties',
+  'maxProperties',
+] as const;
+
 export function geminiSchema(schema: Record<string, unknown>): Record<string, unknown> {
-  const raw = String(schema.type ?? 'object').toLowerCase();
-  const type = GEMINI_TYPES[raw] ?? raw.toUpperCase();
   // Only Gemini Schema fields — spreading JSON Schema keywords ($schema, $defs,
   // additionalProperties, …) into responseSchema breaks Gemini's legacy path.
-  const result: Record<string, unknown> = { type };
+  const result: Record<string, unknown> = {};
+
+  if (schema.type != null) {
+    const raw = String(schema.type).toLowerCase();
+    result.type = GEMINI_TYPES[raw] ?? raw.toUpperCase();
+  } else if (!Array.isArray(schema.anyOf)) {
+    // anyOf-only schemas have no type; do not invent OBJECT for those unions.
+    result.type = 'OBJECT';
+  }
+
   if (typeof schema.description === 'string') result.description = schema.description;
   if (typeof schema.format === 'string') result.format = schema.format;
   if (typeof schema.nullable === 'boolean') result.nullable = schema.nullable;
   if (Array.isArray(schema.enum)) result.enum = schema.enum;
+
+  for (const key of GEMINI_CONSTRAINTS) {
+    const value = schema[key];
+    if (key === 'pattern') {
+      if (typeof value === 'string') result.pattern = value;
+    } else if (typeof value === 'number') {
+      result[key] = value;
+    }
+  }
+
+  if (Array.isArray(schema.anyOf)) {
+    result.anyOf = schema.anyOf
+      .filter(
+        (branch): branch is Record<string, unknown> => !!branch && typeof branch === 'object' && !Array.isArray(branch),
+      )
+      .map((branch) => geminiSchema(branch));
+  }
 
   const properties = schema.properties;
   if (properties && typeof properties === 'object') {

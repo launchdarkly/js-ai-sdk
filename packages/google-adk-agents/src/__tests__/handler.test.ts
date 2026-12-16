@@ -369,6 +369,49 @@ describe('run, tools, and telemetry', () => {
     expect(outputSchema.properties?.tags?.items?.required).toEqual(['name']);
   });
 
+  it('preserves anyOf unions without inventing OBJECT', async () => {
+    const schema = {
+      anyOf: [{ type: 'string' }, { type: 'number', minimum: 0 }],
+    };
+    await createGoogleAdkAgentsHandler()({ ...baseConfig, outputFormat: schema }, 'hello');
+    const outputSchema = created.agents[0]?.config.outputSchema as {
+      type?: string;
+      anyOf?: Array<{ type?: string; minimum?: number }>;
+    };
+    expect(outputSchema.type).toBeUndefined();
+    expect(outputSchema.anyOf).toEqual([{ type: 'STRING' }, { type: 'NUMBER', minimum: 0 }]);
+  });
+
+  it('forwards Gemini-supported schema constraints', async () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        age: { type: 'integer', minimum: 0, maximum: 120 },
+        code: { type: 'string', pattern: '^[A-Z]+$', minLength: 2, maxLength: 8 },
+        tags: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 5 },
+      },
+      minProperties: 1,
+      maxProperties: 3,
+      additionalProperties: false,
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+    };
+    await createGoogleAdkAgentsHandler()({ ...baseConfig, outputFormat: schema }, 'hello');
+    const outputSchema = created.agents[0]?.config.outputSchema as Record<string, unknown>;
+    expect(outputSchema).toEqual({
+      type: 'OBJECT',
+      minProperties: 1,
+      maxProperties: 3,
+      properties: {
+        age: { type: 'INTEGER', minimum: 0, maximum: 120 },
+        code: { type: 'STRING', pattern: '^[A-Z]+$', minLength: 2, maxLength: 8 },
+        tags: { type: 'ARRAY', items: { type: 'STRING' }, minItems: 1, maxItems: 5 },
+      },
+      required: ['age', 'code', 'tags'],
+    });
+    expect(outputSchema).not.toHaveProperty('additionalProperties');
+    expect(outputSchema).not.toHaveProperty('$schema');
+  });
+
   it('converts tool parameters to a Gemini schema', async () => {
     const lookup = vi.fn(() => 'ok');
     await createGoogleAdkAgentsHandler()(
