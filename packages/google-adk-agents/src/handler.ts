@@ -310,7 +310,9 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
           vertex,
           undefined,
         );
+        // §1.8 / §2.x.2: done.output concatenates every streaming turn; blocking keeps last only.
         let output = '';
+        let turnHadPartials = false;
         let usage = zeroUsage();
         for await (const event of runner.runAsync({
           userId: userId(variables),
@@ -321,11 +323,20 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
         })) {
           const text = eventText(event);
           if (event.partial) {
-            if (text) yield { type: 'chunk', text };
+            if (text) {
+              yield { type: 'chunk', text };
+              output += text;
+              turnHadPartials = true;
+            }
             continue;
           }
           usage = addUsage(usage, event.usageMetadata);
-          if (isFinalResponse(event)) output = text;
+          // Final-only turns (e.g. post-tool) never streamed partials — emit and append once.
+          if (isFinalResponse(event) && text && !turnHadPartials) {
+            yield { type: 'chunk', text };
+            output += text;
+          }
+          turnHadPartials = false;
         }
         if (captureContent) setOutputContentAttributes(root, true, [textMessage('assistant', output)]);
         finishRootSpan(root, ldConfig, toSpanUsage(usage));

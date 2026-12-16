@@ -579,30 +579,34 @@ describe('geminiSchema', () => {
 });
 
 describe('streaming', () => {
-  it('asks ADK for SSE and sums usage across non-partial events', async () => {
+  it('asks ADK for SSE and concatenates every streaming turn into done.output', async () => {
     created.events = [
       {
         final: false,
         partial: true,
-        content: { parts: [{ text: 'hel' }] },
+        content: { parts: [{ text: 'pre-' }] },
         usageMetadata: { promptTokenCount: 99, candidatesTokenCount: 99, totalTokenCount: 198 },
       },
       {
-        final: false,
+        final: true,
         partial: false,
-        content: { parts: [{ text: 'turn one' }] },
+        content: { parts: [{ text: 'pre-tool' }] },
         usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 1, totalTokenCount: 5 },
       },
-      finalEvent('hello', { promptTokenCount: 6, candidatesTokenCount: 3, totalTokenCount: 9 }),
+      finalEvent('post', { promptTokenCount: 6, candidatesTokenCount: 3, totalTokenCount: 9 }),
     ];
     const handler = createGoogleAdkAgentsHandler();
     const events: Array<Record<string, unknown>> = [];
     for await (const event of handler.stream(baseConfig, 'hello')) events.push(event as never);
     expect(created.runners[0]?.runCalls[0]?.runConfig).toEqual({ streamingMode: 'sse' });
-    expect(events[0]).toEqual({ type: 'chunk', text: 'hel' });
+    expect(events.filter((e) => e.type === 'chunk')).toEqual([
+      { type: 'chunk', text: 'pre-' },
+      { type: 'chunk', text: 'post' },
+    ]);
     expect(events.at(-1)).toMatchObject({
       type: 'done',
-      output: 'hello',
+      // Partials of turn 1 + final-only turn 2; aggregated final of turn 1 is not double-counted.
+      output: 'pre-post',
       usage: { input: 10, output: 4, total: 14 },
     });
   });
