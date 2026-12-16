@@ -100,6 +100,7 @@ vi.mock('@google/adk', () => {
     Gemini,
     InMemoryRunner,
     LlmAgent,
+    StreamingMode: { NONE: 'none', SSE: 'sse', BIDI: 'bidi' },
     isFinalResponse: (event: { final?: boolean; partial?: boolean }) => Boolean(event.final) && !event.partial,
     google_search: { kind: 'builtin' },
   };
@@ -121,7 +122,7 @@ function recordingSpan() {
 }
 
 const spans = vi.hoisted(() => ({
-  startRootSpan: vi.fn(() => ({ name: 'root' })),
+  startRootSpan: vi.fn(() => recordingSpan()),
   startModelSpan: vi.fn(),
   startToolSpan: vi.fn(),
   finishModelSpan: vi.fn(),
@@ -168,7 +169,8 @@ describe('factory and auth', () => {
   it('advertises a wildcard agent handler', () => {
     const handler = createGoogleAdkAgentsHandler();
     expect(handler.providesFor).toEqual(['*', 'agent']);
-    expect(handler.captureContent).toBe(false);
+    // Omitted is unset, so the effective value follows the process default (true), not an explicit false.
+    expect(handler.captureContent).toBe(true);
   });
 
   it('uses Gemini without Vertex by default', async () => {
@@ -388,6 +390,15 @@ describe('run, tools, and telemetry', () => {
     expect(modelSpan.attributes['gen_ai.input.messages']).toContain('hello');
   });
 
+  it('writes root span input and output content when captureContent is true', async () => {
+    const rootSpan = recordingSpan();
+    spans.startRootSpan.mockReturnValue(rootSpan);
+    await createGoogleAdkAgentsHandler({ captureContent: true })(baseConfig, 'hello');
+    expect(rootSpan.attributes['gen_ai.input.messages']).toContain('hello');
+    expect(rootSpan.attributes['gen_ai.output.messages']).toContain('answer');
+    expect(String(rootSpan.attributes['gen_ai.system_instructions'])).toContain('Be helpful.');
+  });
+
   it('fails an open tool span when the runner throws', async () => {
     const toolSpan = recordingSpan();
     spans.startToolSpan.mockReturnValue(toolSpan);
@@ -431,5 +442,60 @@ describe('run, tools, and telemetry', () => {
     const appended = created.runners[0]?.sessionService.appendEvent.mock.calls ?? [];
     expect(appended).toHaveLength(1);
     expect(appended[0]?.[0]?.event.content.parts[0]?.text).toBe('earlier');
+  });
+});
+
+describe('streaming', () => {
+  it('asks ADK for SSE and sums usage across non-partial events', async () => {
+    created.events = [
+      {
+        final: false,
+        partial: true,
+        content: { parts: [{ text: 'hel' }] },
+        usageMetadata: { promptTokenCount: 99, candidatesTokenCount: 99, totalTokenCount: 198 },
+      },
+      {
+        final: false,
+        partial: false,
+        content: { parts: [{ text: 'turn one' }] },
+        usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 1, totalTokenCount: 5 },
+      },
+      finalEvent('hello', { promptTokenCount: 6, candidatesTokenCount: 3, totalTokenCount: 9 }),
+    ];
+    const handler = createGoogleAdkAgentsHandler();
+    const events: Array<Record<string, unknown>> = [];
+    for await (const event of handler.stream(baseConfig, 'hello')) events.push(event as never);
+    expect(created.runners[0]?.runCalls[0]?.runConfig).toEqual({ streamingMode: 'sse' });
+    expect(events[0]).toEqual({ type: 'chunk', text: 'hel' });
+    expect(events.at(-1)).toMatchObject({
+      type: 'done',
+      output: 'hello',
+      usage: { input: 10, output: 4, total: 14 },
+    });
+  });
+
+  it('ignores outputFormat when streaming', async () => {
+    const schema = { type: 'object', properties: { ok: { type: 'boolean' } } };
+    const handler = createGoogleAdkAgentsHandler();
+    for await (const _event of handler.stream({ ...baseConfig, outputFormat: schema }, 'hello')) {
+      // drain
+    }
+    expect(created.agents[0]?.config.outputSchema).toBeUndefined();
+  });
+
+  it('ends the root span as abandoned when the consumer stops early', async () => {
+    const rootSpan = recordingSpan();
+    spans.startRootSpan.mockReturnValue(rootSpan);
+    created.events = [
+      { final: false, partial: true, content: { parts: [{ text: 'hel' }] }, usageMetadata: undefined },
+      finalEvent('hello'),
+    ];
+    const handler = createGoogleAdkAgentsHandler();
+    for await (const event of handler.stream(baseConfig, 'hello')) {
+      if (event.type === 'chunk') break;
+    }
+    expect(rootSpan.attributes['launchdarkly.stream.abandoned']).toBe(true);
+    expect(rootSpan.attributes['launchdarkly.run.cancelled']).toBe(true);
+    expect(rootSpan.attributes['error.type']).toBe('cancelled');
   });
 });

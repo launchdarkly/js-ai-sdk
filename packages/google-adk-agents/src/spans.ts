@@ -9,6 +9,7 @@
 import {
   type AiConfigRep,
   endSpanOnce,
+  markSpanFailed,
   type SpanUsage,
   setLdSpanAttributes,
   setModelIdentityAttributes,
@@ -28,6 +29,7 @@ export function modelName(config: AiConfigRep): string {
 export function servingProvider(config: AiConfigRep): string {
   const name = (config.provider?.name ?? '').toLowerCase();
   if (!name || GOOGLE_PROVIDERS.has(name)) return 'gcp.gemini';
+  if (name === 'bedrock') return 'aws.bedrock';
   return name;
 }
 
@@ -95,9 +97,8 @@ export function finishReasonOf(llmResponse: { finishReason?: unknown } | undefin
 
 export function failSpan(span: Span | undefined, error: unknown, tracker?: Set<Span>): void {
   if (!span) return;
-  const err = error instanceof Error ? error : new Error(String(error));
-  span.recordException(err);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
+  // error.type, http.response.status_code, and run.cancelled for a cancellation (§1.5, §3.10a).
+  markSpanFailed(span, error);
   if (tracker) endSpanOnce(span, tracker);
   else span.end();
 }

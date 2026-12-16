@@ -7,12 +7,22 @@
  */
 
 import * as adk from '@google/adk';
-import { BasePlugin, createEvent, FunctionTool, Gemini, InMemoryRunner, isFinalResponse, LlmAgent } from '@google/adk';
+import {
+  BasePlugin,
+  createEvent,
+  FunctionTool,
+  Gemini,
+  InMemoryRunner,
+  isFinalResponse,
+  LlmAgent,
+  StreamingMode,
+} from '@google/adk';
 import {
   type AiConfigRep,
   type ContentCaptureOptions,
   configInternal,
   createHandlerInternal,
+  endSpanOnce,
   type HandlerStreamEvent,
   isFunctionTool,
   type LDContext,
@@ -216,90 +226,139 @@ export function createGoogleAdkAgentsHandler(options: GoogleAdkAgentsOptions = {
 export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOptions = {}): ProviderHandler {
   const vertex = resolveVertex(options);
 
-  const run = async (
-    ldConfig: AiConfigRep,
-    userInput?: string,
-    toolHandlers?: Record<string, ToolFn>,
-    variables?: Record<string, unknown>,
-    history?: Message[],
-  ) => {
-    const root = startRootSpan(ldConfig, variables);
-    const plugin = new LaunchDarklyTelemetryPlugin(ldConfig, parentOf(root), options.captureContent ?? false);
-    try {
-      const { output, usage } = await collect(
-        ldConfig,
-        userInput,
-        toolHandlers,
-        variables,
-        history,
-        plugin,
-        options,
-        vertex,
-        ldConfig.outputFormat,
-      );
-      finishRootSpan(root, ldConfig, toSpanUsage(usage));
-      endSpan(root);
-      return { output, usage };
-    } catch (error) {
-      plugin.closeOpenSpans(error);
-      failSpan(root, error);
-      throw error;
-    } finally {
-      plugin.abandonOpenSpans();
-    }
-  };
-
-  async function* stream(
-    ldConfig: AiConfigRep,
-    userInput?: string,
-    toolHandlers?: Record<string, ToolFn>,
-    variables?: Record<string, unknown>,
-    history?: Message[],
-  ): AsyncGenerator<HandlerStreamEvent> {
-    const root = startRootSpan(ldConfig, variables);
-    const plugin = new LaunchDarklyTelemetryPlugin(ldConfig, parentOf(root), options.captureContent ?? false);
-    try {
-      const runner = await openRun(
-        ldConfig,
-        userInput,
-        toolHandlers,
-        variables,
-        history,
-        plugin,
-        options,
-        vertex,
-        ldConfig.outputFormat,
-      );
-      let output = '';
-      let usage = zeroUsage();
-      for await (const event of runner.runAsync({
-        userId: userId(variables),
-        sessionId: runner.sessionId,
-        newMessage: userMessage(userInput),
-      })) {
-        const text = eventText(event);
-        if (event.partial) {
-          if (text) yield { type: 'chunk', text };
-          continue;
+  const handler = createHandlerInternal(
+    ['*', 'agent'],
+    async (
+      ldConfig: AiConfigRep,
+      userInput?: string,
+      toolHandlers?: Record<string, ToolFn>,
+      variables?: Record<string, unknown>,
+      history?: Message[],
+    ) => {
+      // Resolved per run, not per factory call, so a configure() after construction applies.
+      const captureContent = handler.captureContent === true;
+      const root = startRootSpan(ldConfig, variables);
+      const plugin = new LaunchDarklyTelemetryPlugin(ldConfig, parentOf(root), captureContent);
+      const { instruction, turns } = rootInput(ldConfig, variables, history, userInput);
+      let rootEnded = false;
+      try {
+        if (captureContent) {
+          setInputContentAttributes(root, true, {
+            systemInstructions: instruction || undefined,
+            messages: spanMessagesOf(turns),
+          });
         }
-        if (isFinalResponse(event)) {
-          output = text;
+        const { output, usage } = await collect(
+          ldConfig,
+          userInput,
+          toolHandlers,
+          variables,
+          history,
+          plugin,
+          options,
+          vertex,
+          ldConfig.outputFormat,
+        );
+        if (captureContent) setOutputContentAttributes(root, true, [textMessage('assistant', output)]);
+        finishRootSpan(root, ldConfig, toSpanUsage(usage));
+        endSpan(root);
+        rootEnded = true;
+        return { output, usage };
+      } catch (error) {
+        plugin.closeOpenSpans(error);
+        failSpan(root, error);
+        rootEnded = true;
+        throw error;
+      } finally {
+        plugin.abandonOpenSpans();
+        if (!rootEnded) endSpanOnce(root, new Set(), true);
+      }
+    },
+    async function* stream(
+      ldConfig: AiConfigRep,
+      userInput?: string,
+      toolHandlers?: Record<string, ToolFn>,
+      variables?: Record<string, unknown>,
+      history?: Message[],
+    ): AsyncGenerator<HandlerStreamEvent> {
+      const captureContent = handler.captureContent === true;
+      const root = startRootSpan(ldConfig, variables);
+      const plugin = new LaunchDarklyTelemetryPlugin(ldConfig, parentOf(root), captureContent);
+      const { instruction, turns } = rootInput(ldConfig, variables, history, userInput);
+      let rootEnded = false;
+      let completed = false;
+      try {
+        if (captureContent) {
+          setInputContentAttributes(root, true, {
+            systemInstructions: instruction || undefined,
+            messages: spanMessagesOf(turns),
+          });
+        }
+        // Streaming ignores outputFormat (§1.9).
+        const runner = await openRun(
+          ldConfig,
+          userInput,
+          toolHandlers,
+          variables,
+          history,
+          plugin,
+          options,
+          vertex,
+          undefined,
+        );
+        let output = '';
+        let usage = zeroUsage();
+        for await (const event of runner.runAsync({
+          userId: userId(variables),
+          sessionId: runner.sessionId,
+          newMessage: userMessage(userInput),
+          // ADK defaults to StreamingMode.NONE, which yields no partial events at all.
+          runConfig: { streamingMode: StreamingMode.SSE },
+        })) {
+          const text = eventText(event);
+          if (event.partial) {
+            if (text) yield { type: 'chunk', text };
+            continue;
+          }
           usage = addUsage(usage, event.usageMetadata);
+          if (isFinalResponse(event)) output = text;
+        }
+        if (captureContent) setOutputContentAttributes(root, true, [textMessage('assistant', output)]);
+        finishRootSpan(root, ldConfig, toSpanUsage(usage));
+        endSpan(root);
+        rootEnded = true;
+        completed = true;
+        yield { type: 'done', output, usage };
+      } catch (error) {
+        plugin.closeOpenSpans(error);
+        failSpan(root, error);
+        rootEnded = true;
+        throw error;
+      } finally {
+        plugin.abandonOpenSpans();
+        if (!completed && !rootEnded) {
+          // A consumer that stopped reading before `done` abandoned the stream, which is a
+          // cancellation: ERROR, error.type cancelled, run.cancelled and stream.abandoned (§1.8, §3.10a).
+          endSpanOnce(root, new Set(), true);
         }
       }
-      finishRootSpan(root, ldConfig, toSpanUsage(usage));
-      endSpan(root);
-      yield { type: 'done', output, usage };
-    } catch (error) {
-      plugin.closeOpenSpans(error);
-      failSpan(root, error);
-      throw error;
-    } finally {
-      plugin.abandonOpenSpans();
-    }
-  }
+    },
+    options.captureContent,
+  );
+  return handler;
+}
 
-  return createHandlerInternal(['*', 'agent'], run, stream, options.captureContent ?? false);
+/** The composed input for the invoke_agent root: the instruction and every turn the model sees. */
+function rootInput(
+  ldConfig: AiConfigRep,
+  variables: Record<string, unknown> | undefined,
+  history: Message[] | undefined,
+  userInput: string | undefined,
+): { instruction: string; turns: Message[] } {
+  return {
+    instruction: instructionOf(ldConfig, variables),
+    turns: [...configTurns(ldConfig, variables), ...(history ?? []), { role: 'user', content: userInput ?? '' }],
+  };
 }
 
 export const googleAdkAgents = (
@@ -381,9 +440,9 @@ async function collect(
     sessionId: runner.sessionId,
     newMessage: userMessage(userInput),
   })) {
-    if (!isFinalResponse(event)) continue;
-    output = eventText(event);
+    if (event.partial) continue;
     usage = addUsage(usage, event.usageMetadata);
+    if (isFinalResponse(event)) output = eventText(event);
   }
   return { output, usage };
 }

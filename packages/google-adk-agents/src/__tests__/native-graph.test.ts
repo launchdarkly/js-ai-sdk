@@ -196,16 +196,22 @@ describe('toAdkAgents', () => {
     created.followTransfer = true;
     await toAdkAgents(graphDef() as never).call('hi', { context: { kind: 'user', key: 'user-1' } });
     const events = track.mock.calls.map(([name, , data]) => [name, (data as { configKey: string }).configKey]);
-    expect(events).toEqual([
-      ['$ld:ai:graph:node', 'root'],
-      ['$ld:ai:graph:handoff_success', 'root'],
-      ['$ld:ai:graph:node', 'leaf'],
+    expect(events.filter(([, key]) => key === 'graph-flag')).toEqual([
       ['$ld:ai:graph:duration:total', 'graph-flag'],
       ['$ld:ai:graph:total_tokens', 'graph-flag'],
       ['$ld:ai:graph:invocation_success', 'graph-flag'],
     ]);
     const nodes = track.mock.calls.filter(([name]) => name === '$ld:ai:graph:node');
     expect(nodes.map(([, , data]) => (data as { nodeKey: string; index: number }).index)).toEqual([0, 1]);
+    expect(nodes.map(([, , data]) => (data as { configKey: string }).configKey)).toEqual(['root', 'leaf']);
+  });
+
+  it('reports generation:success per visited node under its own run id', async () => {
+    created.followTransfer = true;
+    await toAdkAgents(graphDef() as never).call('hi', { context: { kind: 'user', key: 'user-1' } });
+    const success = track.mock.calls.filter(([name]) => name === '$ld:ai:generation:success');
+    expect(success.map(([, , data]) => (data as { configKey: string }).configKey)).toEqual(['root', 'leaf']);
+    expect(new Set(success.map(([, , data]) => (data as { runId: string }).runId)).size).toBe(2);
   });
 
   it('tracks invocation failure and ends the span when the runner throws', async () => {
@@ -223,7 +229,27 @@ describe('toAdkAgents', () => {
       toAdkAgents(graphDef() as never).call('hi', { context: { kind: 'user', key: 'user-1' } }),
     ).rejects.toThrow('runner broke');
     expect(track).toHaveBeenCalledWith('$ld:ai:graph:invocation_failure', expect.anything(), expect.anything(), 1);
+    expect(track.mock.calls.map((call) => call[0])).toContain('$ld:ai:generation:error');
+    expect(track.mock.calls.at(-1)?.[0]).toBe('$ld:ai:graph:invocation_failure');
+    expect(span.setAttribute).toHaveBeenCalledWith('error.type', expect.any(String));
     expect(span.end).toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it('writes gen_ai.usage attributes on the graph span', async () => {
+    const { trace } = await import('@opentelemetry/api');
+    const span = {
+      setAttribute: vi.fn(),
+      setStatus: vi.fn(),
+      end: vi.fn(),
+      recordException: vi.fn(),
+      addEvent: vi.fn(),
+    };
+    const spy = vi.spyOn(trace, 'getTracer').mockReturnValue({ startSpan: () => span } as never);
+    await toAdkAgents(graphDef() as never).call('hi');
+    expect(span.setAttribute).toHaveBeenCalledWith('gen_ai.usage.input_tokens', 2);
+    expect(span.setAttribute).toHaveBeenCalledWith('gen_ai.usage.output_tokens', 3);
+    expect(span.setAttribute).toHaveBeenCalledWith('gen_ai.usage.total_tokens', 5);
     spy.mockRestore();
   });
 });

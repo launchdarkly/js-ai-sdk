@@ -9,6 +9,7 @@ import {
   isFunctionTool,
   makeGraphTrackData,
   makeNodeTrackData,
+  markSpanFailed,
   NATIVE_TOOL_KEY,
   NativeTool,
   reportUsage,
@@ -83,6 +84,8 @@ export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOpt
       const path: string[] = [];
       const usage = { input: 0, output: 0, total: 0 };
       let response = '';
+      // The node entry running now, so a run that fails or is cancelled can end that entry.
+      let inFlight: { node: AdkGraphNode; runId: string; startedAt: number; spent: Usage } | undefined;
       try {
         setLdSpanAttributes(span, { __ld: makeGraphTrackData(definition.key, runId), ldContext });
         const handoff: { target?: string } = {};
@@ -105,8 +108,22 @@ export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOpt
           }
           path.push(current.key);
           handoff.target = undefined;
+          // Each entry into a node is its own model call, tracked under its own run id;
+          // graph-level events keep the graph's.
+          const nodeRunId = crypto.randomUUID();
+          const nodeStarted = Date.now();
+          const spent = zeroUsage();
+          inFlight = { node: current, runId: nodeRunId, startedAt: nodeStarted, spent };
           const seed = [...configTurns(current.config as never, variables), ...(history ?? [])];
-          const step = await runAgent(agents.get(current.key) as LlmAgent, currentInput, seed);
+          const step = await runAgent(agents.get(current.key) as LlmAgent, currentInput, seed, (delta) => {
+            spent.input += delta.input;
+            spent.output += delta.output;
+            spent.total += delta.total;
+          });
+          if (ldContext) {
+            trackNodeSuccess(current, definition.key, nodeRunId, ldContext, Date.now() - nodeStarted, step.usage);
+          }
+          inFlight = undefined;
           history = undefined;
           response = step.response;
           currentInput = step.response;
@@ -125,14 +142,28 @@ export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOpt
           current = target ? definition.getNode(target) : null;
         }
         span.setAttribute('launchdarkly.graph.path', path.join('->'));
+        span.setAttribute('gen_ai.usage.input_tokens', usage.input);
+        span.setAttribute('gen_ai.usage.output_tokens', usage.output);
+        span.setAttribute('gen_ai.usage.total_tokens', usage.total);
         span.setStatus({ code: SpanStatusCode.OK });
         if (ldContext) trackSuccess(definition.key, runId, ldContext, usage, started);
         return { response, usage };
       } catch (error) {
-        const err = error instanceof Error ? error : new Error(String(error));
-        span.recordException(err);
-        span.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
+        // A cancelled run is a failed run, the same as for config(); error.type and
+        // launchdarkly.run.cancelled come from markSpanFailed.
+        markSpanFailed(span, error);
         if (ldContext) {
+          if (inFlight) {
+            trackNodeFailure(
+              inFlight.node,
+              definition.key,
+              inFlight.runId,
+              ldContext,
+              Date.now() - inFlight.startedAt,
+              inFlight.spent,
+            );
+            inFlight = undefined;
+          }
           getClient().track(
             '$ld:ai:graph:invocation_failure',
             ldContext as never,
@@ -173,6 +204,46 @@ function trackData(node: AdkGraphNode, graphKey: string, runId: string) {
     graphKey,
     runId,
   );
+}
+
+type Usage = { input: number; output: number; total: number };
+
+function zeroUsage(): Usage {
+  return { input: 0, output: 0, total: 0 };
+}
+
+function trackNodeSuccess(
+  node: AdkGraphNode,
+  graphKey: string,
+  runId: string,
+  ldContext: unknown,
+  duration: number,
+  usage: Usage,
+): void {
+  const data = trackData(node, graphKey, runId);
+  const client = getClient();
+  client.track('$ld:ai:duration:total', ldContext as never, data, duration);
+  client.track('$ld:ai:generation:success', ldContext as never, data, 1);
+  client.track('$ld:ai:tokens:input', ldContext as never, data, usage.input);
+  client.track('$ld:ai:tokens:output', ldContext as never, data, usage.output);
+  client.track('$ld:ai:tokens:total', ldContext as never, data, usage.total);
+}
+
+function trackNodeFailure(
+  node: AdkGraphNode,
+  graphKey: string,
+  runId: string,
+  ldContext: unknown,
+  duration: number,
+  spent: Usage,
+): void {
+  const data = trackData(node, graphKey, runId);
+  const client = getClient();
+  client.track('$ld:ai:duration:total', ldContext as never, data, duration);
+  client.track('$ld:ai:generation:error', ldContext as never, data, 1);
+  if (spent.total > 0) client.track('$ld:ai:tokens:total', ldContext as never, data, spent.total);
+  if (spent.input > 0) client.track('$ld:ai:tokens:input', ldContext as never, data, spent.input);
+  if (spent.output > 0) client.track('$ld:ai:tokens:output', ldContext as never, data, spent.output);
 }
 
 function trackSuccess(
@@ -281,7 +352,8 @@ async function runAgent(
   agent: LlmAgent,
   userInput: string,
   history: Array<{ role: string; content: unknown }> | undefined,
-): Promise<{ response: string; usage: { input: number; output: number; total: number } }> {
+  onUsage?: (delta: Usage) => void,
+): Promise<{ response: string; usage: Usage }> {
   const runner = new InMemoryRunner({ agent, appName: 'launchdarkly' });
   const session = await runner.sessionService.createSession({
     appName: 'launchdarkly',
@@ -297,17 +369,24 @@ async function runAgent(
     }
   }
   let response = '';
-  let usage = { input: 0, output: 0, total: 0 };
+  let usage = zeroUsage();
   for await (const event of runner.runAsync({
     userId: 'graph',
     sessionId: session.id,
     newMessage: { role: 'user', parts: [{ text: userInput ?? '' }] },
   })) {
+    if (event.partial) continue;
+    const delta = usageCounts((event as { usageMetadata?: unknown }).usageMetadata);
+    onUsage?.(delta);
+    usage = {
+      input: usage.input + delta.input,
+      output: usage.output + delta.output,
+      total: usage.total + delta.total,
+    };
     if (!isFinalResponse(event)) continue;
     response = ((event as { content?: { parts?: Array<{ text?: string }> } }).content?.parts ?? [])
       .map((part) => part.text ?? '')
       .join('');
-    usage = usageCounts((event as { usageMetadata?: unknown }).usageMetadata);
   }
   return { response, usage };
 }

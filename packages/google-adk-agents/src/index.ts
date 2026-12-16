@@ -6,11 +6,16 @@ import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
 registerAiSdkPackage(LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
 
-export { googleAdkGraph } from './graph.js';
+export { type GoogleAdkGraphOptions, googleAdkGraph } from './graph.js';
 export {
   createGoogleAdkAgentsHandler,
   type GoogleAdkAgentsOptions,
   googleAdkAgents,
-  historyContents,
 } from './handler.js';
-export { toAdkAgents } from './native-graph.js';
+export {
+  type AdkGraphCallOptions,
+  type AdkGraphDefinition,
+  type AdkGraphNode,
+  type AdkGraphOptions,
+  toAdkAgents,
+} from './native-graph.js';
