@@ -282,6 +282,19 @@ describe('resolvePrompt: what each served condition returns', () => {
     ]);
   });
 
+  it('gives an instruction string an empty prompt when the variation system message is empty', async () => {
+    const emptySystem = variation('candidate', {
+      instructions: '',
+      messages: [
+        { role: 'system', content: '' },
+        { role: 'user', content: 'Example question.' },
+      ],
+    });
+    await initClient(makeClient({ 'prompt-key': emptySystem }));
+    // An empty system message defines the prompt: it is an empty string, not the code's.
+    expect(await resolvePrompt(CODE_PROMPT, ARGS)).toMatchObject({ prompt: '', source: 'variation' });
+  });
+
   it('treats a key that differs from linkedVariation only by case as another variation', async () => {
     await initClient(makeClient({ 'prompt-key': variation('Code') }));
     const resolved = await resolvePrompt(CODE_PROMPT, ARGS);

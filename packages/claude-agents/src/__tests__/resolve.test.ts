@@ -290,6 +290,24 @@ describe('resolveClaudeAgentOptions: what each served condition returns', () => 
     expect((await resolveClaudeAgentOptions(codeOptions(), ARGS)).systemPrompt).toBe(CODE_PROMPT);
   });
 
+  it('runs an empty system prompt when the variation system message is empty', async () => {
+    await serve(
+      variation('candidate', {
+        instructions: '',
+        messages: [
+          { role: 'system', content: '' },
+          { role: 'user', content: 'Example question.' },
+        ],
+      }),
+    );
+    expect((await resolveClaudeAgentOptions(codeOptions(), ARGS)).systemPrompt).toBe('');
+    const preset = await resolveClaudeAgentOptions(
+      { ...codeOptions(), systemPrompt: { type: 'preset', preset: 'claude_code', append: CODE_PROMPT } },
+      ARGS,
+    );
+    expect(preset.systemPrompt).toEqual({ type: 'preset', preset: 'claude_code', append: '' });
+  });
+
   it('runs the variation messages as the system prompt when it has empty instructions and messages', async () => {
     await serve(
       variation('candidate', {
@@ -844,16 +862,64 @@ describe('mapVariationOntoOptions', () => {
     expect(changes.disallowedTools).toEqual(['Bash']);
   });
 
-  it('keeps a selected built-in whose key also names one of the code MCP tools', () => {
-    const changes = mapVariationOntoOptions(
-      { allowedTools: ['mcp__files__Read'] },
-      config({ tools: { Read: { name: 'Read', type: 'function' } } }),
-      undefined,
-    );
-    // `Read` names both the built-in and `mcp__files__Read`: both stay.
-    expect(changes.tools).toEqual(['Read', 'mcp__files__Read']);
-    expect(changes.allowedTools).toEqual(['mcp__files__Read']);
-    expect(changes).not.toHaveProperty('disallowedTools');
+  describe('a key that is a built-in name and an MCP tool short name', () => {
+    const selectingRead = config({ tools: { Read: { name: 'Read', type: 'function' } } });
+
+    it('selects the built-in only, and the MCP tool only by its qualified key, logging once', () => {
+      const servers = { files: { type: 'stdio' as const, command: 'x' } };
+      for (const listed of [false, true]) {
+        const code: Options = { allowedTools: ['mcp__files__Read'], mcpServers: servers };
+        const serverTools = listed ? ['mcp__files__Read'] : [];
+        const warn = vi.fn();
+        const changes = mapVariationOntoOptions(code, selectingRead, undefined, warn, serverTools);
+        expect(changes.tools).toEqual(['Read']);
+        expect(changes.allowedTools).toEqual([]);
+        expect(changes.disallowedTools).toEqual(['mcp__files__Read']);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn.mock.calls[0][0]).toBe('own-name-tool\0Read');
+        const denied = unselectedToolCalls(code, selectingRead, serverTools);
+        expect(denied?.('Read')).toBe(false);
+        expect(denied?.('mcp__files__Read')).toBe(true);
+
+        const qualified = config({ tools: { mcp__files__Read: { name: 'mcp__files__Read', type: 'function' } } });
+        const byQualified = mapVariationOntoOptions(code, qualified, undefined, undefined, serverTools);
+        expect(byQualified.allowedTools).toEqual(['mcp__files__Read']);
+        expect(byQualified.tools).toEqual(['mcp__files__Read']);
+        expect(unselectedToolCalls(code, qualified, serverTools)?.('mcp__files__Read')).toBe(false);
+      }
+    });
+
+    it('selects the built-in only for a call to an MCP tool of that short name on an unlisted server', () => {
+      const warn = vi.fn();
+      const denied = unselectedToolCalls(
+        { mcpServers: { files: { type: 'stdio', command: 'x' } } },
+        selectingRead,
+        [],
+        warn,
+      );
+      expect(denied?.('Read')).toBe(false);
+      expect(denied?.('mcp__files__Read')).toBe(true);
+      expect(denied?.('mcp__files__Read')).toBe(true);
+      expect(warn.mock.calls.map((c) => c[0])).toEqual(['own-name-tool\0Read', 'own-name-tool\0Read']);
+    });
+
+    it('selects the built-in with no MCP tool of that name, and logs nothing', () => {
+      const warn = vi.fn();
+      const changes = mapVariationOntoOptions({ allowedTools: ['Read', 'Bash'] }, selectingRead, undefined, warn);
+      expect(changes.tools).toEqual(['Read']);
+      expect(changes.allowedTools).toEqual(['Read']);
+      expect(changes.disallowedTools).toEqual(['Bash']);
+      expect(warn).not.toHaveBeenCalled();
+      expect(unselectedToolCalls({ allowedTools: ['Read', 'Bash'] }, selectingRead)?.('Read')).toBe(false);
+    });
+
+    it('logs the overlap once through the resolved copy', async () => {
+      await serve(variation('candidate', { tools: { Read: { name: 'Read', type: 'function', parameters: {} } } }));
+      const options: Options = { allowedTools: ['mcp__files__Read'] };
+      await resolveClaudeAgentOptions(options, ARGS);
+      await resolveClaudeAgentOptions(options, ARGS);
+      expect(codeLogs('warn').filter((c) => String(c[0]).includes('selects the built-in only'))).toHaveLength(1);
+    });
   });
 
   describe('MCP tool keys', () => {
@@ -871,15 +937,24 @@ describe('mapVariationOntoOptions', () => {
       expect(denied?.('mcp__files__write')).toBe(true);
     });
 
-    it('matches neither tool for a short key two servers define, logging once, and only the qualified key', () => {
+    it('matches neither tool for a short key two listed servers define, logging once, and only the qualified key', () => {
       const code = { allowedTools: ['mcp__a__search', 'mcp__b__search'] };
+      const listed = ['mcp__a__search', 'mcp__b__search'];
       const warn = vi.fn();
-      const short = mapVariationOntoOptions(code, selecting('search'), undefined, warn);
+      const short = mapVariationOntoOptions(code, selecting('search'), undefined, warn, listed);
       expect(short.allowedTools).toEqual([]);
       expect(short.disallowedTools).toEqual(['mcp__a__search', 'mcp__b__search']);
       expect(warn).toHaveBeenCalledTimes(1);
       expect(warn.mock.calls[0][0]).toBe('ambiguous-tool\0search');
-      expect(unselectedToolCalls(code, selecting('search'))?.('mcp__a__search')).toBe(true);
+      expect(unselectedToolCalls(code, selecting('search'), listed)?.('mcp__a__search')).toBe(true);
+
+      // Unlisted servers: allowedTools keeps both entries, and the call-time match denies each.
+      const unlisted = mapVariationOntoOptions(code, selecting('search'), undefined);
+      expect(unlisted.allowedTools).toEqual(['mcp__a__search', 'mcp__b__search']);
+      expect(unlisted).not.toHaveProperty('disallowedTools');
+      const atCallTime = unselectedToolCalls(code, selecting('search'));
+      expect(atCallTime?.('mcp__a__search')).toBe(true);
+      expect(atCallTime?.('mcp__b__search')).toBe(true);
 
       const qualified = mapVariationOntoOptions(code, selecting('mcp__b__search'), undefined);
       expect(qualified.allowedTools).toEqual(['mcp__b__search']);
@@ -887,6 +962,33 @@ describe('mapVariationOntoOptions', () => {
       const denied = unselectedToolCalls(code, selecting('mcp__b__search'));
       expect(denied?.('mcp__b__search')).toBe(false);
       expect(denied?.('mcp__a__search')).toBe(true);
+    });
+
+    it('keeps in allowedTools each entry for an unlisted server whose short name is a selected key', () => {
+      const files = createSdkMcpServer({
+        name: 'files',
+        tools: [tool('write', 'write', { q: z.string() }, async () => ({ content: [] }))],
+      });
+      const code: Options = {
+        allowedTools: ['mcp__ext__lookup', 'mcp__ext__delete', 'mcp__files__write', 'mcp__other__lookup', 'Bash'],
+        mcpServers: { ext: { type: 'stdio', command: 'x' }, files },
+      };
+      const serverTools = sdkServerToolNames(code.mcpServers);
+      expect(serverTools).toEqual(['mcp__files__write']);
+      const changes = mapVariationOntoOptions(code, selecting('lookup'), undefined, undefined, serverTools);
+      // `ext` and `other` cannot be listed: their `lookup` entries stay, `mcp__ext__delete` goes.
+      expect(changes.allowedTools).toEqual(['mcp__ext__lookup', 'mcp__other__lookup']);
+      expect(changes.disallowedTools).toEqual(['mcp__ext__delete', 'mcp__files__write', 'Bash']);
+      const denied = unselectedToolCalls(code, selecting('lookup'), serverTools);
+      expect(denied?.('mcp__ext__delete')).toBe(true);
+      expect(denied?.('mcp__files__write')).toBe(true);
+      // Two servers are known to define `lookup`, so the short key matches neither call.
+      expect(denied?.('mcp__ext__lookup')).toBe(true);
+
+      const single = { ...code, allowedTools: ['mcp__ext__lookup', 'mcp__ext__delete'] };
+      const one = mapVariationOntoOptions(single, selecting('lookup'), undefined, undefined, serverTools);
+      expect(one.allowedTools).toEqual(['mcp__ext__lookup']);
+      expect(unselectedToolCalls(single, selecting('lookup'), serverTools)?.('mcp__ext__lookup')).toBe(false);
     });
 
     it('matches an unlisted tool of the one MCP server by its short key at call time', () => {
@@ -1049,6 +1151,7 @@ describe('mapVariationOntoOptions', () => {
       { skills: ['review'] },
       { allowedTools: ['Read', 'Skill'] },
       { tools: ['Read', 'Skill'] },
+      { skills: 'all' as const, tools: { type: 'preset' as const, preset: 'claude_code' as const } },
     ]) {
       const changes = mapVariationOntoOptions(code, selecting, undefined);
       expect(changes.tools).toContain('Skill');
@@ -1056,6 +1159,55 @@ describe('mapVariationOntoOptions', () => {
       expect(unselectedToolCalls(code, selecting)?.('Skill')).toBe(false);
     }
     expect(mapVariationOntoOptions({}, selecting, undefined).tools).not.toContain('Skill');
+  });
+
+  it('adds Skill to an explicit tools list that omits it, leaving allowedTools and skills as the code set them', () => {
+    const selecting = config({ tools: { Read: { name: 'Read', type: 'function' } } });
+    const code: Options = { skills: ['review'], tools: ['Read', 'Bash'], allowedTools: ['Read'] };
+    const changes = mapVariationOntoOptions(code, selecting, undefined);
+    expect(changes.tools).toEqual(['Read', 'Skill']);
+    expect(changes.allowedTools).toEqual(['Read']);
+    expect(changes.disallowedTools).toEqual(['Bash']);
+    expect(changes).not.toHaveProperty('skills');
+    const denied = unselectedToolCalls(code, selecting);
+    expect(denied?.('Skill')).toBe(false);
+    expect(denied?.('Bash')).toBe(true);
+    expect(code.tools).toEqual(['Read', 'Bash']);
+  });
+
+  it('adds Skill to tools when the code leaves tools unset, never disallowing or denying it', async () => {
+    await serve(variation('candidate', { tools: { Read: { name: 'Read', type: 'function', parameters: {} } } }));
+    const code: Options = { skills: 'all', allowedTools: ['Read', 'Bash'] };
+    const copy = await resolveClaudeAgentOptions(code, ARGS);
+    expect(copy.tools).toEqual(['Read', 'Skill']);
+    expect(copy.allowedTools).toEqual(['Read']);
+    expect(copy.disallowedTools).toEqual(['Bash']);
+    expect(copy.skills).toBe('all');
+    const decisions: unknown[] = [];
+    for (const matcher of copy.hooks?.PreToolUse ?? []) {
+      for (const hook of matcher.hooks) {
+        decisions.push(
+          await hook(
+            {
+              session_id: 's1',
+              transcript_path: transcript,
+              cwd: '/',
+              hook_event_name: 'PreToolUse',
+              tool_name: 'Skill',
+              tool_input: {},
+              tool_use_id: 't1',
+            } as HookInput,
+            't1',
+            { signal: new AbortController().signal },
+          ),
+        );
+      }
+    }
+    expect(
+      decisions.map(
+        (o) => (o as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision,
+      ),
+    ).not.toContain('deny');
   });
 
   it('adds no disallowedTools when the variation selects every code tool', () => {

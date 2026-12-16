@@ -194,6 +194,19 @@ describe('resolveLangChainPrompt: what each served condition returns', () => {
     expect(resolved).toMatchObject({ prompt: 'Served system.', source: 'variation' });
   });
 
+  it('runs an empty prompt when the variation system message is empty', async () => {
+    await serve(
+      variation('candidate', {
+        instructions: '',
+        messages: [
+          { role: 'system', content: '' },
+          { role: 'user', content: 'Example question.' },
+        ],
+      }),
+    );
+    expect(await resolveLangChainPrompt(CODE_PROMPT, ARGS)).toMatchObject({ prompt: '', source: 'variation' });
+  });
+
   it('keeps the code prompt, tracked under the served variation, when it defines neither instructions nor messages', async () => {
     await serve(variation('candidate', { instructions: undefined }));
     const model = new ScriptedModel([reply('done')]);

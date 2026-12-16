@@ -30,6 +30,61 @@ const toolKey = (name: string): string => {
   return name.startsWith('mcp__') && parts.length >= 3 ? parts.slice(2).join('__') : name;
 };
 
+/** The server of a qualified MCP tool name: `mcp__server__tool` is on `server`. */
+const serverOf = (name: string): string => name.split('__')[1] ?? '';
+
+/** Whether `name` is a qualified MCP tool name, `mcp__<server>__<tool>`. */
+const isQualified = (name: string): boolean => name.startsWith('mcp__') && toolKey(name) !== name;
+
+/**
+ * Claude Code's built-in tool names, which a variation tool key names by its own name. A key that
+ * is one of these, or a non-MCP name the code lists, selects that tool only, never an MCP tool
+ * whose short name it shares. Claude Code ignores a name in `tools` it has no tool for, so a name
+ * here that a version lacks is harmless.
+ */
+const BUILT_IN_TOOLS = new Set([
+  'Agent',
+  'AskUserQuestion',
+  'Bash',
+  'BashOutput',
+  'CronCreate',
+  'CronDelete',
+  'CronList',
+  'Edit',
+  'EnterPlanMode',
+  'EnterWorktree',
+  'ExitPlanMode',
+  'ExitWorktree',
+  'Glob',
+  'Grep',
+  'KillBash',
+  'KillShell',
+  'LS',
+  'ListMcpResourcesTool',
+  'LSP',
+  'Monitor',
+  'MultiEdit',
+  'NotebookEdit',
+  'NotebookRead',
+  'Read',
+  'ReadMcpResourceTool',
+  'Skill',
+  'SlashCommand',
+  'Task',
+  'TaskCreate',
+  'TaskGet',
+  'TaskList',
+  'TaskOutput',
+  'TaskStop',
+  'TaskUpdate',
+  'TodoRead',
+  'TodoWrite',
+  'ToolSearch',
+  'WebFetch',
+  'WebSearch',
+  'Write',
+]);
+
 /**
  * The one mapping of an AI Config variation onto a copy of code-defined Claude Agent SDK options:
  * the system prompt, model, the model parameters the handler forwards, and the tool selection.
@@ -74,16 +129,22 @@ export function mapVariationOntoOptions(
     // `allowedTools` only pre-approves a tool and does not take it out of the model's context, so a
     // code tool the variation does not select also goes into `disallowedTools`, which removes it,
     // and out of a `tools` list.
-    const { selected, unselected } = selection;
-    if (options.allowedTools) changes.allowedTools = options.allowedTools.filter(selected);
-    if (Array.isArray(options.tools)) changes.tools = options.tools.filter(selected);
-    else {
+    const { selected, unselected, keptUnlisted } = selection;
+    if (options.allowedTools) {
+      // An entry for a server whose tools could not be listed stays when its short name is a
+      // selected key: such a tool is matched when it is called.
+      changes.allowedTools = options.allowedTools.filter((name) => selected(name) || keptUnlisted.has(name));
+    }
+    if (Array.isArray(options.tools)) {
+      changes.tools = options.tools.filter(selected);
+      // Selecting tools never turns skills off: `Skill` joins a list that omits it.
+      if (selection.skillsOn && !changes.tools.includes('Skill')) changes.tools.push('Skill');
+    } else {
       // No list (unset, or a preset): Claude Code would offer its default built-in tools, which the
       // selection could not otherwise remove. `tools` becomes every selected name: each key, since
-      // the code had its built-ins by default, and the qualified MCP names the keys matched. A key
-      // can name both a built-in and an MCP tool (`Read` and `mcp__files__Read`), and Claude Code
-      // ignores a name in `tools` that is not one of its built-ins, so none is left out. MCP tools
-      // come from the code's MCP servers, which are kept.
+      // the code had its built-ins by default, and the qualified MCP names the keys matched, plus
+      // `Skill` when the code enables skills. Claude Code ignores a name in `tools` that is not one
+      // of its built-ins. MCP tools come from the code's MCP servers, which are kept.
       changes.tools = [...selection.names];
     }
     if (unselected.length > 0) {
@@ -158,15 +219,34 @@ type ToolSelection = {
   keys: string[];
   /** The code's tools known before any call: listed, or read from an SDK MCP server. */
   codeNames: string[];
+  /**
+   * The code's qualified names on a server whose tools could not be listed whose short name is a
+   * selected key. They stay in `allowedTools`, stay out of `disallowedTools`, and are matched when
+   * they are called.
+   */
+  keptUnlisted: Set<string>;
+  /** Whether a key names a tool by its own name: a built-in, or a non-MCP name the code lists. */
+  isOwnName: (key: string) => boolean;
+  /** Whether the code enables skills, so `Skill` stays offered. */
+  skillsOn: boolean;
 };
+
+/** The log a key that is a built-in's own name and an MCP tool's short name gets, once. */
+const ownNameWarning = (key: string, qualified: string[]): [string, string] => [
+  `own-name-tool\0${key}`,
+  `The variation's tool "${key}" is the name of a built-in tool and the short name of an MCP tool (${qualified.join(', ')}). It selects the built-in only; use the qualified name to select the MCP tool.`,
+];
 
 /**
  * Matches a variation's tool keys against the code's tools. A key matches a tool by its own name.
  * For a custom tool on one of the code's MCP servers, which Claude names `mcp__<server>__<tool>`,
  * the short `<tool>` key matches it and is translated to the qualified name. When two of the
  * code's servers define the same short name, only the qualified key matches: the short key
- * matches neither, and is logged once per variation key. When the code enables skills, `Skill`
- * stays selected whatever the variation selects. `undefined` when the variation selects nothing.
+ * matches neither, and is logged once per variation key. A key that is a built-in's own name
+ * (`Read`) selects the built-in only, even when it is also an MCP tool's short name
+ * (`mcp__files__Read`): that tool is selected only by its qualified key, and the overlap is logged
+ * once. When the code enables skills, `Skill` stays selected whatever the variation selects.
+ * `undefined` when the variation selects nothing.
  */
 function toolSelection(
   options: Options,
@@ -180,23 +260,34 @@ function toolSelection(
   // The code's tools: the names it lists, and the qualified names its in-process SDK MCP servers
   // report (see `sdkServerToolNames`), so a tool it never lists is still known.
   const codeNames = [...new Set([...(options.allowedTools ?? []), ...listed, ...serverTools])];
+  // The servers whose tool lists were read. Any other server's tools are matched when called.
+  const listedServers = new Set(serverTools.map(serverOf));
+  const isOwnName = (key: string) => !isQualified(key) && (BUILT_IN_TOOLS.has(key) || codeNames.includes(key));
   const qualifiedByShort = new Map<string, string[]>();
   for (const name of codeNames) {
-    if (!name.startsWith('mcp__') || toolKey(name) === name) continue;
+    if (!isQualified(name)) continue;
     const short = toolKey(name);
     qualifiedByShort.set(short, [...(qualifiedByShort.get(short) ?? []), name]);
   }
   const names = new Set<string>();
+  const keptUnlisted = new Set<string>();
   for (const key of keys) {
     names.add(key);
     const qualified = qualifiedByShort.get(key) ?? [];
+    if (qualified.length === 0) continue;
+    if (isOwnName(key)) {
+      // The exact own name wins: the key selects the built-in, not the MCP tool.
+      warnOnce(...ownNameWarning(key, qualified));
+      continue;
+    }
     if (qualified.length === 1) names.add(qualified[0]);
-    else if (qualified.length > 1) {
+    else {
       warnOnce(
         `ambiguous-tool\0${key}`,
         `The variation's tool "${key}" names a tool on more than one MCP server (${qualified.join(', ')}). It matches none of them; use the qualified name.`,
       );
     }
+    for (const name of qualified) if (!listedServers.has(serverOf(name))) keptUnlisted.add(name);
   }
   const skills = options.skills;
   const skillsOn = skills === 'all' || (Array.isArray(skills) && skills.length > 0) || codeNames.includes('Skill');
@@ -205,7 +296,16 @@ function toolSelection(
   // on a server whose tool list could not be read) is matched when it is called; see
   // `unselectedToolCalls`.
   const selected = (name: string) => names.has(name);
-  return { selected, unselected: codeNames.filter((name) => !selected(name)), names, keys, codeNames };
+  return {
+    selected,
+    unselected: codeNames.filter((name) => !selected(name) && !keptUnlisted.has(name)),
+    names,
+    keys,
+    codeNames,
+    keptUnlisted,
+    isOwnName,
+    skillsOn,
+  };
 }
 
 /**
@@ -223,7 +323,7 @@ export function unselectedToolCalls(
 ): ((toolName: string) => boolean) | undefined {
   const selection = toolSelection(options, config, undefined, serverTools);
   if (!selection) return undefined;
-  const { keys, codeNames } = selection;
+  const { keys, codeNames, keptUnlisted } = selection;
   const unselected = new Set(selection.unselected);
   const known = new Set(codeNames);
   // The servers each short MCP tool name is on: known before the run, and seen in calls since.
@@ -236,17 +336,22 @@ export function unselectedToolCalls(
     serversByShort.set(short, servers);
     return { short, servers };
   };
-  for (const name of codeNames) if (name.startsWith('mcp__') && toolKey(name) !== name) noteServer(name);
+  for (const name of codeNames) if (isQualified(name)) noteServer(name);
   return (name) => {
     if (unselected.has(name)) return true;
-    if (!name.startsWith('mcp__') || toolKey(name) === name) return false;
+    if (!isQualified(name)) return false;
     if (selection.selected(name)) return false;
-    if (known.has(name)) return true;
+    if (known.has(name) && !keptUnlisted.has(name)) return true;
     // A tool on a server whose tool list is unknown, matched now from its qualified name: the
     // qualified key matches it (handled above), and the short key matches its `<tool>` unless
-    // another server is known, or has been seen, to have the same short name.
+    // it is a built-in's own name, or another server is known, or has been seen, to have the
+    // same short name.
     const { short, servers } = noteServer(name);
     if (!keys.includes(short)) return true;
+    if (selection.isOwnName(short)) {
+      warnOnce(...ownNameWarning(short, [name]));
+      return true;
+    }
     if (servers.size > 1) {
       warnOnce(
         `ambiguous-tool\0${short}`,

@@ -265,6 +265,8 @@ type RunEntry = {
   toolSpans: Map<string, { span: Span; settle: (outcome: { result?: unknown; error?: unknown }) => void }>;
   /** Each tool call's outcome, as the copy's tool wrapper saw it, by call id. */
   toolOutcomes: Map<string, ToolOutcome>;
+  /** Whether the run is inside a wrapped `Runner.run` call, whose return releases its judges and shadows. */
+  inWrappedCall: boolean;
 };
 
 /** The class name an `Error.prototype.toString()` text starts with (`MaxTurnsExceededError: ...`). */
@@ -352,13 +354,16 @@ function watchRunnerCalls(): void {
 
 /**
  * Holds `run`'s judges and shadows until the `Runner.run` call it runs in returns. A run outside
- * any wrapped call (a Runner from another copy of `@openai/agents`) gives no such signal, so its
- * judges and shadows wait for `runTimeoutSeconds`, and `shutdown()` drops them: they never start
- * while that Runner may still be working.
+ * any wrapped call (a Runner from another copy of `@openai/agents`) gives no such signal. Its hold
+ * ends, best effort, when the copy gives the call's final output (see `end`), as the Runner
+ * returns straight after that, and otherwise, after a handoff away, when `runTimeoutSeconds`
+ * passes; `shutdown()` drops them first. Returns whether the run is in a wrapped call.
  */
-function holdUntilRunnerReturns(run: HeldRun): void {
+function holdUntilRunnerReturns(run: HeldRun): boolean {
   run.holdAfterSuccess();
-  runnerCalls.getStore()?.held.add(run);
+  const scope = runnerCalls.getStore();
+  scope?.held.add(run);
+  return scope !== undefined;
 }
 
 /**
@@ -474,7 +479,14 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
     });
     for (const { span } of entry.toolSpans.values()) failToolSpan(span, new Error('the run ended before the tool did'));
     if (outcome === 'handoff') entry.run.succeed('', { outputKnown: false });
-    else entry.run.succeed(outcome.output);
+    else {
+      entry.run.succeed(outcome.output);
+      // Outside a wrapped call, the copy's final output is the best sign the call is returning:
+      // the Runner returns its result straight after `agent_end`, and the judges and shadows
+      // start a macrotask later. After a handoff away, the Runner goes on, so they wait for
+      // `runTimeoutSeconds` instead.
+      if (!entry.inWrappedCall) entry.run.releaseAfterSuccess();
+    }
   };
 
   const guard =
@@ -540,6 +552,7 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
         agentsTrace: currentAgentsTrace(),
         toolSpans: new Map(),
         toolOutcomes: new Map(),
+        inWrappedCall: false,
       };
       run.onUnfinished((error, type) => {
         release(runContext, entry);
@@ -553,7 +566,7 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
       });
       runs.set(runContext, entry);
       // The judges and shadows start once Runner.run returns, not at the run's own end.
-      holdUntilRunnerReturns(run);
+      entry.inWrappedCall = holdUntilRunnerReturns(run);
       // The Runner makes the copy's agent span current before it fires agent_start.
       const span = currentAgentsSpan() as { spanData?: { type?: unknown; name?: unknown } } | undefined;
       if (span?.spanData?.type === 'agent' && span.spanData.name === copy.name) hookAgentsSpan(runContext, entry, span);
