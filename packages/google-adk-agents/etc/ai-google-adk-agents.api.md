@@ -122,7 +122,7 @@ export type GoogleAdkGraphOptions = Omit<GraphOptions, 'handlers'> & GoogleAdkAg
 };
 
 // @public (undocumented)
-export function toAdkAgents(definition: AdkGraphDefinition, options?: AdkGraphOptions): {
+export function toAdkAgents(definition: AdkGraphDefinition | Promise<AdkGraphDefinition>, options?: AdkGraphOptions): {
     call(userInput: string, callOptions?: AdkGraphCallOptions): Promise<{
         response: string;
         usage: {
