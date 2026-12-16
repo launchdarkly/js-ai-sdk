@@ -573,7 +573,13 @@ const GEMINI_TYPES: Record<string, string> = {
 export function geminiSchema(schema: Record<string, unknown>): Record<string, unknown> {
   const raw = String(schema.type ?? 'object').toLowerCase();
   const type = GEMINI_TYPES[raw] ?? raw.toUpperCase();
-  const result: Record<string, unknown> = { ...schema, type };
+  // Only Gemini Schema fields — spreading JSON Schema keywords ($schema, $defs,
+  // additionalProperties, …) into responseSchema breaks Gemini's legacy path.
+  const result: Record<string, unknown> = { type };
+  if (typeof schema.description === 'string') result.description = schema.description;
+  if (typeof schema.format === 'string') result.format = schema.format;
+  if (typeof schema.nullable === 'boolean') result.nullable = schema.nullable;
+  if (Array.isArray(schema.enum)) result.enum = schema.enum;
 
   const properties = schema.properties;
   if (properties && typeof properties === 'object') {
