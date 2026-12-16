@@ -744,6 +744,23 @@ describe('error helpers', () => {
     expect(ended.events.map((e) => e.name)).toEqual(['exception']);
   });
 
+  it('lets a cancellation win over a tool_error label, and leaves any other label alone', () => {
+    const mark = (error: unknown, type: string) => {
+      const span = tracer.startSpan('s');
+      markSpanFailed(span, error, type);
+      span.end();
+      return exporter.getFinishedSpans().at(-1)?.attributes;
+    };
+    const aborted = new Error('tool failed', { cause: new APIUserAbortError('stop') });
+    expect(mark(aborted, 'tool_error')).toMatchObject({
+      'error.type': 'cancelled',
+      'launchdarkly.run.cancelled': true,
+    });
+    expect(mark(new Error('x'), 'tool_error')).toMatchObject({ 'error.type': 'tool_error' });
+    expect(mark(new Error('x'), 'tool_error')?.['launchdarkly.run.cancelled']).toBeUndefined();
+    expect(mark(aborted, 'RateLimitError')).toMatchObject({ 'error.type': 'RateLimitError' });
+  });
+
   it('reads the spent usage a handler reports only under a caller that asked for it', () => {
     const report: { spentUsage?: () => SpanUsage | undefined } = {};
     const withReport = { [Symbol.for('@launchdarkly/ai-server:run-report')]: report } as Record<string, unknown>;

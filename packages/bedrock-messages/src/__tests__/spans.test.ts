@@ -223,6 +223,29 @@ describe('bedrock-messages span tree against a real tracer', () => {
       expect(bad?.attributes['gen_ai.tool.call.result']).toBeUndefined();
     });
 
+    // The real OpenAI and Anthropic SDK abort errors keep `name === 'Error'`; only the class is named.
+    class APIUserAbortError extends Error {}
+    const sdkAbortShapes = [
+      { shape: 'directly', make: () => new APIUserAbortError('Request was aborted.') },
+      {
+        shape: 'as the cause of an Error',
+        make: () => new Error('tool aborted', { cause: new APIUserAbortError('Request was aborted.') }),
+      },
+    ];
+
+    it.each(
+      sdkAbortShapes,
+    )('ends a tool call that throws a real-shaped APIUserAbortError $shape ERROR cancelled, not tool_error', async ({
+      make,
+    }) => {
+      await expect(run('badTool', make())).rejects.toThrow('aborted');
+
+      const [tool] = named('execute_tool');
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
+      expect(tool.attributes['error.type']).toBe('cancelled');
+      expect(tool.attributes['launchdarkly.run.cancelled']).toBe(true);
+    });
+
     it('ends an aborted tool call ERROR cancelled, not tool_error', async () => {
       await expect(run('badTool', new DOMException('aborted', 'AbortError'))).rejects.toThrow('aborted');
 

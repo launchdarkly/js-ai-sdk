@@ -120,6 +120,36 @@ describe('litellm-agents span tree against the real Runner', () => {
       expect(bad.events.map((e) => e.name)).toContain('exception');
     });
 
+    // The real OpenAI and Anthropic SDK abort errors keep `name === 'Error'`; only the class is named.
+    class APIUserAbortError extends Error {}
+    const sdkAbortShapes = [
+      { shape: 'directly', make: () => new APIUserAbortError('Request was aborted.') },
+      {
+        shape: 'as the cause of an Error',
+        make: () => new Error('tool aborted', { cause: new APIUserAbortError('Request was aborted.') }),
+      },
+    ];
+
+    it.each(
+      sdkAbortShapes,
+    )('ends a tool call that throws a real-shaped APIUserAbortError $shape ERROR cancelled, not tool_error', async ({
+      make,
+    }) => {
+      completionQueue.push(toolTurn('call_ok', 'okTool'), toolTurn('call_bad', 'badTool'));
+
+      await expect(
+        createLiteLLMAgentsHandler({ captureContent: true, client: fakeClient as never })(twoToolConfig as never, 'q', {
+          okTool: vi.fn().mockReturnValue('fine'),
+          badTool: vi.fn().mockRejectedValue(make()),
+        }),
+      ).rejects.toThrow('aborted');
+
+      const bad = named('execute_tool badTool')[0];
+      expect(bad.status.code).toBe(SpanStatusCode.ERROR);
+      expect(bad.attributes['error.type']).toBe('cancelled');
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(true);
+    });
+
     it('ends an aborted tool call ERROR cancelled, not tool_error', async () => {
       completionQueue.push(toolTurn('call_ok', 'okTool'), toolTurn('call_bad', 'badTool'));
 
@@ -216,6 +246,28 @@ describe('litellm-agents span tree against the real Runner', () => {
       expect(slow.attributes['error.type']).toBe('cancelled');
       expect(slow.attributes['launchdarkly.run.cancelled']).toBe(true);
       expect(slow.attributes['gen_ai.tool.call.result']).toBeUndefined();
+    });
+
+    it.each(
+      sdkAbortShapes,
+    )('ends a sibling span open, when a parallel call throws a real-shaped APIUserAbortError $shape, cancelled', async ({
+      make,
+    }) => {
+      completionQueue.push(parallelTurn(['call_slow', 'okTool'], ['call_bad', 'badTool']));
+
+      const { error, slow, bad } = await parallelFailure(make(), (handlers) =>
+        createLiteLLMAgentsHandler({ captureContent: true, client: fakeClient as never })(
+          twoToolConfig as never,
+          'q',
+          handlers as never,
+        ),
+      );
+
+      expect((error as { name?: string }).name).toBe('ToolCallError');
+      for (const span of [bad, slow]) {
+        expect(span.attributes['error.type']).toBe('cancelled');
+        expect(span.attributes['launchdarkly.run.cancelled']).toBe(true);
+      }
     });
 
     // The run's signal is the caller's cancellation (a shadow's timeout). Once it has aborted, whatever

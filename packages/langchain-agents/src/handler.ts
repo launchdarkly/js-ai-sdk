@@ -130,17 +130,8 @@ function startToolSpan(toolName: string, toolCallId: string, parentContext: Cont
  * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
  */
 function failToolSpan(span: Span, error: unknown, runAborted = false): void {
-  markSpanFailed(span, error, runAborted || isAbortError(error) ? 'cancelled' : 'tool_error');
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
   span.end();
-}
-
-/** Whether `error`, or its `cause`, is an abort: an `AbortError`, or the OpenAI and Anthropic SDKs' `APIUserAbortError`. */
-function isAbortError(error: unknown): boolean {
-  for (let e = error as { name?: unknown; cause?: unknown } | null | undefined, depth = 0; e && depth < 3; depth++) {
-    if (e.name === 'AbortError' || e.name === 'APIUserAbortError') return true;
-    e = e.cause as typeof e;
-  }
-  return false;
 }
 
 /**

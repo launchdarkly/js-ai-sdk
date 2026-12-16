@@ -353,6 +353,30 @@ describe('langchain-messages span tree against a real tracer', () => {
       assertToolSpans();
     });
 
+    // The real OpenAI and Anthropic SDK abort errors keep `name === 'Error'`; only the class is named.
+    class APIUserAbortError extends Error {}
+    const sdkAbortShapes = [
+      { shape: 'directly', make: () => new APIUserAbortError('Request was aborted.') },
+      {
+        shape: 'as the cause of an Error',
+        make: () => new Error('tool aborted', { cause: new APIUserAbortError('Request was aborted.') }),
+      },
+    ];
+
+    it.each(
+      sdkAbortShapes,
+    )('ends a tool call that throws a real-shaped APIUserAbortError $shape ERROR cancelled, not tool_error', async ({
+      make,
+    }) => {
+      const llm = makeLLM([new AIMessage(toolTurn('tc_ok', 'okTool')), new AIMessage(toolTurn('tc_bad', 'badTool'))]);
+
+      await expect(
+        createLangChainMessagesHandler(llm, { captureContent: true })(twoToolConfig as never, 'q', handlers(make())),
+      ).rejects.toThrow('aborted');
+
+      assertToolSpans(true);
+    });
+
     it('ends an aborted tool call ERROR cancelled, not tool_error', async () => {
       const llm = makeLLM([new AIMessage(toolTurn('tc_ok', 'okTool')), new AIMessage(toolTurn('tc_bad', 'badTool'))]);
 

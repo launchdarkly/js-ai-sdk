@@ -465,22 +465,17 @@ function usageOf(result: AgentRunUsage) {
  * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
  */
 function failToolSpan(span: Span, error: unknown, runAborted = false): void {
-  markSpanFailed(span, error, runAborted || isAbortError(error) ? 'cancelled' : 'tool_error');
+  markSpanFailed(span, toolFailure(error), runAborted ? 'cancelled' : 'tool_error');
   span.end();
 }
 
 /**
- * Whether `error`, or an error it wraps, is an `AbortError`. The Agents SDK rejects the run with a
- * `ToolCallError` that carries the tool's own error on `.error`, so the failure-path closers see
- * the wrapper, not the abort. Matched by name: test files mock the SDK module wholesale.
+ * The error a tool threw. The Agents SDK rejects with a `ToolCallError` that carries it on `.error`,
+ * which the shared cancellation check (it follows `cause`) does not look through.
  */
-function isAbortError(error: unknown): boolean {
-  let e = error as { name?: unknown; error?: unknown; cause?: unknown } | null | undefined;
-  for (let depth = 0; e && depth < 8; depth++) {
-    if (e.name === 'AbortError') return true;
-    e = (e.name === 'ToolCallError' ? e.error : e.cause) as typeof e;
-  }
-  return false;
+function toolFailure(error: unknown): unknown {
+  const e = error as { name?: unknown; error?: unknown } | null | undefined;
+  return e?.name === 'ToolCallError' && e.error ? e.error : error;
 }
 
 function failSpan(span: Span, error: unknown): void {

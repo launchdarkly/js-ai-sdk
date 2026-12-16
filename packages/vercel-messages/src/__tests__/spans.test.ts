@@ -105,6 +105,36 @@ describe('vercel-messages tool spans against a real tracer and the real AI SDK',
   afterEach(() => shutdown());
 
   describe('a failed tool call', () => {
+    // The real OpenAI and Anthropic SDK abort errors keep `name === 'Error'`; only the class is named.
+    class APIUserAbortError extends Error {}
+    const sdkAbortShapes = [
+      { shape: 'directly', make: () => new APIUserAbortError('Request was aborted.') },
+      {
+        shape: 'as the cause of an Error',
+        make: () => new Error('tool aborted', { cause: new APIUserAbortError('Request was aborted.') }),
+      },
+    ];
+
+    it.each(
+      sdkAbortShapes,
+    )('ends a tool call that throws a real-shaped APIUserAbortError $shape ERROR cancelled, not tool_error', async ({
+      make,
+    }) => {
+      const model = twoTurnModel();
+      const result = await createVercelMessagesHandler({ model, captureContent: true })(
+        config as never,
+        'q',
+        handlers(make()),
+      );
+
+      expect(result.output).toBe('done');
+      const [bad] = named('execute_tool badTool');
+      expect(bad.status.code).toBe(SpanStatusCode.ERROR);
+      expect(bad.attributes['error.type']).toBe('cancelled');
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(true);
+      expect(named('execute_tool okTool')[0].attributes['error.type']).toBeUndefined();
+    });
+
     it('ends an aborted tool call ERROR cancelled, not tool_error', async () => {
       const model = twoTurnModel();
       const result = await createVercelMessagesHandler({ model, captureContent: true })(

@@ -1133,6 +1133,32 @@ describe('claude-agents span tree against a real tracer', () => {
       expect(bad.events.map((e) => e.name)).toContain('exception');
     });
 
+    // The real OpenAI and Anthropic SDK abort errors keep `name === 'Error'`; only the class is named.
+    class APIUserAbortError extends Error {}
+    it.each([
+      { shape: 'directly', make: () => new APIUserAbortError('Request was aborted.') },
+      {
+        shape: 'as the cause of an Error',
+        make: () => new Error('run aborted', { cause: new APIUserAbortError('Request was aborted.') }),
+      },
+    ])('ends a tool span open when the run throws a real-shaped APIUserAbortError $shape cancelled', async ({
+      make,
+    }) => {
+      mockQuery.mockImplementation(async function* ({ options }: any) {
+        yield assistantMessage();
+        await preToolUse(options.hooks, 'tu_bad', 'badTool');
+        throw make();
+      });
+
+      await expect(
+        createClaudeAgentsHandler({ captureContent: true })(twoToolConfig as never, 'q', handlers()),
+      ).rejects.toThrow('aborted');
+
+      const [bad] = named('execute_tool badTool');
+      expect(bad.attributes['error.type']).toBe('cancelled');
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(true);
+    });
+
     it('ends a tool span open when the run aborts ERROR cancelled, not tool_error', async () => {
       mockQuery.mockImplementation(async function* ({ options }: any) {
         yield assistantMessage();
