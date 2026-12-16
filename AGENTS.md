@@ -142,7 +142,7 @@ Avoid them: weigh size, maintenance, security, platform support and conflicts wi
 
 PRs are squash-merged with the PR title as the commit message, and release-please builds each package's changelog from those messages.
 
-- **A change to an experimental feature uses that feature's scope.** `feat`, `fix` and `perf` commits with that scope are listed under **Experimental** (`changelog-sections` in `release-please-config.json`). No feature is experimental now. Any other scope, such as `client`, `skills` (Agent Skills) or `evaluations` (Evaluations from Code), lists the change as a core feature or fix.
+- **A change to an experimental feature uses that feature's scope.** `feat`, `fix` and `perf` commits with that scope are listed under **Experimental** once the feature has a row in `changelog-sections` (`release-please-config.json`). No feature is experimental now: there are no rows, and the `/experimental` subpath holds only the deprecated shadow wrappers, which delegate to core. Any other scope, such as `client`, `skills` (Agent Skills) or `evaluations` (Evaluations from Code), lists the change as a core feature or fix.
 - **Use exactly one scope.** `feat(beta,client):` matches no Experimental row, so it lands under Features.
 - **A PR that changes both core and experimental behaviour** should be split. If it can't be, add a `BEGIN_COMMIT_OVERRIDE` block to its description with one conventional-commit line per change. An override also corrects a merged PR's title, as long as the release PR hasn't merged yet.
 - **A breaking experimental change** uses `!` while the package is 0.x: `feat(beta)!:` bumps the minor version, which is what an experimental break is allowed. After 1.0, `!` would force a major release. Use `feat(beta):` without `!` instead, and say the change is breaking in the title.
@@ -669,7 +669,10 @@ by default and read `handler.captureContent` at the start of each run, so a
 - `gen_ai.tool.definitions` — the catalog as offered to the model, not as
   configured
 - `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result` — on `execute_tool`
-  spans
+  spans. A string is written as is and anything else as JSON. A value that
+  encodes to nothing (`null`, `undefined`, or an object whose `toJSON()` returns
+  `null`) writes no attribute, and a value JSON cannot encode (a circular
+  object, a `BigInt`, a non-finite number) is written with `String(value)`
 - `gen_ai.prompt.{i}.role|content` / `gen_ai.completion.{i}.role|content` — the
   older flat shape, written alongside the canonical one because LaunchDarkly's
   trace view parses only this pair today

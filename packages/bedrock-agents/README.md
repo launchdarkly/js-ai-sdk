@@ -7,7 +7,7 @@ Amazon Bedrock agent handler for `@launchdarkly/ai-server`, powered by the Stran
 ## Installation
 
 ```bash
-yarn add @launchdarkly/ai-server @launchdarkly/ai-bedrock-agents
+yarn add @launchdarkly/ai-server @launchdarkly/ai-bedrock-agents @opentelemetry/api
 ```
 
 Use IAM, `AWS_BEARER_TOKEN_BEDROCK`, an explicit `apiKey`, or a caller-owned `BedrockRuntimeClient`.

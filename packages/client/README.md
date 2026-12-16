@@ -11,7 +11,7 @@ All handler packages (`@launchdarkly/ai-*`) depend on this package.
 ### Without telemetry
 
 ```bash
-npm install @launchdarkly/ai-server dotenv
+npm install @launchdarkly/ai-server @opentelemetry/api dotenv
 ```
 
 `@launchdarkly/node-server-sdk` is an optional peer dependency — include it for standard Node.js, or pass a pre-initialized client from another LD SDK (e.g. `@launchdarkly/vercel-server-sdk`) to `initClient(client)` for edge runtimes.
@@ -23,7 +23,7 @@ The SDK works fully without the OpenTelemetry packages — feature flags evaluat
 To export traces to the LaunchDarkly Observability dashboard (or any OTLP-compatible backend), install [`@launchdarkly/ai-otel`](../ai-otel/README.md), which bundles the OTel SDK peer dependencies:
 
 ```bash
-npm install @launchdarkly/ai-server @launchdarkly/ai-otel dotenv
+npm install @launchdarkly/ai-server @launchdarkly/ai-otel @opentelemetry/api dotenv
 ```
 
 No code changes are required — `initClient()` detects the packages at runtime and sets up the tracer provider automatically.
@@ -175,7 +175,7 @@ await shutdown();
 
 Runs a multi-agent workflow defined in a LaunchDarkly agent graph flag. The SDK uses a **model-driven router**: it starts at the root node, presents outgoing edges as handoff choices to the model, and follows whichever edge the model selects — threading both the original user request and the previous node's response into each subsequent node. The loop terminates when the model produces a final answer, a leaf is reached, a cycle is detected, or the step cap is hit.
 
-Each node runs through the same tracked path as `config().invoke()`, so every node emits its own telemetry and judges, tagged with the graph key. Graph-level `$ld:ai:graph:*` events wrap the full run.
+Each node runs through the same tracked path as `config().invoke()`, so every node emits its own telemetry and judges, tagged with the graph key. Graph-level `$ld:ai:graph:*` events wrap the full run. A failed or cancelled run, including a `stream()` you stop reading before its `done` event, sends `$ld:ai:graph:duration:total` and then `$ld:ai:graph:invocation_failure` once, and its `launchdarkly.graph` span ends with status ERROR and `error.type` (`cancelled` for a cancellation). A node that failed or was cancelled sends its own `$ld:ai:generation:error` and the tokens it spent, and nodes that already finished keep their success.
 
 ```ts
 import { graph, shutdown } from '@launchdarkly/ai-server';
@@ -875,6 +875,8 @@ At most 50 calls per row are listed, and each argument list or result is cut at 
 
 #### Link the run to GitHub
 
+> **Requires `@launchdarkly/ai-server` 1.3.0 or later** (or `@launchdarkly/ai-node` 1.1.0 or later). Earlier versions do not record the GitHub source of a run.
+
 In GitHub Actions, `run()` records the repository, commit and pull request the run came from, so a run in LaunchDarkly can be traced back to the change that produced it. It reads `GITHUB_REPOSITORY`, `GITHUB_SHA`, and the pull request number from `GITHUB_REF` (`refs/pull/<n>/merge`) or from `pull_request.number` in the event payload at `GITHUB_EVENT_PATH`. A run with any of these is recorded with source `github`. Nothing else about the run changes.
 
 Pass `github` to set the fields yourself. A field set here overrides the detected value, and outside GitHub Actions only the fields set here are sent. Pass `github: false` to turn detection off and record an ordinary API run.
@@ -900,6 +902,8 @@ A timeout almost always means LaunchDarkly did not receive some events, not that
 
 ### Shadow requests
 
+> **Requires `@launchdarkly/ai-server` 1.3.0 or later** (or `@launchdarkly/ai-node` 1.1.0 or later). Earlier versions do not run shadow requests from `config()`.
+
 A shadow request runs another variation of an AI Config on the same input as the variation you serve, so you can compare it with the served variation without showing its answer to anyone. You set up shadows on a targeting rule or the fallthrough in LaunchDarkly, and `config()` runs them. There is nothing to opt into.
 
 ```ts
@@ -911,7 +915,7 @@ const { response } = await support.invoke(userInput, context);
 
 `invoke()` and `stream()` return the served answer as usual. After the served variation returns, or its stream reaches `done`, the SDK starts each sampled shadow in the background. Shadows never delay the served answer, and none run when the served variation fails. `shutdown()` stops tracking running shadows, but a promise can't be cancelled, so if you call `initClient()` again before a shadow's timeout, that shadow's events go to the new client. A shadow gets the same input, history and variables, but no tools, and it always runs as a plain invoke. Its answer is discarded, and nothing is added to history.
 
-Sampling is sticky per context. A shadow is skipped when it has ended, when no handler you passed matches its provider, or when the context has no key. Each shadow sends the events a normal call would for its own variation, under `$ld:ai-shadow:*` keys instead of `$ld:ai:*`, including the token events a failed or cancelled shadow spent before it ended, so nothing that reads AI events counts shadow traffic unless it reads those keys on purpose. `$ld:ai:generation:success` is sent as `$ld:ai-shadow:generation:success`, any other key, such as a custom judge metric key `my-relevance`, is sent as `$ld:ai-shadow:my-relevance`, and a key already under `$ld:ai-shadow:` is sent unchanged. The events carry the served call's `runId`, `isShadow: true`, `primaryVariationKey`, `shadowRequestId`, `ownerKind` and `ownerId`. The served call's events do not change, and the `client.runShadow` usage event stays on `$ld:ai:sdk:usage`.
+Sampling is sticky per context. A shadow is skipped when it has ended, when no handler you passed matches its provider, or when the context has no key. Each shadow sends the events a normal call would for its own variation, under `$ld:ai-shadow:*` keys instead of `$ld:ai:*`, including the token events a failed or cancelled shadow spent before it ended, so nothing that reads AI events counts shadow traffic unless it reads those keys on purpose. `$ld:ai:generation:success` is sent as `$ld:ai-shadow:generation:success`, any other key, such as a custom judge metric key `my-relevance`, is sent as `$ld:ai-shadow:my-relevance`, and a key already under `$ld:ai-shadow:` is sent unchanged. The events carry the served call's `runId`, `isShadow: true`, `primaryVariationKey`, `shadowRequestId`, `ownerKind` and `ownerId`. The served call's events do not change, and the SDK usage event stays on `$ld:ai:sdk:usage`: a shadow started by `config()` reports `client.config.invoke` or `client.config.stream`, and only a direct `runShadow()` call reports `client.runShadow`.
 
 When the shadow variation has judges, they score the shadow's answer once it succeeds, the same way `config()` scores the served one, with each judge's own sampling rate. Each score is sent on the judge's metric key under `$ld:ai-shadow:` and carries the shadow's tracking data, so it lands under the shadow variation with `isShadow: true`. Each judge's own model call sends its generation, duration and token events under `$ld:ai-shadow:` too, with the judge config's tracking data and run id plus the five shadow fields. The judges run inside the shadow, after it, so they never delay the served answer. `skipJudges` applies only to the served variation. No judge runs when the shadow fails or times out. Each judge runs on its own, so a judge that fails is logged without failing the shadow or dropping the other judges' scores. The judges run outside `shadowTimeoutSeconds`, and they are skipped if `shutdown()` has closed the client by the time they start.
 
