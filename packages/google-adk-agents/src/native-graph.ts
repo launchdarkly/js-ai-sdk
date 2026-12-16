@@ -77,24 +77,25 @@ export function toAdkAgents(
       userInput: string,
       callOptions: AdkGraphCallOptions = {},
     ): Promise<{ response: string; usage: { input: number; output: number; total: number } }> {
+      // Resolve + gate before the span so a disabled / rootless graph is not
+      // tracked as `$ld:ai:graph:invocation_failure` (same as toOpenAIAgents).
+      const def = await definition;
+      if (def.enabled === false) {
+        throw new Error(`Graph ${def.key} is disabled`);
+      }
+      if (!def.root) throw new Error('Graph has no root');
+
       const ldContext = callOptions.context ?? options.context;
       const span = trace.getTracer(TRACER).startSpan('launchdarkly.graph');
+      span.setAttribute('launchdarkly.graph.key', def.key);
       const started = Date.now();
       const runId = crypto.randomUUID();
       const path: string[] = [];
       const usage = { input: 0, output: 0, total: 0 };
       let response = '';
-      let graphKey = '';
       // The node entry running now, so a run that fails or is cancelled can end that entry.
       let inFlight: { node: AdkGraphNode; runId: string; startedAt: number; spent: Usage } | undefined;
       try {
-        const def = await definition;
-        graphKey = def.key;
-        if (def.enabled === false) {
-          throw new Error(`Graph ${def.key} is disabled`);
-        }
-        if (!def.root) throw new Error('Graph has no root');
-        span.setAttribute('launchdarkly.graph.key', def.key);
         setLdSpanAttributes(span, { __ld: makeGraphTrackData(def.key, runId), ldContext });
         const handoff: { target?: string } = {};
         const variables = callOptions.variables ?? {};
@@ -104,6 +105,7 @@ export function toAdkAgents(
         const seen = new Set<string>();
         let history = callOptions.history;
         let currentInput = userInput;
+        const originalInput = userInput;
         while (current && !seen.has(current.key)) {
           seen.add(current.key);
           if (ldContext) {
@@ -134,7 +136,6 @@ export function toAdkAgents(
           inFlight = undefined;
           history = undefined;
           response = step.response;
-          currentInput = step.response;
           usage.input += step.usage.input;
           usage.output += step.usage.output;
           usage.total += step.usage.total;
@@ -147,6 +148,10 @@ export function toAdkAgents(
               1,
             );
           }
+          // Same threading as client.graph: keep the original request when handing off.
+          currentInput = target
+            ? `[Original request]\n${originalInput}\n\n[Previous agent response]\n${step.response}`
+            : step.response;
           current = target ? def.getNode(target) : null;
         }
         span.setAttribute('launchdarkly.graph.path', path.join('->'));
@@ -164,7 +169,7 @@ export function toAdkAgents(
           if (inFlight) {
             trackNodeFailure(
               inFlight.node,
-              graphKey || inFlight.node.key,
+              def.key,
               inFlight.runId,
               ldContext,
               Date.now() - inFlight.startedAt,
@@ -175,7 +180,7 @@ export function toAdkAgents(
           getClient().track(
             '$ld:ai:graph:invocation_failure',
             ldContext as never,
-            makeGraphTrackData(graphKey, runId),
+            makeGraphTrackData(def.key, runId),
             1,
           );
         }
