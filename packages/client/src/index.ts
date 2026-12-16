@@ -183,5 +183,6 @@ export {
   setLdSpanAttributes,
   setModelIdentityAttributes,
   setUsageSpanAttributes,
+  toHandlerUsage,
   validateMaxRetries,
 } from './utils.js';

@@ -19,6 +19,7 @@ import {
   parseTemplate,
   reportSpentUsage,
   reportUsage,
+  type SpanUsage,
   setInputContentAttributes,
   setLdSpanAttributes,
   setModelIdentityAttributes,
@@ -29,6 +30,7 @@ import {
   type ToolDefinitionInput,
   type ToolHandlerFn,
   textMessage,
+  toHandlerUsage,
 } from '@launchdarkly/ai-server';
 import { context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
 import {
@@ -54,7 +56,7 @@ export interface VercelAgentsOptions extends ContentCaptureOptions {
   modelFactory?: (config: AiConfigRep) => LanguageModel | Promise<LanguageModel>;
 }
 
-type Usage = { input: number; output: number; total: number };
+type Usage = SpanUsage & { total: number };
 
 function numberOrZero(value: unknown): number {
   const parsed = Number(value ?? 0);
@@ -65,7 +67,18 @@ function normalizeUsage(usage: unknown): Usage {
   const raw = (usage ?? {}) as Record<string, unknown>;
   const input = numberOrZero(raw.inputTokens ?? raw.input_tokens ?? raw.input);
   const output = numberOrZero(raw.outputTokens ?? raw.output_tokens ?? raw.output);
-  return { input, output, total: numberOrZero(raw.totalTokens ?? raw.total_tokens) || input + output };
+  const details = raw.inputTokenDetails;
+  const detail = (key: string) =>
+    typeof details === 'object' && details !== null && key in details
+      ? numberOrZero(Object.getOwnPropertyDescriptor(details, key)?.value)
+      : 0;
+  return {
+    input,
+    output,
+    cacheRead: detail('cacheReadTokens'),
+    cacheCreation: detail('cacheWriteTokens'),
+    total: numberOrZero(raw.totalTokens ?? raw.total_tokens) || input + output,
+  };
 }
 
 /**
@@ -84,7 +97,7 @@ function trackStepSpend(variables: Record<string, unknown>) {
       // A step that reported no usage adds nothing: zeros would claim it cost nothing.
       if (step.usage == null) return;
       const usage = normalizeUsage(step.usage);
-      runUsage.add({ input: usage.input, output: usage.output, cacheRead: 0, cacheCreation: 0 });
+      runUsage.add(usage);
     },
     /** Writes the spend on a failed or abandoned root, when any step reported it. */
     writeTo(span: Span) {
@@ -94,7 +107,7 @@ function trackStepSpend(variables: Record<string, unknown>) {
 }
 
 function returnedUsage(usage: Usage): Record<string, number> {
-  return { input_tokens: usage.input, output_tokens: usage.output, total_tokens: usage.total };
+  return { ...toHandlerUsage(usage), total_tokens: usage.total };
 }
 
 function resultUsage(result: { usage?: unknown; steps?: Array<{ usage?: unknown }> }): Usage {
@@ -104,10 +117,12 @@ function resultUsage(result: { usage?: unknown; steps?: Array<{ usage?: unknown 
       const usage = normalizeUsage(step.usage);
       total.input += usage.input;
       total.output += usage.output;
+      total.cacheRead += usage.cacheRead;
+      total.cacheCreation += usage.cacheCreation;
       total.total += usage.total;
       return total;
     },
-    { input: 0, output: 0, total: 0 },
+    { input: 0, output: 0, cacheRead: 0, cacheCreation: 0, total: 0 },
   );
 }
 
@@ -236,7 +251,7 @@ function startChatSpan(config: AiConfigRep, parentSpan: Span): Span {
 }
 
 function finishChatSpan(span: Span, usage: Usage): void {
-  setUsageSpanAttributes(span, { input: usage.input, output: usage.output, cacheRead: 0, cacheCreation: 0 });
+  setUsageSpanAttributes(span, usage);
   span.setStatus({ code: SpanStatusCode.OK });
   span.end();
 }

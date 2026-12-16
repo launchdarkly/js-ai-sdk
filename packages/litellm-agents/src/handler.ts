@@ -19,6 +19,7 @@ import {
   type RunUsage,
   reportSpentUsage,
   reportUsage,
+  type SpanUsage,
   setInputContentAttributes,
   setLdSpanAttributes,
   setModelIdentityAttributes,
@@ -28,6 +29,7 @@ import {
   type Tool,
   type ToolHandlerFn,
   textMessage,
+  toHandlerUsage,
 } from '@launchdarkly/ai-server';
 import type { JsonSchemaDefinition, ModelRequest, ModelResponse, StreamEvent } from '@openai/agents';
 import { Agent, type Model, OpenAIChatCompletionsModel, Runner, tool } from '@openai/agents';
@@ -128,11 +130,21 @@ function setIdentity(span: Span, configRep: AiConfigRep): void {
   setModelIdentityAttributes(span, servingProvider(configRep), requestModel(configRep), 'litellm');
 }
 
-function spanUsage(usage: Record<string, unknown> | undefined) {
+function cachedTokens(details: unknown): number {
+  const entries = Array.isArray(details) ? details : [details];
+  return entries.reduce(
+    (sum: number, entry) =>
+      sum +
+      (typeof entry === 'object' && entry !== null && 'cached_tokens' in entry ? Number(entry.cached_tokens) || 0 : 0),
+    0,
+  );
+}
+
+function spanUsage(usage: Record<string, unknown> | undefined): SpanUsage {
   return {
     input: Number(usage?.inputTokens ?? 0),
     output: Number(usage?.outputTokens ?? 0),
-    cacheRead: 0,
+    cacheRead: cachedTokens(usage?.inputTokensDetails),
     cacheCreation: 0,
   };
 }
@@ -243,7 +255,7 @@ type NamedTool = { name?: string };
 
 type AgentRunUsage = {
   finalOutput?: unknown;
-  state?: { usage?: { inputTokens?: number; outputTokens?: number } };
+  state?: { usage?: { inputTokens?: number; outputTokens?: number; inputTokensDetails?: unknown } };
 };
 
 type StreamedAgentRun = AgentRunUsage &
@@ -452,11 +464,8 @@ function buildAgent(
   return { agent, model, instructions, signal, runOptions: { ...settings.runOptions, ...(signal && { signal }) } };
 }
 
-function usageOf(result: AgentRunUsage) {
-  return {
-    input_tokens: Number(result?.state?.usage?.inputTokens ?? 0),
-    output_tokens: Number(result?.state?.usage?.outputTokens ?? 0),
-  };
+function usageOf(result: AgentRunUsage): SpanUsage {
+  return spanUsage(result?.state?.usage);
 }
 
 /**
@@ -541,15 +550,10 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
           const usage = usageOf(result);
           setOutputContentAttributes(span, captureContent, [textMessage('assistant', String(finalOutput))]);
           span.setAttribute('gen_ai.response.model', requestModel(configRep));
-          setUsageSpanAttributes(span, {
-            input: usage.input_tokens,
-            output: usage.output_tokens,
-            cacheRead: 0,
-            cacheCreation: 0,
-          });
+          setUsageSpanAttributes(span, usage);
           span.setStatus({ code: SpanStatusCode.OK });
           span.end();
-          return { output: configRep.outputFormat ? finalOutput : String(finalOutput), usage };
+          return { output: configRep.outputFormat ? finalOutput : String(finalOutput), usage: toHandlerUsage(usage) };
         } catch (error) {
           toolSpans.close(error);
           // The turns that completed were billed; the root is where a config-scoped cost query looks.
@@ -611,16 +615,11 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
         const usage = usageOf(run);
         setOutputContentAttributes(span, captureContent, [textMessage('assistant', output)]);
         span.setAttribute('gen_ai.response.model', requestModel(configRep));
-        setUsageSpanAttributes(span, {
-          input: usage.input_tokens,
-          output: usage.output_tokens,
-          cacheRead: 0,
-          cacheCreation: 0,
-        });
+        setUsageSpanAttributes(span, usage);
         span.setStatus({ code: SpanStatusCode.OK });
         span.end();
         completed = true;
-        yield { type: 'done' as const, output, usage };
+        yield { type: 'done' as const, output, usage: toHandlerUsage(usage) };
       } catch (error) {
         toolSpans.close(error);
         if (model.runUsage.reported) setUsageSpanAttributes(span, model.runUsage.total);

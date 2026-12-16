@@ -375,6 +375,18 @@ export function addCachedTokensToInput(rawUsage: Record<string, unknown>): SpanU
   };
 }
 
+export function toHandlerUsage(usage: SpanUsage): Record<string, number> {
+  if (!usage.cacheRead && !usage.cacheCreation) {
+    return { input_tokens: usage.input, output_tokens: usage.output };
+  }
+  return {
+    input_tokens: usage.input - usage.cacheRead - usage.cacheCreation,
+    output_tokens: usage.output,
+    cache_read_input_tokens: usage.cacheRead,
+    cache_creation_input_tokens: usage.cacheCreation,
+  };
+}
+
 /**
  * A run's accumulated token spend, for the `invoke_agent` root.
  *

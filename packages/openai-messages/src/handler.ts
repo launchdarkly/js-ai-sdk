@@ -34,6 +34,7 @@ import {
   type Tool,
   type ToolDefinitionInput,
   type ToolHandlerFn,
+  toHandlerUsage,
   toolResultString,
   validateMaxRetries,
 } from '@launchdarkly/ai-server';
@@ -668,7 +669,7 @@ function createOpenAIMessagesHandlerInternal({
           span.end();
           // Cache keys are deliberately omitted: OpenAI's input already includes them, and
           // `parseUsage` would otherwise fold them in a second time.
-          return { output, usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output } };
+          return { output, usage: toHandlerUsage(runUsage.total) };
         } catch (err) {
           // Report what the turns that did complete already cost; those tokens were billed and the
           // root is the only span a config-scoped cost query can find them on. Nothing is written
@@ -821,7 +822,7 @@ function createOpenAIMessagesHandlerInternal({
         yield {
           type: 'done' as const,
           output: fullOutput,
-          usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output },
+          usage: toHandlerUsage(runUsage.total),
         };
       } catch (err) {
         if (openModelSpan) failSpan(openModelSpan, err, endedSpans);
