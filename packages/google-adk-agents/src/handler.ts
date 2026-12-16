@@ -610,11 +610,25 @@ export function geminiSchema(schema: Record<string, unknown>): Record<string, un
   }
 
   if (Array.isArray(schema.anyOf)) {
-    result.anyOf = schema.anyOf
-      .filter(
-        (branch): branch is Record<string, unknown> => !!branch && typeof branch === 'object' && !Array.isArray(branch),
-      )
-      .map((branch) => geminiSchema(branch));
+    // GenAI rewrites `{ anyOf: [T, { type: 'null' }] }` → `{ ...T, nullable: true }`
+    // only while the null branch is still lowercase `null`, not Gemini `NULL`.
+    const branches = schema.anyOf.filter(
+      (branch): branch is Record<string, unknown> => !!branch && typeof branch === 'object' && !Array.isArray(branch),
+    );
+    const nullBranch = branches.find((branch) => String(branch.type ?? '').toLowerCase() === 'null');
+    const nonNull = branches.filter((branch) => branch !== nullBranch);
+    const only = nonNull.length === 1 ? nonNull[0] : undefined;
+    if (nullBranch && only) {
+      const converted = geminiSchema(only);
+      converted.nullable = true;
+      return converted;
+    }
+    result.anyOf = branches.map((branch) => {
+      if (String(branch.type ?? '').toLowerCase() === 'null') {
+        return { type: 'null' };
+      }
+      return geminiSchema(branch);
+    });
   }
 
   const properties = schema.properties;

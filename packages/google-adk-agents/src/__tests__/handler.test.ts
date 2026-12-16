@@ -562,6 +562,22 @@ describe('run, tools, and telemetry', () => {
   });
 });
 
+describe('geminiSchema', () => {
+  it('rewrites nullable anyOf to nullable instead of type NULL', async () => {
+    const { geminiSchema } = await import('../handler.js');
+    expect(
+      geminiSchema({
+        anyOf: [{ type: 'string' }, { type: 'null' }],
+      }),
+    ).toEqual({ type: 'STRING', nullable: true });
+    expect(
+      geminiSchema({
+        anyOf: [{ type: 'object', properties: { a: { type: 'number' } } }, { type: 'null' }],
+      }),
+    ).toMatchObject({ type: 'OBJECT', nullable: true, properties: { a: { type: 'NUMBER' } } });
+  });
+});
+
 describe('streaming', () => {
   it('asks ADK for SSE and sums usage across non-partial events', async () => {
     created.events = [

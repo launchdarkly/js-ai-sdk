@@ -64,36 +64,43 @@ export interface AdkGraphCallOptions {
   history?: Array<{ role: string; content: unknown }>;
 }
 
-export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOptions = {}) {
+export function toAdkAgents(
+  definition: AdkGraphDefinition | Promise<AdkGraphDefinition>,
+  options: AdkGraphOptions = {},
+) {
   reportUsage('google-adk-agents.toAdkAgents', LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
   const vertex = resolveVertex(options);
   return {
+    // `.call` matches A.30; peers use `.invoke`. Accepts a resolved definition or
+    // the Promise from `resolveGraph`, like Python's awaitable `definition`.
     async call(
       userInput: string,
       callOptions: AdkGraphCallOptions = {},
     ): Promise<{ response: string; usage: { input: number; output: number; total: number } }> {
-      if (definition.enabled === false) {
-        throw new Error(`Graph ${definition.key} is disabled`);
-      }
-      if (!definition.root) throw new Error('Graph has no root');
-
       const ldContext = callOptions.context ?? options.context;
       const span = trace.getTracer(TRACER).startSpan('launchdarkly.graph');
-      span.setAttribute('launchdarkly.graph.key', definition.key);
       const started = Date.now();
       const runId = crypto.randomUUID();
       const path: string[] = [];
       const usage = { input: 0, output: 0, total: 0 };
       let response = '';
+      let graphKey = '';
       // The node entry running now, so a run that fails or is cancelled can end that entry.
       let inFlight: { node: AdkGraphNode; runId: string; startedAt: number; spent: Usage } | undefined;
       try {
-        setLdSpanAttributes(span, { __ld: makeGraphTrackData(definition.key, runId), ldContext });
+        const def = await definition;
+        graphKey = def.key;
+        if (def.enabled === false) {
+          throw new Error(`Graph ${def.key} is disabled`);
+        }
+        if (!def.root) throw new Error('Graph has no root');
+        span.setAttribute('launchdarkly.graph.key', def.key);
+        setLdSpanAttributes(span, { __ld: makeGraphTrackData(def.key, runId), ldContext });
         const handoff: { target?: string } = {};
         const variables = callOptions.variables ?? {};
-        const agents = buildAgents(definition, variables, options.toolHandlers ?? {}, handoff, options, vertex);
+        const agents = buildAgents(def, variables, options.toolHandlers ?? {}, handoff, options, vertex);
 
-        let current: AdkGraphNode | null = definition.root;
+        let current: AdkGraphNode | null = def.root;
         const seen = new Set<string>();
         let history = callOptions.history;
         let currentInput = userInput;
@@ -103,7 +110,7 @@ export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOpt
             getClient().track(
               '$ld:ai:graph:node',
               ldContext as never,
-              { ...trackData(current, definition.key, runId), nodeKey: current.key, index: path.length },
+              { ...trackData(current, def.key, runId), nodeKey: current.key, index: path.length },
               1,
             );
           }
@@ -122,7 +129,7 @@ export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOpt
             spent.total += delta.total;
           });
           if (ldContext) {
-            trackNodeSuccess(current, definition.key, nodeRunId, ldContext, Date.now() - nodeStarted, step.usage);
+            trackNodeSuccess(current, def.key, nodeRunId, ldContext, Date.now() - nodeStarted, step.usage);
           }
           inFlight = undefined;
           history = undefined;
@@ -136,18 +143,18 @@ export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOpt
             getClient().track(
               '$ld:ai:graph:handoff_success',
               ldContext as never,
-              trackData(current, definition.key, runId),
+              trackData(current, def.key, runId),
               1,
             );
           }
-          current = target ? definition.getNode(target) : null;
+          current = target ? def.getNode(target) : null;
         }
         span.setAttribute('launchdarkly.graph.path', path.join('->'));
         span.setAttribute('gen_ai.usage.input_tokens', usage.input);
         span.setAttribute('gen_ai.usage.output_tokens', usage.output);
         span.setAttribute('gen_ai.usage.total_tokens', usage.total);
         span.setStatus({ code: SpanStatusCode.OK });
-        if (ldContext) trackSuccess(definition.key, runId, ldContext, usage, started);
+        if (ldContext) trackSuccess(def.key, runId, ldContext, usage, started);
         return { response, usage };
       } catch (error) {
         // A cancelled run is a failed run, the same as for config(); error.type and
@@ -157,7 +164,7 @@ export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOpt
           if (inFlight) {
             trackNodeFailure(
               inFlight.node,
-              definition.key,
+              graphKey || inFlight.node.key,
               inFlight.runId,
               ldContext,
               Date.now() - inFlight.startedAt,
@@ -168,7 +175,7 @@ export function toAdkAgents(definition: AdkGraphDefinition, options: AdkGraphOpt
           getClient().track(
             '$ld:ai:graph:invocation_failure',
             ldContext as never,
-            makeGraphTrackData(definition.key, runId),
+            makeGraphTrackData(graphKey, runId),
             1,
           );
         }

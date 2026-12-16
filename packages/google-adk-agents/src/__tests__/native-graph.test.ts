@@ -126,6 +126,11 @@ beforeEach(() => {
 });
 
 describe('toAdkAgents', () => {
+  it('accepts a Promise from resolveGraph', async () => {
+    const result = await toAdkAgents(Promise.resolve(graphDef() as never)).call('hi');
+    expect(result.response).toBeTruthy();
+  });
+
   it('throws when the graph is disabled', async () => {
     await expect(toAdkAgents(graphDef(false) as never).call('hi')).rejects.toThrow(/graph-flag/);
   });
