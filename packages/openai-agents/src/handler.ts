@@ -239,6 +239,25 @@ function startToolSpan(toolName: string, toolCallId: string, parentContext: Cont
 }
 
 /**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, toolFailure(error), runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+/**
+ * The error a tool threw. The Agents SDK rejects with a `ToolCallError` that carries it on `.error`,
+ * which the shared cancellation check (it follows `cause`) does not look through.
+ */
+function toolFailure(error: unknown): unknown {
+  const e = error as { name?: unknown; error?: unknown } | null | undefined;
+  return e?.name === 'ToolCallError' && e.error ? e.error : error;
+}
+
+/**
  * `endedSpans` is passed from paths where a `finally` may race this to the same span; elsewhere
  * there is exactly one end and the tracker is unnecessary.
  */
@@ -460,6 +479,14 @@ class SpanningModelProvider {
 }
 
 /**
+ * The error each failed tool call threw, keyed by the SDK's tool-call object. The Agents SDK emits
+ * `agent_tool_end` with `String(error)` as the output before it rethrows, so without this the end
+ * listener would end a failed call's span OK with the error text as its result. `execute` receives
+ * the same object as `details.toolCall` that the listener receives.
+ */
+const toolCallErrors = new WeakMap<object, unknown>();
+
+/**
  * Attaches agent-level tool lifecycle listeners that emit one `execute_tool` child span per tool
  * call, keyed by the tool call id. Returns a cleanup that fails any spans still open on a crash.
  */
@@ -468,13 +495,17 @@ function attachToolSpanHooks(
   agent: Agent<any, any>,
   parentContext: Context,
   captureContent: boolean,
+  signal?: AbortSignal,
 ) {
   const toolSpans = new Map<string, Span>();
+  // Set by the closers: a tool event that arrives after the run is closed must not reopen it.
+  let closed = false;
   const callId = (details: { toolCall?: { callId?: string; id?: string; name?: string } }) =>
     details?.toolCall?.callId ?? details?.toolCall?.id ?? details?.toolCall?.name ?? 'tool';
 
   // biome-ignore lint/suspicious/noExplicitAny: Agents SDK tool hook argument types are not exported
   agent.on('agent_tool_start', (_context: unknown, tool: any, details: any) => {
+    if (closed) return;
     const span = startToolSpan(tool?.name ?? 'tool', callId(details), parentContext);
     setToolCallContentAttributes(span, captureContent, { arguments: toolArguments(details?.toolCall?.arguments) });
     toolSpans.set(callId(details), span);
@@ -484,6 +515,11 @@ function attachToolSpanHooks(
     const span = toolSpans.get(callId(details));
     if (!span) return;
     toolSpans.delete(callId(details));
+    if (details?.toolCall && toolCallErrors.has(details.toolCall)) {
+      const error = toolCallErrors.get(details.toolCall);
+      failToolSpan(span, error, signal?.aborted);
+      return;
+    }
     setToolCallContentAttributes(span, captureContent, { result });
     span.setStatus({ code: SpanStatusCode.OK });
     span.end();
@@ -491,7 +527,16 @@ function attachToolSpanHooks(
 
   return {
     closeOpenSpans(error: unknown) {
-      for (const span of toolSpans.values()) failSpan(span, error);
+      closed = true;
+      for (const span of toolSpans.values()) {
+        failToolSpan(span, error, signal?.aborted);
+      }
+      toolSpans.clear();
+    },
+    // Abandoning the stream cancels the call: open tool spans end ERROR `cancelled`, marked abandoned.
+    abandonOpenSpans() {
+      closed = true;
+      for (const span of toolSpans.values()) endSpanOnce(span, new Set(), true);
       toolSpans.clear();
     },
   };
@@ -509,10 +554,14 @@ const buildAgentTools = (configTools: Record<string, Tool>, toolHandlers: Record
         parameters: toolConfig.parameters as any,
         // null, not undefined: the SDK default feeds a tool error back to the model, but it must propagate.
         errorFunction: null,
-        execute: async (args) => {
+        execute: async (args, _context, details) => {
           const handler = toolHandlers[name] as (...args: unknown[]) => unknown;
-          const result = await handler(args);
-          return toolResultString(result);
+          try {
+            return toolResultString(await handler(args));
+          } catch (error) {
+            if (details?.toolCall) toolCallErrors.set(details.toolCall, error);
+            throw error;
+          }
         },
       }),
     );
@@ -677,8 +726,8 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
           messages: promptToSpanMessages(prompt),
         });
 
-        const toolTelemetry = attachToolSpanHooks(agent, parentContext, captureContent);
         const spend = trackSpend(variables);
+        const toolTelemetry = attachToolSpanHooks(agent, parentContext, captureContent, spend.signal);
         const runner = new Runner({
           modelProvider: new SpanningModelProvider(
             defaultModelProvider(),
@@ -761,8 +810,8 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
         messages: promptToSpanMessages(prompt),
       });
 
-      const toolTelemetry = attachToolSpanHooks(agent, parentContext, captureContent);
       const spend = trackSpend(variables);
+      const toolTelemetry = attachToolSpanHooks(agent, parentContext, captureContent, spend.signal);
       const runner = new Runner({
         modelProvider: new SpanningModelProvider(
           defaultModelProvider(),
@@ -829,8 +878,9 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
         // A no-op on the success and failure paths; on abandonment it is the only chance to close
         // the tree, including any tool span the SDK never reported an end for.
         if (!endedSpans.has(span)) {
+          // Abandon first, so a tool the abort makes reject is part of the abandonment.
+          toolTelemetry.abandonOpenSpans();
           abortRun.abort();
-          toolTelemetry.closeOpenSpans(new Error('stream abandoned before completion'));
           // The turns that completed before the stop were billed.
           const spent = spend.spent();
           if (spent) finishRootSpanUsage(span, config, spent);

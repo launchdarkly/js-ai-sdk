@@ -205,6 +205,16 @@ function messageText(message: ModelMessage): string {
     .join('');
 }
 
+/**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
 function failSpan(span: Span, error: unknown): void {
   markSpanFailed(span, error);
   span.end();
@@ -235,6 +245,7 @@ function buildTools(
   handlers: Record<string, ToolHandlerFn | NativeTool>,
   parentSpan: Span,
   captureContent: boolean,
+  signal: AbortSignal | undefined,
 ): { tools: ToolSet; definitions: ToolDefinitionInput[] } {
   const available = toolDefinitions(configTools ?? {}, handlers);
   const tools = Object.fromEntries(
@@ -259,7 +270,7 @@ function buildTools(
             toolSpan.end();
             return result;
           } catch (error) {
-            failSpan(toolSpan, error);
+            failToolSpan(toolSpan, error, signal?.aborted);
             throw error;
           }
         },
@@ -331,7 +342,13 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
         try {
           const system = systemInstructions(configRep, variables);
           const messages = buildMessages(configRep, userInput, variables, history);
-          const { tools, definitions } = buildTools(configRep.tools, toolHandlers, rootSpan, captureContent);
+          const { tools, definitions } = buildTools(
+            configRep.tools,
+            toolHandlers,
+            rootSpan,
+            captureContent,
+            spend.signal,
+          );
           setInputContentAttributes(rootSpan, captureContent, {
             systemInstructions: system,
             messages: spanMessages(messages),
@@ -392,7 +409,13 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
       try {
         const system = systemInstructions(configRep, variables);
         const messages = buildMessages(configRep, userInput, variables, history);
-        const { tools, definitions } = buildTools(configRep.tools, toolHandlers, rootSpan, captureContent);
+        const { tools, definitions } = buildTools(
+          configRep.tools,
+          toolHandlers,
+          rootSpan,
+          captureContent,
+          spend.signal,
+        );
         setInputContentAttributes(rootSpan, captureContent, {
           systemInstructions: system,
           messages: spanMessages(messages),

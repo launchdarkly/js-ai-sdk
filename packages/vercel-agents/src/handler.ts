@@ -210,6 +210,16 @@ function spanMessages(messages: ModelMessage[]) {
   );
 }
 
+/**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
 function failSpan(span: Span, error: unknown): void {
   markSpanFailed(span, error);
   span.end();
@@ -235,6 +245,7 @@ function buildTools(
   handlers: Record<string, ToolHandlerFn | NativeTool>,
   parentSpan: Span,
   captureContent: boolean,
+  signal: AbortSignal | undefined,
 ): { tools: ToolSet; definitions: ToolDefinitionInput[] } {
   const available = Object.entries(configTools ?? {}).filter(
     ([name]) => Object.hasOwn(handlers, name) && isFunctionTool(name, handlers[name]),
@@ -261,7 +272,7 @@ function buildTools(
               toolSpan.end();
               return result;
             } catch (error) {
-              failSpan(toolSpan, error);
+              failToolSpan(toolSpan, error, signal?.aborted);
               throw error;
             }
           },
@@ -283,10 +294,11 @@ async function buildAgent(
   parentSpan: Span,
   options: VercelAgentsOptions,
   captureContent: boolean,
+  signal: AbortSignal | undefined,
   structuredOutput = true,
 ) {
   const system = instructions(config, variables);
-  const { tools, definitions } = buildTools(config.tools, toolHandlers, parentSpan, captureContent);
+  const { tools, definitions } = buildTools(config.tools, toolHandlers, parentSpan, captureContent, signal);
   const output =
     structuredOutput && config.outputFormat
       ? Output.object({ schema: jsonSchema(normalizeOutputSchema(config.outputFormat)) })
@@ -329,6 +341,7 @@ export function createVercelAgentsHandlerInternal(options: VercelAgentsOptions =
             rootSpan,
             options,
             captureContent,
+            spend.signal,
           );
           setInputContentAttributes(rootSpan, captureContent, {
             systemInstructions: system,
@@ -384,6 +397,7 @@ export function createVercelAgentsHandlerInternal(options: VercelAgentsOptions =
           rootSpan,
           options,
           captureContent,
+          spend.signal,
           false,
         );
         setInputContentAttributes(rootSpan, captureContent, {

@@ -656,6 +656,15 @@ two names for one concept. Don't reintroduce it: a reader filtering on
 `launchdarkly.` should see everything this SDK owns and nothing should hide
 elsewhere.
 
+**Failed tool spans.** An `execute_tool` span that ends ERROR also carries
+`error.type` = `tool_error`, beside the recorded exception and never in place of it,
+and writes no `gen_ai.tool.call.result` even with content capture on. `tool_error` is
+for a tool that failed on its own. A tool call a cancellation stopped (an `AbortError`
+or `APIUserAbortError`, a run whose signal aborted, a sibling still open when the run
+aborted, or a stream the consumer abandoned) ends ERROR with `error.type` `cancelled`
+and `launchdarkly.run.cancelled`, plus `launchdarkly.stream.abandoned` on abandonment;
+it is never left UNSET. When a tool failed and the run was cancelled, cancellation wins.
+
 **Content attributes** — written unless capture is off for the run. Each handler
 resolves its effective `captureContent` when it runs: an explicit `true` or
 `false` from the factory (or convenience wrapper), otherwise the process default

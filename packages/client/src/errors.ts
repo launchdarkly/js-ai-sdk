@@ -66,11 +66,14 @@ export function failureStatusCode(err: unknown, depth = 0): number | undefined {
 /**
  * Marks a span as failed: the exception, status ERROR, `error.type`, and
  * `http.response.status_code` when the error carries one. A cancellation also sets
- * `launchdarkly.run.cancelled`. `type` defaults to {@link failureErrorType}. Does not end the span.
+ * `launchdarkly.run.cancelled`. `type` defaults to {@link failureErrorType}; a `tool_error` that is
+ * a cancellation is `cancelled`. Does not end the span.
  *
  * @internal Exported for the LaunchDarkly handler packages.
  */
 export function markSpanFailed(span: Span, error: unknown, type: string = failureErrorType(error)): void {
+  // A cancellation wins over a tool failure: a tool that threw an abort error was stopped, not broken.
+  if (type === 'tool_error' && isCancellation(error)) type = CANCELLED_ERROR_TYPE;
   const exception = error instanceof Error ? error : new Error(String(error));
   span.recordException(exception);
   span.setAttribute('error.type', type);

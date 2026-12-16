@@ -145,6 +145,16 @@ function startToolSpan(toolName: string, toolCallId: string, parentContext: Cont
 }
 
 /**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+/**
  * `endedSpans` is passed only from the streaming path, where a `finally` may race this to the
  * same span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
@@ -574,7 +584,7 @@ function createLangChainMessagesHandlerInternal(
                   toolSpan.end();
                   return new ToolMessage({ tool_call_id: tc.id ?? tc.name, content: toolResultString(result) });
                 } catch (err) {
-                  failSpan(toolSpan, err);
+                  failToolSpan(toolSpan, err, signal?.aborted);
                   throw err;
                 }
               }),
@@ -620,7 +630,8 @@ function createLangChainMessagesHandlerInternal(
       const endedSpans = new Set<Span>();
       let openModelSpan: Span | undefined;
       const runUsage = createRunUsage();
-      reportSpentUsage(variables, runUsage);
+      // Aborts when the caller cancels the run (a shadow's timeout): a tool failing after it is `cancelled`.
+      const signal = reportSpentUsage(variables, runUsage);
 
       const initialMessages = buildMessages(config, userInput, variables, history);
       if (captureContent) {
@@ -793,7 +804,7 @@ function createLangChainMessagesHandlerInternal(
                 toolSpan.end();
                 return new ToolMessage({ tool_call_id: tc.id ?? tc.name, content: toolResultString(result) });
               } catch (err) {
-                failSpan(toolSpan, err);
+                failToolSpan(toolSpan, err, signal?.aborted);
                 throw err;
               }
             }),

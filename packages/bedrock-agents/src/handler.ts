@@ -373,6 +373,23 @@ function failSpan(span: Span, error: unknown, ended?: Set<Span>): void {
   else span.end();
 }
 
+/**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+function toolResultError(result: { content?: ReadonlyArray<unknown> }): Error {
+  const text = (result.content ?? [])
+    .map((block) => (block as { text?: unknown }).text)
+    .find((t) => typeof t === 'string');
+  return new Error(typeof text === 'string' && text ? text : 'Tool call failed');
+}
+
 function attachSpans(
   agent: Agent,
   modelId: string,
@@ -439,8 +456,14 @@ function attachSpans(
     const span = toolSpans.get(event.toolUse.toolUseId);
     if (!span) return;
     toolSpans.delete(event.toolUse.toolUseId);
-    if (event.error) {
-      failSpan(span, event.error);
+    // Strands reports a tool it could not run (not offered, hook-cancelled, aborted) as an error
+    // result with no `event.error`, so the result status is the failure signal too.
+    const failed = event.error ?? (event.result?.status === 'error' ? toolResultError(event.result) : undefined);
+    if (failed) {
+      // Strands gives an aborted run's tool the same error result as a tool it could not run, so the
+      // agent's cancel signal tells them apart: aborted is `cancelled`, anything else `tool_error`.
+      // A hook that vetoes one call is a policy decision, not a cancelled run: it stays `tool_error`.
+      failToolSpan(span, failed, event.agent?.cancelSignal?.aborted === true);
       return;
     }
     setToolCallContentAttributes(span, captureContent, { result: event.result });
@@ -455,7 +478,7 @@ function attachSpans(
   return {
     close(error) {
       for (const span of modelSpans) failSpan(span, error);
-      for (const span of toolSpans.values()) failSpan(span, error);
+      for (const span of toolSpans.values()) failToolSpan(span, error, agent.cancelSignal?.aborted === true);
       drain();
     },
     // Early `break`/`return` from `for await` runs `finally` without `catch`. Ending these

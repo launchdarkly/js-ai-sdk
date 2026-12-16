@@ -113,6 +113,16 @@ function startToolSpan(toolName: string, callId: string, parentContext: Context)
 }
 
 /**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+/**
  * `endedSpans` is passed only from the streaming path, where a `finally` may race this to the
  * same span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
@@ -630,7 +640,7 @@ function createOpenAIMessagesHandlerInternal({
                     output: toolResultString(result),
                   };
                 } catch (err) {
-                  failSpan(toolSpan, err);
+                  failToolSpan(toolSpan, err, signal?.aborted);
                   throw err;
                 }
               }),
@@ -692,7 +702,8 @@ function createOpenAIMessagesHandlerInternal({
       // Outside the `try` for the same reason as the non-streaming path: the failure path has to be
       // able to report the tokens the completed turns already spent, and the model that answered.
       const runUsage = createRunUsage();
-      reportSpentUsage(variables, runUsage);
+      // Aborts when the caller cancels the run (a shadow's timeout): a tool failing after it is `cancelled`.
+      const signal = reportSpentUsage(variables, runUsage);
       let lastResponseModel = config.model.name;
 
       try {
@@ -793,7 +804,7 @@ function createOpenAIMessagesHandlerInternal({
                 toolSpan.end();
                 return { type: 'function_call_output' as const, call_id: tc.call_id, output: toolResultString(result) };
               } catch (err) {
-                failSpan(toolSpan, err);
+                failToolSpan(toolSpan, err, signal?.aborted);
                 throw err;
               }
             }),

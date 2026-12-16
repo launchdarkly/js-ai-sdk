@@ -125,6 +125,16 @@ function startToolSpan(toolName: string, toolCallId: string, parentContext: Cont
 }
 
 /**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+/**
  * `endedSpans` is passed only from the streaming path, where a `finally` may race this to the same
  * span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
@@ -263,13 +273,21 @@ export function buildSpanCallbacks(
           const span = toolSpans.get(runId);
           if (!span) return;
           toolSpans.delete(runId);
-          failSpan(span, err);
+          failToolSpan(span, err, signal?.aborted);
         },
       },
     ],
     closeOpenSpans(error: unknown) {
       for (const span of modelSpans.values()) failSpan(span, error);
-      for (const span of toolSpans.values()) failSpan(span, error);
+      for (const span of toolSpans.values()) {
+        failToolSpan(span, error, signal?.aborted);
+      }
+      modelSpans.clear();
+      toolSpans.clear();
+    },
+    // Abandoning the stream cancels the call: every open span ends ERROR `cancelled`, marked abandoned.
+    abandonOpenSpans() {
+      for (const span of [...modelSpans.values(), ...toolSpans.values()]) endSpanOnce(span, new Set(), true);
       modelSpans.clear();
       toolSpans.clear();
     },
@@ -617,7 +635,7 @@ export function createLangChainAgentsHandlerInternal(
         // the tree, including any chat span whose LangChain end-callback never fired. An abandoned
         // stream still spent whatever its completed turns cost, and nothing else will report it.
         if (!endedSpans.has(span)) {
-          spanCallbacks.closeOpenSpans(new Error('stream abandoned before completion'));
+          spanCallbacks.abandonOpenSpans();
           if (spanCallbacks.runUsage.reported) finishRootSpan(span, config, spanCallbacks.runUsage.total);
         }
         endSpanOnce(span, endedSpans, true);

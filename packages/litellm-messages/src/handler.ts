@@ -120,6 +120,16 @@ function parseToolArguments(name: string, value: string): Record<string, unknown
   }
 }
 
+/**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
 function failSpan(span: Span, error: unknown): void {
   markSpanFailed(span, error);
   span.end();
@@ -450,7 +460,7 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
                     content: typeof result === 'string' ? result : JSON.stringify(result),
                   };
                 } catch (error) {
-                  failSpan(toolSpan, error);
+                  failToolSpan(toolSpan, error, signal?.aborted);
                   throw error;
                 }
               }),
@@ -496,7 +506,8 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
         : { tools: [], executableTools: new Map<string, ExecutableTool>() };
       const usage = { input_tokens: 0, output_tokens: 0 };
       let usageReported = false;
-      reportSpentUsage(variables, () => (usageReported ? rootUsage(usage) : undefined));
+      // Aborts when the caller cancels the run (a shadow's timeout): a tool failing after it is `cancelled`.
+      const signal = reportSpentUsage(variables, () => (usageReported ? rootUsage(usage) : undefined));
       let client: CompatibleClient;
       let activeStream: ChatStream | undefined;
       let output = '';
@@ -572,7 +583,7 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
                   content: typeof result === 'string' ? result : JSON.stringify(result),
                 };
               } catch (error) {
-                failSpan(toolSpan, error);
+                failToolSpan(toolSpan, error, signal?.aborted);
                 throw error;
               }
             }),
