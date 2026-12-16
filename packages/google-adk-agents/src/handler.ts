@@ -209,12 +209,16 @@ class LaunchDarklyTelemetryPlugin extends BasePlugin {
 }
 
 export function historyContents(history: Array<{ role: string; content: unknown }> | undefined): AdkContent[] {
-  return (history ?? [])
-    .filter((message) => message.role !== 'system')
-    .map((message) => ({
-      role: message.role === 'assistant' ? 'model' : 'user',
-      parts: partsOf(message.content),
-    }));
+  return (
+    (history ?? [])
+      .filter((message) => message.role !== 'system')
+      .map((message) => ({
+        role: message.role === 'assistant' ? 'model' : 'user',
+        parts: partsOf(message.content),
+      }))
+      // URL-only images leave no parts; do not seed empty Contents into the session.
+      .filter((content) => content.parts.length > 0)
+  );
 }
 
 export function createGoogleAdkAgentsHandler(options: GoogleAdkAgentsOptions = {}): ProviderHandler {
@@ -540,11 +544,16 @@ function toolsOf(ldConfig: AiConfigRep, handlers: Record<string, ToolFn> | undef
       continue;
     }
     if (!isFunctionTool(spec.name || key, fn)) continue;
+    // ADK FunctionTool accepts Zod or a Gemini Schema (not raw JSON Schema). Convert.
+    const parameters =
+      spec.parameters && typeof spec.parameters === 'object'
+        ? geminiSchema(spec.parameters as Record<string, unknown>)
+        : undefined;
     built.push(
       new FunctionTool({
         name: spec.name || key,
         description: spec.description ?? '',
-        parameters: spec.parameters as never,
+        ...(parameters ? { parameters: parameters as never } : {}),
         execute: async (input: unknown) => (fn as (input: unknown) => unknown)(input),
       }),
     );
@@ -564,14 +573,22 @@ const GEMINI_TYPES: Record<string, string> = {
 export function geminiSchema(schema: Record<string, unknown>): Record<string, unknown> {
   const raw = String(schema.type ?? 'object').toLowerCase();
   const type = GEMINI_TYPES[raw] ?? raw.toUpperCase();
+  const result: Record<string, unknown> = { ...schema, type };
+
   const properties = schema.properties;
-  if (!properties || typeof properties !== 'object') return { ...schema, type };
-  const entries = Object.entries(properties as Record<string, Record<string, unknown>>);
-  return {
-    type,
-    properties: Object.fromEntries(entries.map(([key, value]) => [key, geminiSchema(value)])),
-    required: Array.isArray(schema.required) ? schema.required : entries.map(([key]) => key),
-  };
+  if (properties && typeof properties === 'object') {
+    const entries = Object.entries(properties as Record<string, Record<string, unknown>>);
+    result.properties = Object.fromEntries(entries.map(([key, value]) => [key, geminiSchema(value)]));
+    // Every property is required; an authored partial list does not survive (Python normalize_output_schema / §1.9).
+    result.required = entries.map(([key]) => key);
+  }
+
+  const items = schema.items;
+  if (items && typeof items === 'object' && !Array.isArray(items)) {
+    result.items = geminiSchema(items as Record<string, unknown>);
+  }
+
+  return result;
 }
 
 function nativeOf(fn: ToolFn): NativeTool | undefined {

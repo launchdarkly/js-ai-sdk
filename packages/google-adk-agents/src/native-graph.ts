@@ -20,6 +20,7 @@ import { SpanStatusCode, trace } from '@opentelemetry/api';
 import {
   configTurns,
   type GoogleAdkAgentsOptions,
+  geminiSchema,
   historyContents,
   instructionOf,
   resolveModel,
@@ -298,11 +299,16 @@ function visit(
       continue;
     }
     if (!isFunctionTool(toolName, fn)) continue;
+    // ADK FunctionTool accepts Zod or a Gemini Schema (not raw JSON Schema). Convert.
+    const parameters =
+      spec.parameters && typeof spec.parameters === 'object'
+        ? geminiSchema(spec.parameters as Record<string, unknown>)
+        : undefined;
     tools.push(
       new FunctionTool({
         name: toolName,
         description: spec.description ?? '',
-        parameters: spec.parameters as never,
+        ...(parameters ? { parameters: parameters as never } : {}),
         execute: async (input: unknown) => (fn as (input: unknown) => unknown)(input),
       }),
     );

@@ -336,6 +336,62 @@ describe('run, tools, and telemetry', () => {
     expect(outputSchema).not.toBe(schema);
   });
 
+  it('overwrites a partial required list with every property key', async () => {
+    const schema = {
+      type: 'object',
+      properties: { a: { type: 'string' }, b: { type: 'number' } },
+      required: ['a'],
+    };
+    await createGoogleAdkAgentsHandler()({ ...baseConfig, outputFormat: schema }, 'hello');
+    const outputSchema = created.agents[0]?.config.outputSchema as { required?: string[] };
+    expect(outputSchema.required).toEqual(['a', 'b']);
+  });
+
+  it('recurses array items when converting outputFormat', async () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        tags: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' } } } },
+      },
+    };
+    await createGoogleAdkAgentsHandler()({ ...baseConfig, outputFormat: schema }, 'hello');
+    const outputSchema = created.agents[0]?.config.outputSchema as {
+      properties?: {
+        tags?: {
+          type?: string;
+          items?: { type?: string; properties?: { name?: { type?: string } }; required?: string[] };
+        };
+      };
+    };
+    expect(outputSchema.properties?.tags?.type).toBe('ARRAY');
+    expect(outputSchema.properties?.tags?.items?.type).toBe('OBJECT');
+    expect(outputSchema.properties?.tags?.items?.properties?.name?.type).toBe('STRING');
+    expect(outputSchema.properties?.tags?.items?.required).toEqual(['name']);
+  });
+
+  it('converts tool parameters to a Gemini schema', async () => {
+    const lookup = vi.fn(() => 'ok');
+    await createGoogleAdkAgentsHandler()(
+      {
+        ...baseConfig,
+        tools: {
+          lookup: {
+            name: 'lookup',
+            description: 'find',
+            parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+          },
+        },
+      },
+      'hello',
+      { lookup },
+    );
+    expect(created.tools[0]?.config.parameters).toEqual({
+      type: 'OBJECT',
+      properties: { q: { type: 'STRING' } },
+      required: ['q'],
+    });
+  });
+
   it('keeps a distinct call id for overlapping tool calls', async () => {
     await createGoogleAdkAgentsHandler()(baseConfig, 'hello');
     const plugin = created.runners[0]?.plugins[0] as { beforeToolCallback: (args: unknown) => Promise<unknown> };
@@ -422,6 +478,24 @@ describe('run, tools, and telemetry', () => {
     expect(image.mimeType).toBe('image/png');
     expect(image.data).toBe('aGVsbG8=');
     expect(String(image.data)).not.toContain('data:');
+  });
+
+  it('omits URL-only image messages and keeps text from mixed messages', () => {
+    const contents = historyContents([
+      {
+        role: 'user',
+        content: [{ type: 'image', source: { type: 'url', url: 'https://example.com/a.png' } }],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'caption' },
+          { type: 'image', source: { type: 'url', url: 'https://example.com/b.png' } },
+        ],
+      },
+    ]);
+    expect(contents).toHaveLength(1);
+    expect(contents[0]?.parts).toEqual([{ text: 'caption' }]);
   });
 
   it('suppresses config turns when instructions are set', async () => {
