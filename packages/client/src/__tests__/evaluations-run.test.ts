@@ -1507,6 +1507,19 @@ describe('generation events', () => {
         rowResult({ output: { b: 1, a: [true, null, 'x'] } }),
         '504de7cbb5f7d8b3ef260a99c69460c6b7f4fb3ea449c16cedde0ac0e120008c',
       ],
+      [
+        'a completed row with cache tokens',
+        rowResult({
+          output: 'cached',
+          usage: {
+            input_tokens: 12,
+            output_tokens: 4,
+            cache_read_input_tokens: 900,
+            cache_creation_input_tokens: 88,
+          },
+        }),
+        'e341992f08b78f23befd3df6345384f5df7e91cb81052b63d5aa9feec16c25bf',
+      ],
     ])('matches the Python SDK for %s', (_name, result, hash) => {
       expect(generationPayload(ids, result).contentHash).toBe(hash);
     });
