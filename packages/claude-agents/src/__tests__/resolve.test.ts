@@ -984,9 +984,9 @@ describe('a final response the CLI writes after Stop', () => {
       [{ type: 'text', text: 'Done.' }],
       later,
     );
-    await vi.waitFor(() => expect(successes()).toBe(1));
+    await vi.waitFor(() => expect(successes()).toBe(1), { timeout: 3000 });
     await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
-    await vi.waitFor(() => expect(successes()).toBe(2));
+    await vi.waitFor(() => expect(successes()).toBe(2), { timeout: 3000 });
     await waitForCodeRunsForTesting();
     expect(inputTokens().map(([, v]) => v)).toEqual([10, 100]);
   });
@@ -1010,9 +1010,9 @@ describe('a final response the CLI writes after Stop', () => {
       [{ type: 'text', text: 'Done.' }],
       '2026-01-01T00:00:06.000Z',
     );
-    await vi.waitFor(() => expect(successes()).toBe(1));
+    await vi.waitFor(() => expect(successes()).toBe(1), { timeout: 3000 });
     await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
-    await vi.waitFor(() => expect(successes()).toBe(2));
+    await vi.waitFor(() => expect(successes()).toBe(2), { timeout: 3000 });
     await waitForCodeRunsForTesting();
     expect(inputTokens().map(([, v]) => v)).toEqual([10, 107]);
   });
@@ -1060,6 +1060,117 @@ describe('a final response the CLI writes after Stop', () => {
     await vi.waitFor(() => expect(successes()).toBe(1));
     await waitForCodeRunsForTesting();
     expect(inputTokens()[0][1]).toBe(10);
+  });
+
+  describe('with the transcript links Claude Code writes (uuid and parentUuid)', () => {
+    const later = () => new Date(Date.now() + 60_000).toISOString();
+    const linkedAssistant = (
+      uuid: string,
+      parentUuid: string,
+      id: string,
+      usage: Record<string, number>,
+      content: unknown[],
+      timestamp = '2026-01-01T00:00:01.000Z',
+    ) =>
+      line({
+        type: 'assistant',
+        uuid,
+        parentUuid,
+        timestamp,
+        message: { id, model: 'claude-haiku-4-5', usage, content },
+      });
+    /** A first run of one response that ends in a tool call, then Stop with "Done." not yet written. */
+    const linkedRunToStop = async (copy: Options) => {
+      await fire(copy, 'UserPromptSubmit', { prompt: 'Use the tool, then say done.' });
+      line({ type: 'user', uuid: 'u1', timestamp: '2026-01-01T00:00:00.000Z', message: { content: 'Use the tool.' } });
+      linkedAssistant('a1', 'u1', 'm1', { input_tokens: 10, output_tokens: 132 }, [
+        { type: 'tool_use', id: 't1', name: 'mcp__tools__lookup', input: { q: 'x' } },
+      ]);
+      line({
+        type: 'user',
+        uuid: 'r1',
+        parentUuid: 'a1',
+        message: { content: [{ type: 'tool_result', tool_use_id: 't1' }] },
+      });
+      await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+    };
+    const nextPrompt = async (copy: Options, prompt = 'And again.') => {
+      await fire(copy, 'UserPromptSubmit', { prompt });
+      line({ type: 'user', uuid: 'u2', parentUuid: 'r1', timestamp: later(), message: { content: prompt } });
+    };
+
+    it('keeps its late final response even when it is timestamped after the next prompt', async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      linkedAssistant(
+        'a2',
+        'r1',
+        'm2',
+        { input_tokens: 8, output_tokens: 32 },
+        [{ type: 'text', text: 'Done.' }],
+        later(),
+      );
+      linkedAssistant(
+        'a3',
+        'u2',
+        'm3',
+        { input_tokens: 100, output_tokens: 50 },
+        [{ type: 'text', text: 'Again.' }],
+        later(),
+      );
+      await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Again.' });
+      await vi.waitFor(() => expect(successes()).toBe(2));
+      await waitForCodeRunsForTesting();
+      expect(inputTokens().map(([, v]) => v)).toEqual([18, 100]);
+    });
+
+    it('waits for a final response that is only partly written, then counts it whole', async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      // The CLI writes one content block per line: the thinking block first, the text later.
+      linkedAssistant('a2', 'r1', 'm2', { input_tokens: 8, output_tokens: 32 }, [{ type: 'thinking', thinking: 'hm' }]);
+      await new Promise((r) => setTimeout(r, 120));
+      expect(successes()).toBe(0);
+      linkedAssistant('a2b', 'a2', 'm2', { input_tokens: 8, output_tokens: 32 }, [{ type: 'text', text: 'Done.' }]);
+      await vi.waitFor(() => expect(successes()).toBe(1));
+      await waitForCodeRunsForTesting();
+      expect(inputTokens().map(([, v]) => v)).toEqual([18]);
+    });
+
+    it('keeps its final response when the next run ends first, through StopFailure', async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      setTimeout(
+        () =>
+          linkedAssistant('a2', 'r1', 'm2', { input_tokens: 8, output_tokens: 32 }, [{ type: 'text', text: 'Done.' }]),
+        100,
+      );
+      await fire(copy, 'StopFailure', { error: 'rate_limit' });
+      await waitForCodeRunsForTesting();
+      expect(successes()).toBe(1);
+      // The first run has its own final response; the failed run has nothing of it.
+      expect(inputTokens().map(([, v]) => v)).toEqual([18]);
+      expect(names(client)).toContain('$ld:ai:generation:error');
+    });
+
+    it("leaves the next run's answer with it at once, even with the same text", async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy, 'Say done.');
+      linkedAssistant('a3', 'u2', 'm3', { input_tokens: 100, output_tokens: 50 }, [{ type: 'text', text: 'Done.' }]);
+      await vi.waitFor(() => expect(successes()).toBe(1), { timeout: 300 });
+      await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+      await vi.waitFor(() => expect(successes()).toBe(2));
+      await waitForCodeRunsForTesting();
+      expect(inputTokens().map(([, v]) => v)).toEqual([10, 100]);
+    });
   });
 
   it('ends the run as a success with the turns it has when shutdown() comes and the final response never arrives', async () => {

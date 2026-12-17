@@ -530,7 +530,16 @@ function withTrackingHooks(
   /** Ends every earlier run of the session still waiting after `Stop`, so it takes its final first. */
   const settleEarlier = async (sessionId: string, own?: Stopping) => {
     const waiting = [...(stopping.get(sessionId) ?? [])].filter((pending) => pending !== own);
-    await Promise.allSettled(waiting.map((pending) => pending.settle()));
+    if (waiting.length === 0) return;
+    // Each ends within its own bounded wait; the bound here only guards a hook that failed midway.
+    let bound: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled(waiting.map((pending) => pending.settle())),
+      new Promise((resolve) => {
+        bound = setTimeout(resolve, STOP_POLL_MS + 500);
+      }),
+    ]);
+    clearTimeout(bound);
   };
   /**
    * The responses already counted on a run, by session, so a response is counted once even when two
@@ -775,16 +784,16 @@ function withTrackingHooks(
             let finished = false;
             // Set once, by the session's next prompt: the offset this run's entries end at, and when.
             let cutAt: { offset: number; at: number } | undefined;
+            let markEnded: () => void = () => {};
+            const ended = new Promise<void>((resolve) => {
+              markEnded = resolve;
+            });
             const pending: Stopping = {
               cut(offset, at) {
                 cutAt ??= { offset, at };
               },
-              async settle() {
-                if (finished) return;
-                const read = await readOwn();
-                if (!finished) latest = read.turns;
-                end();
-              },
+              // Resolves once this run has ended: with its final response, or after its bounded wait.
+              settle: () => ended,
             };
             // Ends the run once, as a success, with the turns read so far. Removes only its own entry.
             const end = () => {
@@ -795,13 +804,17 @@ function withTrackingHooks(
               if (waiting?.size === 0) stopping.delete(sessionId);
               countTurns(sessionId, entry.run, latest);
               entry.run.succeed(finalMessage ?? latest.at(-1)?.text ?? '');
+              markEnded();
             };
             /**
              * This run's turns, and whether they are complete. Before the cut, every turn after the
              * run's offset. After it, the turns before the cut, plus the first response after the
-             * cut when it is this run's final response: the text of `last_assistant_message`, with a
-             * timestamp no later than the next prompt. Any other first response is the next run's,
-             * so this run's final response will not come.
+             * cut when it is this run's final response. The transcript links each entry to the one
+             * it follows (`parentUuid`), so a response that follows one of this run's entries is
+             * this run's, and once its text is `last_assistant_message` the run is complete; a
+             * response that follows the next prompt is the next run's, and this run's final will
+             * not come. A transcript without those links falls back to the text, with a timestamp
+             * no later than the next prompt.
              */
             const readOwn = async (): Promise<{ turns: Turn[]; complete: boolean }> => {
               const cut = cutAt;
@@ -815,9 +828,20 @@ function withTrackingHooks(
               }
               const [first] = await readTurns(path, cut.offset);
               if (!first) return { turns: before, complete: false };
-              const ours =
-                finalResponseWritten([first], finalMessage) && (first.endedAt === undefined || first.endedAt <= cut.at);
-              return { turns: ours ? [...before, first] : before, complete: true };
+              const matches = finalResponseWritten([first], finalMessage);
+              const own = first.parentUuid
+                ? await readEntryUuids(path, entry.transcriptOffset, cut.offset)
+                : new Set<string>();
+              if (first.parentUuid && own.size > 0) {
+                // Linked: it is this run's, complete once fully written, or the next run's.
+                if (!own.has(first.parentUuid)) return { turns: before, complete: true };
+                return { turns: [...before, first], complete: matches };
+              }
+              if (matches && (first.endedAt === undefined || first.endedAt <= cut.at)) {
+                return { turns: [...before, first], complete: true };
+              }
+              // Not linked and not yet a match: it may be this run's final, partly written.
+              return { turns: before, complete: false };
             };
             const waiting = stopping.get(sessionId) ?? new Set<Stopping>();
             waiting.add(pending);
@@ -933,7 +957,31 @@ type Turn = {
   text: string;
   startedAt?: number;
   endedAt?: number;
+  /** The `parentUuid` of the response's first entry: the transcript entry it follows. */
+  parentUuid?: string;
 };
+
+/** The `uuid` of every transcript entry between `offset` and `end`, of any type. */
+export async function readEntryUuids(path: string, offset: number, end?: number): Promise<Set<string>> {
+  const uuids = new Set<string>();
+  let text: string;
+  try {
+    const buffer = await readFile(path);
+    text = buffer.subarray(Math.min(offset, buffer.length), end).toString('utf8');
+  } catch {
+    return uuids;
+  }
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const uuid = (JSON.parse(line) as { uuid?: unknown }).uuid;
+      if (typeof uuid === 'string') uuids.add(uuid);
+    } catch {
+      // An unreadable line has no uuid.
+    }
+  }
+  return uuids;
+}
 
 /**
  * The run's model responses, from the transcript entries written after `offset`. The CLI writes one
@@ -980,6 +1028,7 @@ export async function readTurns(path: string, offset: number, end?: number): Pro
     }
     turns.set(id, {
       id,
+      ...(typeof entry.parentUuid === 'string' && { parentUuid: entry.parentUuid }),
       model: String(message.model ?? ''),
       usage: (message.usage as Record<string, unknown>) ?? {},
       content: [...content],
