@@ -576,6 +576,32 @@ describe('geminiSchema', () => {
       }),
     ).toMatchObject({ type: 'OBJECT', nullable: true, properties: { a: { type: 'NUMBER' } } });
   });
+
+  it('converts a nullable type array ["string", "null"] to { type: STRING, nullable: true }', async () => {
+    const { geminiSchema } = await import('../handler.js');
+    expect(geminiSchema({ type: ['string', 'null'] })).toEqual({ type: 'STRING', nullable: true });
+    expect(geminiSchema({ type: ['integer', 'null'] })).toEqual({ type: 'INTEGER', nullable: true });
+    expect(geminiSchema({ type: ['boolean', 'null'] })).toEqual({ type: 'BOOLEAN', nullable: true });
+  });
+
+  it('converts a non-null type array to the first type', async () => {
+    const { geminiSchema } = await import('../handler.js');
+    expect(geminiSchema({ type: ['number'] })).toEqual({ type: 'NUMBER' });
+  });
+
+  it('handles nullable type array inside properties', async () => {
+    const { geminiSchema } = await import('../handler.js');
+    expect(
+      geminiSchema({
+        type: 'object',
+        properties: { name: { type: ['string', 'null'], description: 'optional name' } },
+      }),
+    ).toEqual({
+      type: 'OBJECT',
+      properties: { name: { type: 'STRING', nullable: true, description: 'optional name' } },
+      required: ['name'],
+    });
+  });
 });
 
 describe('streaming', () => {
@@ -711,5 +737,118 @@ describe('model error events', () => {
     });
     const toolSpan = spans.startToolSpan.mock.results.at(-1)?.value as { attributes: Record<string, unknown> };
     expect(toolSpan.attributes['error.type']).toBe('tool_error');
+  });
+});
+
+describe('abort signal', () => {
+  const RUN_REPORT_KEY = Symbol.for('@launchdarkly/ai-server:run-report');
+
+  function variablesWithSignal(controller: AbortController) {
+    return {
+      [RUN_REPORT_KEY]: { signal: controller.signal },
+    } as unknown as Record<string, unknown>;
+  }
+
+  it('passes abortSignal to runAsync in blocking mode', async () => {
+    const controller = new AbortController();
+    await createGoogleAdkAgentsHandler()(baseConfig, 'hello', {}, variablesWithSignal(controller));
+    const runCall = created.runners[0]?.runCalls[0];
+    expect(runCall?.abortSignal).toBe(controller.signal);
+  });
+
+  it('passes abortSignal to runAsync in streaming mode', async () => {
+    const controller = new AbortController();
+    const handler = createGoogleAdkAgentsHandler();
+    for await (const _event of handler.stream(baseConfig, 'hello', {}, variablesWithSignal(controller))) {
+      // drain
+    }
+    const runCall = created.runners[0]?.runCalls[0];
+    expect(runCall?.abortSignal).toBe(controller.signal);
+  });
+
+  it('reports spent usage on a failed run', async () => {
+    created.events = [
+      finalEvent('partial', { promptTokenCount: 7, candidatesTokenCount: 2, totalTokenCount: 9 }),
+      {
+        final: false,
+        partial: false,
+        errorCode: 'INTERNAL',
+        errorMessage: 'fail',
+        content: undefined,
+        usageMetadata: undefined,
+      },
+    ];
+    const rootSpan = recordingSpan();
+    spans.startRootSpan.mockReturnValue(rootSpan);
+    await expect(createGoogleAdkAgentsHandler()(baseConfig, 'hello')).rejects.toThrow(/INTERNAL/);
+    expect(spans.finishRootSpan).toHaveBeenCalledWith(rootSpan, baseConfig, {
+      input: 7,
+      output: 2,
+      cacheRead: 0,
+      cacheCreation: 0,
+    });
+  });
+
+  it('throws signal.reason when signal aborts and marks root as cancelled', async () => {
+    const controller = new AbortController();
+    const cancelError = new Error('shadow timed out');
+    cancelError.name = 'AbortError';
+    // Make the runner hang until signal aborts, then throw the signal reason
+    created.explode = cancelError;
+    controller.abort(cancelError);
+    const rootSpan = recordingSpan();
+    spans.startRootSpan.mockReturnValue(rootSpan);
+    await expect(
+      createGoogleAdkAgentsHandler()(baseConfig, 'hello', {}, variablesWithSignal(controller)),
+    ).rejects.toThrow('shadow timed out');
+    expect(spans.failSpan).toHaveBeenCalledWith(rootSpan, cancelError);
+  });
+
+  it('throws signal.reason when signal aborts in streaming mode', async () => {
+    const controller = new AbortController();
+    const cancelError = new Error('shadow timed out');
+    cancelError.name = 'AbortError';
+    created.explode = cancelError;
+    controller.abort(cancelError);
+    const rootSpan = recordingSpan();
+    spans.startRootSpan.mockReturnValue(rootSpan);
+    const handler = createGoogleAdkAgentsHandler();
+    await expect(async () => {
+      for await (const _event of handler.stream(baseConfig, 'hello', {}, variablesWithSignal(controller))) {
+        // drain
+      }
+    }).rejects.toThrow('shadow timed out');
+    expect(spans.failSpan).toHaveBeenCalledWith(rootSpan, cancelError);
+  });
+
+  it('reports spent usage on a cancelled run via finishRootSpan', async () => {
+    const controller = new AbortController();
+    const cancelError = new Error('timed out');
+    cancelError.name = 'AbortError';
+    // Yield one usage event, then error (simulating abort mid-run)
+    created.events = [
+      finalEvent('partial', { promptTokenCount: 4, candidatesTokenCount: 3, totalTokenCount: 7 }),
+      {
+        final: false,
+        partial: false,
+        errorCode: 'CANCELLED',
+        errorMessage: 'aborted',
+        content: undefined,
+        usageMetadata: undefined,
+      },
+    ];
+    controller.abort(cancelError);
+    const rootSpan = recordingSpan();
+    spans.startRootSpan.mockReturnValue(rootSpan);
+    await expect(
+      createGoogleAdkAgentsHandler()(baseConfig, 'hello', {}, variablesWithSignal(controller)),
+    ).rejects.toThrow('timed out');
+    // The root span should still report the tokens that were spent before cancellation
+    expect(spans.finishRootSpan).toHaveBeenCalledWith(rootSpan, baseConfig, {
+      input: 4,
+      output: 3,
+      cacheRead: 0,
+      cacheCreation: 0,
+    });
   });
 });

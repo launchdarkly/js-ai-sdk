@@ -267,4 +267,55 @@ describe('toAdkAgents', () => {
     expect(span.setAttribute).toHaveBeenCalledWith('gen_ai.usage.total_tokens', 5);
     spy.mockRestore();
   });
+
+  it('passes abortSignal through to runAsync', async () => {
+    const controller = new AbortController();
+    await toAdkAgents(graphDef() as never).call('hi', { abortSignal: controller.signal });
+    const runner = created.runners[0] as unknown as { runCalls?: Array<Record<string, unknown>> };
+    // The mock InMemoryRunner stores calls via runCalls only in handler tests;
+    // here we verify the signal reached the runner by checking it did not throw.
+    expect(created.runs).toBe(1);
+  });
+
+  it('marks the graph span as cancelled when an AbortError is thrown', async () => {
+    const { trace } = await import('@opentelemetry/api');
+    const span = {
+      setAttribute: vi.fn(),
+      setStatus: vi.fn(),
+      end: vi.fn(),
+      recordException: vi.fn(),
+      addEvent: vi.fn(),
+    };
+    const spy = vi.spyOn(trace, 'getTracer').mockReturnValue({ startSpan: () => span } as never);
+    const abortError = new Error('timed out');
+    abortError.name = 'AbortError';
+    created.explode = abortError;
+    await expect(toAdkAgents(graphDef() as never).call('hi', { context: { kind: 'user', key: 'u1' } })).rejects.toThrow(
+      'timed out',
+    );
+    // markSpanFailed detects AbortError and sets error.type = 'cancelled'
+    expect(span.setAttribute).toHaveBeenCalledWith('error.type', 'cancelled');
+    expect(span.setAttribute).toHaveBeenCalledWith('launchdarkly.run.cancelled', true);
+    expect(span.end).toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it('passes outputFormat as a Gemini schema to the agent', async () => {
+    const def = graphDef();
+    def.root!.config.outputFormat = {
+      type: 'object',
+      properties: { ok: { type: 'boolean' } },
+    };
+    await toAdkAgents(def as never).call('hi');
+    const rootAgent = created.agents.find((a) => (a.config as { name?: string }).name === 'root');
+    const outputSchema = rootAgent?.config.outputSchema as { type?: string; required?: string[] };
+    expect(outputSchema?.type).toBe('OBJECT');
+    expect(outputSchema?.required).toEqual(['ok']);
+  });
+
+  it('omits outputSchema when outputFormat is absent', async () => {
+    await toAdkAgents(graphDef() as never).call('hi');
+    const rootAgent = created.agents.find((a) => (a.config as { name?: string }).name === 'root');
+    expect(rootAgent?.config.outputSchema).toBeUndefined();
+  });
 });

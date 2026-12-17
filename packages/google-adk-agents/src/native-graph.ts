@@ -41,6 +41,7 @@ export interface AdkGraphNode {
     instructions?: string;
     messages?: Array<{ role: string; content: unknown }>;
     tools?: Record<string, { name?: string; description?: string; parameters?: unknown }>;
+    outputFormat?: Record<string, unknown>;
   };
   meta?: { variationKey?: string; version?: number };
   edges?: Array<{ targetKey?: string; target_key?: string }>;
@@ -63,6 +64,8 @@ export interface AdkGraphCallOptions {
   context?: Record<string, unknown>;
   variables?: Record<string, unknown>;
   history?: Array<{ role: string; content: unknown }>;
+  /** Signal that cancels the graph run. ADK's `runAsync` aborts the in-flight model call. */
+  abortSignal?: AbortSignal;
 }
 
 export function toAdkAgents(
@@ -87,6 +90,7 @@ export function toAdkAgents(
       if (!def.root) throw new Error('Graph has no root');
 
       const ldContext = callOptions.context ?? options.context;
+      const abortSignal = callOptions.abortSignal;
       const span = trace.getTracer(TRACER).startSpan('launchdarkly.graph');
       span.setAttribute('launchdarkly.graph.key', def.key);
       const started = Date.now();
@@ -126,11 +130,17 @@ export function toAdkAgents(
           const spent = zeroUsage();
           inFlight = { node: current, runId: nodeRunId, startedAt: nodeStarted, spent };
           const seed = [...configTurns(current.config as never, variables), ...(history ?? [])];
-          const step = await runAgent(agents.get(current.key) as LlmAgent, currentInput, seed, (delta) => {
-            spent.input += delta.input;
-            spent.output += delta.output;
-            spent.total += delta.total;
-          });
+          const step = await runAgent(
+            agents.get(current.key) as LlmAgent,
+            currentInput,
+            seed,
+            (delta) => {
+              spent.input += delta.input;
+              spent.output += delta.output;
+              spent.total += delta.total;
+            },
+            abortSignal,
+          );
           if (ldContext) {
             trackNodeSuccess(current, def.key, nodeRunId, ldContext, Date.now() - nodeStarted, step.usage);
           }
@@ -311,7 +321,7 @@ function visit(
         warnedNativeKeys.add(native.toolName);
         // biome-ignore lint/suspicious/noConsole: no logger abstraction; a missing export must be visible
         console.warn(
-          `[LaunchDarkly] NativeTool "${native.toolName}" has no matching export in @google/adk; the real export name may differ (e.g. google_search → googleSearch).`,
+          `[LaunchDarkly] NativeTool "${native.toolName}" has no matching export in @google/adk; the real export name may differ (e.g. google_search → GOOGLE_SEARCH).`,
         );
       }
       continue;
@@ -348,6 +358,9 @@ function visit(
   }
   const config = (node.config ?? {}) as never;
   const generateContentConfig = buildGenerateContentConfig(node.config?.model?.parameters);
+  const outputSchema = node.config?.outputFormat
+    ? geminiSchema(node.config.outputFormat as Record<string, unknown>)
+    : undefined;
   agents.set(
     node.key,
     new LlmAgent({
@@ -355,6 +368,7 @@ function visit(
       model: resolveModel(config, options, vertex) as string,
       instruction: instructionOf(config, variables),
       tools,
+      ...(outputSchema ? { outputSchema: outputSchema as never } : {}),
       ...(generateContentConfig ? { generateContentConfig: generateContentConfig as never } : {}),
     }),
   );
@@ -377,6 +391,7 @@ async function runAgent(
   userInput: string,
   history: Array<{ role: string; content: unknown }> | undefined,
   onUsage?: (delta: Usage) => void,
+  abortSignal?: AbortSignal,
 ): Promise<{ response: string; usage: Usage }> {
   const runner = new InMemoryRunner({ agent, appName: 'launchdarkly' });
   const session = await runner.sessionService.createSession({
@@ -398,6 +413,7 @@ async function runAgent(
     userId: 'graph',
     sessionId: session.id,
     newMessage: { role: 'user', parts: [{ text: userInput ?? '' }] },
+    ...(abortSignal ? { abortSignal } : {}),
   })) {
     if (event.partial) continue;
     const typed = event as { errorCode?: unknown; errorMessage?: unknown };

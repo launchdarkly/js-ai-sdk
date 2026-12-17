@@ -288,6 +288,7 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
           (u) => {
             spentUsage = u;
           },
+          signal,
         );
         spentUsage = usage;
         if (captureContent) setOutputContentAttributes(root, true, [textMessage('assistant', output)]);
@@ -360,6 +361,7 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
           newMessage: userMessage(userInput),
           // ADK defaults to StreamingMode.NONE, which yields no partial events at all.
           runConfig: { streamingMode: StreamingMode.SSE },
+          ...(signal ? { abortSignal: signal } : {}),
         })) {
           const text = eventText(event);
           if (event.partial) {
@@ -483,6 +485,7 @@ async function collect(
   vertex: Vertex | undefined,
   outputSchema: AiConfigRep['outputFormat'],
   onUsage?: (usage: Usage) => void,
+  signal?: AbortSignal,
 ): Promise<{ output: string; usage: Usage }> {
   const runner = await openRun(
     ldConfig,
@@ -501,6 +504,7 @@ async function collect(
     userId: userId(variables),
     sessionId: runner.sessionId,
     newMessage: userMessage(userInput),
+    ...(signal ? { abortSignal: signal } : {}),
   })) {
     if (event.partial) continue;
     throwOnErrorEvent(event as { errorCode?: unknown; errorMessage?: unknown }, plugin);
@@ -606,7 +610,7 @@ function toolsOf(ldConfig: AiConfigRep, handlers: Record<string, ToolFn> | undef
         warnedNativeKeys.add(native.toolName);
         // biome-ignore lint/suspicious/noConsole: no logger abstraction; a missing export must be visible
         console.warn(
-          `[LaunchDarkly] NativeTool "${native.toolName}" has no matching export in @google/adk; the real export name may differ (e.g. google_search → googleSearch).`,
+          `[LaunchDarkly] NativeTool "${native.toolName}" has no matching export in @google/adk; the real export name may differ (e.g. google_search → GOOGLE_SEARCH).`,
         );
       }
       continue;
@@ -655,7 +659,25 @@ export function geminiSchema(schema: Record<string, unknown>): Record<string, un
   // additionalProperties, …) into responseSchema breaks Gemini's legacy path.
   const result: Record<string, unknown> = {};
 
-  if (schema.type != null) {
+  // JSON Schema allows `type` as an array, e.g. `["string", "null"]` for a nullable string.
+  // Convert to the Gemini `{ type: T, nullable: true }` representation.
+  if (Array.isArray(schema.type)) {
+    const types = (schema.type as unknown[]).map((t) => String(t).toLowerCase());
+    const hasNull = types.includes('null');
+    const nonNull = types.filter((t) => t !== 'null');
+    if (hasNull && nonNull.length === 1) {
+      const raw = nonNull[0];
+      result.type = GEMINI_TYPES[raw] ?? raw.toUpperCase();
+      result.nullable = true;
+    } else if (nonNull.length > 0) {
+      // Multiple non-null types: pick the first (Gemini has no union-of-types).
+      const raw = nonNull[0];
+      result.type = GEMINI_TYPES[raw] ?? raw.toUpperCase();
+      if (hasNull) result.nullable = true;
+    } else {
+      result.type = 'OBJECT';
+    }
+  } else if (schema.type != null) {
     const raw = String(schema.type).toLowerCase();
     result.type = GEMINI_TYPES[raw] ?? raw.toUpperCase();
   } else if (!Array.isArray(schema.anyOf)) {
