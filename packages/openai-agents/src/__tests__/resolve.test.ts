@@ -12,6 +12,8 @@ import {
 import {
   Agent,
   handoff,
+  type Model,
+  type ModelProvider,
   type ModelRequest,
   type ModelResponse,
   Runner,
@@ -617,6 +619,36 @@ describe('judges and shadows', () => {
       expect(names(client).filter((n) => n === '$ld:ai:generation:success')).toHaveLength(1);
     };
 
+    it('holds the shadows until Runner.run returns, even past runTimeoutSeconds', async () => {
+      const order: string[] = [];
+      const shadowed = {
+        ...variation('code'),
+        shadowConfiguration: {
+          shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+          variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+        },
+      };
+      const shadow = handlerFor('ShadowProvider', 'agent', 'shadow', () => order.push('shadow'));
+      await serve(shadowed);
+      const copy = await resolveOpenAIAgent(codeAgent(), { ...ARGS, handlers: [shadow], runTimeoutSeconds: 0.05 });
+      const other = new Agent({ name: 'other', instructions: 'Other.', model: 'gpt-4o' });
+      copy.handoffs = [handoff(other)];
+      script.push(
+        () => call('transfer_to_other', '{}'),
+        async () => {
+          await new Promise((r) => setTimeout(r, 300));
+          order.push('other answered');
+          return text('from other');
+        },
+      );
+      await new Runner().run(copy, 'hi');
+      order.push('returned');
+      const returnedAt = Date.now();
+      while (!order.includes('shadow') && Date.now() - returnedAt < 1000) await new Promise((r) => setTimeout(r, 1));
+      await waitForCodeRunsForTesting();
+      expect(order).toEqual(['other answered', 'returned', 'shadow']);
+    });
+
     it('starts the shadows only once Runner.run has returned, with tracing disabled', async () => {
       expectStartedOnceAfterReturn(await handOffToSlowAgent(new Runner()));
     });
@@ -1033,6 +1065,28 @@ describe('toOpenAIAgents with code agents', () => {
     expect(requests[0].handoffs).toEqual([]);
   });
 
+  it('builds a node with no entry in agents from the graph, as before', async () => {
+    script.push(() => text('graph done'));
+    const result = await toOpenAIAgents(Promise.resolve(graph('code')), {
+      agents: { elsewhere: codeAgent() },
+      linkedVariations: { elsewhere: 'code' },
+    }).invoke('hi');
+    expect(result.response).toBe('graph done');
+    expect(requests[0].systemInstructions).toBe('Graph prompt.');
+    expect(requests[0].tools).toEqual([]);
+  });
+
+  it('runs nothing for a disabled graph, even with code agents set', async () => {
+    const disabled = { ...(graph('code') as object), enabled: false } as never;
+    await expect(
+      toOpenAIAgents(Promise.resolve(disabled), {
+        agents: { root: codeAgent() },
+        linkedVariations: { root: 'code' },
+      }).invoke('hi'),
+    ).rejects.toThrow('is disabled');
+    expect(requests).toEqual([]);
+  });
+
   it('requires a linked variation for each code agent', () => {
     expect(() => toOpenAIAgents(Promise.resolve(graph('code')), { agents: { root: codeAgent() } })).toThrow(TypeError);
   });
@@ -1099,5 +1153,149 @@ describe('ownership of the linked variation (_ldMeta.managedInCode)', () => {
       linkedVariations: { root: 'code' },
     }).invoke('hi');
     expect(requests[0].systemInstructions).toBe('Graph prompt.');
+  });
+});
+
+describe("the Runner's own model provider", () => {
+  const providerAnswering = (answer: string, asked: string[]): ModelProvider => ({
+    getModel: async (name?: string) => {
+      asked.push(name ?? '');
+      return {
+        getResponse: async () => text(answer),
+        getStreamedResponse: async function* () {
+          yield* [];
+        },
+      } as unknown as Model;
+    },
+  });
+
+  it("still serves a code-owned linked agent's string model when the app gives resolve no provider", async () => {
+    await serve(variation('code'));
+    const asked: string[] = [];
+    const appProvider = providerAnswering('from the app provider', asked);
+    const copy = await resolveOpenAIAgent(
+      new Agent({ name: 'code-agent', instructions: CODE_PROMPT, model: 'gpt-4o' }),
+      ARGS,
+    );
+    script.push(() => text('from the default provider'));
+
+    const result = await new Runner({ modelProvider: appProvider }).run(copy, 'hi');
+
+    expect(asked, "the Runner's provider was never asked for the agent's model").toEqual(['gpt-4o']);
+    expect(result.finalOutput).toBe('from the app provider');
+    await waitForCodeRunsForTesting();
+    expect(names(client)).toContain('$ld:ai:generation:success');
+  });
+
+  it("serves another variation's string model through the Runner that runs the copy, each Runner its own", async () => {
+    await serve(variation('candidate'));
+    const askedA: string[] = [];
+    const askedB: string[] = [];
+    const copy = await resolveOpenAIAgent(codeAgent(), ARGS);
+    const a = await new Runner({ modelProvider: providerAnswering('from A', askedA) }).run(copy, 'hi');
+    const b = await new Runner({ modelProvider: providerAnswering('from B', askedB) }).run(copy, 'hi');
+    expect([a.finalOutput, b.finalOutput]).toEqual(['from A', 'from B']);
+    expect(askedA).toEqual(['gpt-4.1']);
+    expect(askedB).toEqual(['gpt-4.1']);
+  });
+
+  it("uses the modelProvider passed to resolve over the Runner's", async () => {
+    await serve(variation('code'));
+    const askedRunner: string[] = [];
+    const askedResolve: string[] = [];
+    const copy = await resolveOpenAIAgent(codeAgent(), {
+      ...ARGS,
+      modelProvider: providerAnswering('from resolve', askedResolve),
+    });
+    const result = await new Runner({ modelProvider: providerAnswering('from the runner', askedRunner) }).run(
+      copy,
+      'hi',
+    );
+    expect(result.finalOutput).toBe('from resolve');
+    expect(askedResolve).toEqual(['gpt-4o']);
+    expect(askedRunner).toEqual([]);
+  });
+});
+
+describe('an empty tools map', () => {
+  it('selects none of the code function tools, as it gives a config() agent none', async () => {
+    const values: Record<string, unknown> = { 'agent-key': variation('candidate', { tools: {} }) };
+    client = makeClient(values);
+    await initClient(client);
+    const copy = await resolveOpenAIAgent(codeAgent(), ARGS);
+    expect(copy.tools).toEqual([]);
+    values['agent-key'] = variation('candidate');
+    const kept = await resolveOpenAIAgent(codeAgent(), ARGS);
+    expect(kept.tools.map((t) => t.name)).toEqual(['lookup']);
+  });
+});
+
+describe('a run the Runner rejects with an abort it reports only as text', () => {
+  it('ends the run as cancelled, from the AbortError name in the Runner report', async () => {
+    await serve(variation('code'));
+    const copy = await resolveOpenAIAgent(codeAgent(), ARGS);
+    const abort = Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+    // A hook of the Runner's own loop, outside any model call the copy's wrapper sees.
+    const callModelInputFilter = () => {
+      throw abort;
+    };
+    await expect(new Runner({ callModelInputFilter }).run(copy, 'hi')).rejects.toThrow();
+    await waitForCodeRunsForTesting();
+    expect(names(client)).toContain('$ld:ai:generation:error');
+    expect(roots()[0].attributes['error.type']).toBe('cancelled');
+  });
+});
+
+describe('a cancelled run with a tool still open', () => {
+  it('ends a tool that stops on the cancellation, and the run, as cancelled, not tool_error', async () => {
+    await serve(variation('code'));
+    const abort = Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+    const stopping = tool({
+      name: 'lookup',
+      description: 'Look up a fact',
+      parameters: z.object({ q: z.string() }),
+      // No error function: the tool's error rejects the run instead of going back to the model.
+      errorFunction: null,
+      execute: async () => {
+        throw abort;
+      },
+    });
+    const copy = await resolveOpenAIAgent(
+      new Agent({ name: 'code-agent', instructions: CODE_PROMPT, model: 'gpt-4o', tools: [stopping] }),
+      ARGS,
+    );
+    script.push(() => call('lookup', '{"q":"x"}'));
+    await expect(run(copy, 'hi')).rejects.toThrow();
+    await waitForCodeRunsForTesting();
+    const toolSpan = spans().find((s) => s.name.startsWith('execute_tool'));
+    expect(toolSpan?.attributes['error.type']).toBe('cancelled');
+    expect(roots()[0].attributes['error.type']).toBe('cancelled');
+  });
+
+  it('ends a tool still running when the run is aborted as cancelled', async () => {
+    await serve(variation('code'));
+    const hanging = tool({
+      name: 'lookup',
+      description: 'Look up a fact',
+      parameters: z.object({ q: z.string() }),
+      execute: () => new Promise<string>(() => {}),
+    });
+    const copy = await resolveOpenAIAgent(
+      new Agent({ name: 'code-agent', instructions: CODE_PROMPT, model: 'gpt-4o', tools: [hanging] }),
+      ARGS,
+    );
+    const controller = new AbortController();
+    script.push(() => call('lookup', '{"q":"x"}'));
+    const running = run(copy, 'hi', { signal: controller.signal });
+    await new Promise((r) => setTimeout(r, 30));
+    controller.abort();
+    await new Promise((r) => setTimeout(r, 5));
+    await waitForCodeRunsForTesting();
+    // The Runner is still waiting on the tool, but the app cancelled the run: it ends now.
+    expect(names(client)).toContain('$ld:ai:generation:error');
+    expect(roots()[0].attributes['error.type']).toBe('cancelled');
+    const toolSpan = spans().find((s) => s.name.startsWith('execute_tool'));
+    expect(toolSpan?.attributes['error.type']).toBe('cancelled');
+    void running.catch(() => {});
   });
 });

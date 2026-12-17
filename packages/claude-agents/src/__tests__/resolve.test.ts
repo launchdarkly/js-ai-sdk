@@ -74,6 +74,21 @@ const serve = async (value: unknown, extra: Record<string, unknown> = {}) => {
 };
 const ARGS = { key: 'agent-key', context: CONTEXT, linkedVariation: 'code' };
 
+const throwingClient = () =>
+  ({
+    variation: () => {
+      throw new Error('boom');
+    },
+    variationDetail: () => {
+      throw new Error('boom');
+    },
+    track: () => {
+      throw new Error('boom');
+    },
+    flush: async () => {},
+    close: async () => {},
+  }) as unknown as LDClientInterface;
+
 let dir: string;
 let transcript: string;
 const line = (entry: Record<string, unknown>) => appendFileSync(transcript, `${JSON.stringify(entry)}\n`);
@@ -199,7 +214,7 @@ describe('resolveClaudeAgentOptions: what each served condition returns', () => 
     // The code left `tools` unset, so Claude Code would offer its default built-ins: `tools` becomes
     // the selected keys, which Claude Code reads as built-in names and ignores otherwise. The code's
     // MCP servers are kept.
-    expect(copy.tools).toEqual(['lookup', 'mcp__tools__lookup']);
+    expect(copy.tools).toEqual(['lookup', 'mcp__tools__lookup', 'Skill']);
   });
 
   it('denies calls to the tools the variation does not select, after the code PreToolUse hooks run', async () => {
@@ -874,6 +889,43 @@ describe('a final response the CLI writes after Stop', () => {
     expect(atFlush).not.toContain('$ld:ai:generation:error');
     expect(events(client).find(([n]) => n === '$ld:ai:tokens:input')?.[2]).toBe(18);
   });
+
+  it("never counts the next run's turns on a run still waiting after Stop", async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await runToStop(copy);
+    writeFinal();
+    // The next prompt arrives before the waiting run reads the transcript again.
+    await fire(copy, 'UserPromptSubmit', { prompt: 'And again.' });
+    line({ type: 'user', timestamp: '2026-01-01T00:00:04.000Z', message: { content: 'And again.' } });
+    assistant(
+      'm3',
+      'claude-haiku-4-5',
+      { input_tokens: 100, output_tokens: 50 },
+      [{ type: 'text', text: 'Again.' }],
+      '2026-01-01T00:00:05.000Z',
+    );
+    await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Again.' });
+    await vi.waitFor(() => expect(names(client).filter((n) => n === '$ld:ai:generation:success')).toHaveLength(2));
+    await waitForCodeRunsForTesting();
+    const inputs = events(client)
+      .filter(([n]) => n === '$ld:ai:tokens:input')
+      .map(([, , v]) => v);
+    // The first run is 10 + 8, its own two responses; the second is 100, its one.
+    expect((inputs as number[]).sort((a, b) => a - b)).toEqual([18, 100]);
+    expect(new Set(events(client).map(([, d]) => d.runId)).size).toBe(2);
+  });
+
+  it('ends the run as a success with the turns it has when shutdown() comes and the final response never arrives', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await runToStop(copy);
+    // Two fallbacks during the wait share it: neither ends the run as unfinished.
+    await Promise.all([shutdown(), shutdown()]);
+    expect(names(client)).toContain('$ld:ai:generation:success');
+    expect(names(client)).not.toContain('$ld:ai:generation:error');
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:input')?.[2]).toBe(10);
+  });
 });
 
 describe('mapVariationOntoOptions', () => {
@@ -925,7 +977,7 @@ describe('mapVariationOntoOptions', () => {
     const servers = { tools: { type: 'stdio' as const, command: 'x' } };
     for (const tools of [undefined, { type: 'preset' as const, preset: 'claude_code' as const }]) {
       const changes = mapVariationOntoOptions({ allowedTools, tools, mcpServers: servers }, selecting, undefined);
-      expect(changes.tools).toEqual(['lookup', 'mcp__tools__lookup', 'Read']);
+      expect(changes.tools).toEqual(['lookup', 'mcp__tools__lookup', 'Read', 'Skill']);
       expect(changes.allowedTools).toEqual(['mcp__tools__lookup', 'Read']);
       expect(changes.disallowedTools).toEqual(['Bash']);
       expect(changes).not.toHaveProperty('mcpServers');
@@ -947,7 +999,7 @@ describe('mapVariationOntoOptions', () => {
       undefined,
     );
     // Every selected default built-in stays.
-    expect(changes.tools).toEqual(['Read', 'WebSearch', 'Task', 'lookup', 'mcp__tools__lookup']);
+    expect(changes.tools).toEqual(['Read', 'WebSearch', 'Task', 'lookup', 'mcp__tools__lookup', 'Skill']);
     expect(changes.disallowedTools).toEqual(['Bash']);
   });
 
@@ -961,7 +1013,7 @@ describe('mapVariationOntoOptions', () => {
         const serverTools = listed ? ['mcp__files__Read'] : [];
         const warn = vi.fn();
         const changes = mapVariationOntoOptions(code, selectingRead, undefined, warn, serverTools);
-        expect(changes.tools).toEqual(['Read']);
+        expect(changes.tools).toEqual(['Read', 'Skill']);
         expect(changes.allowedTools).toEqual([]);
         expect(changes.disallowedTools).toEqual(['mcp__files__Read']);
         expect(warn).toHaveBeenCalledTimes(1);
@@ -973,7 +1025,7 @@ describe('mapVariationOntoOptions', () => {
         const qualified = config({ tools: { mcp__files__Read: { name: 'mcp__files__Read', type: 'function' } } });
         const byQualified = mapVariationOntoOptions(code, qualified, undefined, undefined, serverTools);
         expect(byQualified.allowedTools).toEqual(['mcp__files__Read']);
-        expect(byQualified.tools).toEqual(['mcp__files__Read']);
+        expect(byQualified.tools).toEqual(['mcp__files__Read', 'Skill']);
         expect(unselectedToolCalls(code, qualified, serverTools)?.('mcp__files__Read')).toBe(false);
       }
     });
@@ -995,7 +1047,7 @@ describe('mapVariationOntoOptions', () => {
     it('selects the built-in with no MCP tool of that name, and logs nothing', () => {
       const warn = vi.fn();
       const changes = mapVariationOntoOptions({ allowedTools: ['Read', 'Bash'] }, selectingRead, undefined, warn);
-      expect(changes.tools).toEqual(['Read']);
+      expect(changes.tools).toEqual(['Read', 'Skill']);
       expect(changes.allowedTools).toEqual(['Read']);
       expect(changes.disallowedTools).toEqual(['Bash']);
       expect(warn).not.toHaveBeenCalled();
@@ -1019,7 +1071,7 @@ describe('mapVariationOntoOptions', () => {
       const code = { allowedTools: ['mcp__files__search', 'mcp__files__write', 'Read'] };
       const changes = mapVariationOntoOptions(code, selecting('search'), undefined);
       expect(changes.allowedTools).toEqual(['mcp__files__search']);
-      expect(changes.tools).toEqual(['search', 'mcp__files__search']);
+      expect(changes.tools).toEqual(['search', 'mcp__files__search', 'Skill']);
       expect(changes.disallowedTools).toEqual(['mcp__files__write', 'Read']);
       const denied = unselectedToolCalls(code, selecting('search'));
       expect(denied?.('mcp__files__search')).toBe(false);
@@ -1192,7 +1244,7 @@ describe('mapVariationOntoOptions', () => {
     it('are known for key matching and denied when unselected, though the code never lists them', async () => {
       await serve(variation('candidate', { tools: { search: { name: 'search', type: 'function', parameters: {} } } }));
       const copy = await resolveClaudeAgentOptions({ mcpServers: { files: server('search', 'write') } }, ARGS);
-      expect(copy.tools).toEqual(['search', 'mcp__files__search']);
+      expect(copy.tools).toEqual(['search', 'mcp__files__search', 'Skill']);
       expect(copy.disallowedTools).toEqual(['mcp__files__write']);
       const decisions = async (toolName: string) => {
         const out: unknown[] = [];
@@ -1284,6 +1336,18 @@ describe('mapVariationOntoOptions', () => {
     });
   });
 
+  it('selects none of the code tools for an empty tools map, and keeps them all for no tools', () => {
+    const code: Options = { tools: ['Read', 'Bash'], allowedTools: ['mcp__tools__lookup', 'Read'] };
+    const none = mapVariationOntoOptions(code, config({ tools: {} }), undefined);
+    expect(none.tools).toEqual([]);
+    expect(none.allowedTools).toEqual([]);
+    expect(none.disallowedTools).toEqual(['mcp__tools__lookup', 'Read', 'Bash']);
+    expect(unselectedToolCalls(code, config({ tools: {} }))?.('mcp__tools__lookup')).toBe(true);
+    const all = mapVariationOntoOptions(code, config(), undefined);
+    expect(all).not.toHaveProperty('tools');
+    expect(all).not.toHaveProperty('disallowedTools');
+  });
+
   it('keeps Skill in tools when the code enables skills, whatever the variation selects', () => {
     const selecting = config({ tools: { Read: { name: 'Read', type: 'function' } } });
     for (const code of [
@@ -1292,13 +1356,27 @@ describe('mapVariationOntoOptions', () => {
       { allowedTools: ['Read', 'Skill'] },
       { tools: ['Read', 'Skill'] },
       { skills: 'all' as const, tools: { type: 'preset' as const, preset: 'claude_code' as const } },
+      // With `skills` unset, Claude Code finds skills through the settings it loads and through plugins.
+      {},
+      { settingSources: ['project' as const] },
+      { settingSources: [], plugins: [{ type: 'local' as const, path: './my-plugin' }] },
+      { tools: { type: 'preset' as const, preset: 'claude_code' as const } },
     ]) {
       const changes = mapVariationOntoOptions(code, selecting, undefined);
       expect(changes.tools).toContain('Skill');
       expect(changes.disallowedTools ?? []).not.toContain('Skill');
       expect(unselectedToolCalls(code, selecting)?.('Skill')).toBe(false);
     }
-    expect(mapVariationOntoOptions({}, selecting, undefined).tools).not.toContain('Skill');
+    // Skills are off only when nothing can enable them, or the code turns them off or never offers `Skill`.
+    for (const code of [
+      { settingSources: [] },
+      { settingSources: [], plugins: [] },
+      { skills: [] },
+      { skills: [], plugins: [{ type: 'local' as const, path: './my-plugin' }] },
+      { tools: ['Read', 'Bash'] },
+    ] satisfies Options[]) {
+      expect(mapVariationOntoOptions(code, selecting, undefined).tools).not.toContain('Skill');
+    }
   });
 
   it('adds Skill to an explicit tools list that omits it, leaving allowedTools and skills as the code set them', () => {
@@ -1413,5 +1491,44 @@ describe('ownership of the linked variation (_ldMeta.managedInCode)', () => {
     const options = codeOptions();
     expect(await resolveClaudeAgentOptions(options, ARGS)).toBe(options);
     expect(codeLogs('warn')).toHaveLength(1);
+  });
+
+  it('reads ownership on every evaluation: a flip between two calls takes effect on the next', async () => {
+    const values: Record<string, unknown> = { 'agent-key': linkedWith(true) };
+    client = makeClient(values);
+    await initClient(client);
+    expect((await resolveClaudeAgentOptions(codeOptions(), ARGS)).systemPrompt).toBe(CODE_PROMPT);
+    values['agent-key'] = linkedWith(false);
+    expect((await resolveClaudeAgentOptions(codeOptions(), ARGS)).systemPrompt).toBe('LaunchDarkly content.');
+  });
+
+  it('treats a non-linked variation with managedInCode true as another variation', async () => {
+    const value = variation('candidate');
+    await serve({ ...value, _ldMeta: { ...value._ldMeta, managedInCode: true } });
+    expect((await resolveClaudeAgentOptions(codeOptions(), ARGS)).systemPrompt).toBe('Served prompt for u1.');
+  });
+});
+
+describe('failures of the client or the SDK', () => {
+  it('returns the code options, untracked, for a client whose every method throws', async () => {
+    await initClient(throwingClient());
+    const options = codeOptions();
+    expect(await resolveClaudeAgentOptions(options, ARGS)).toBe(options);
+  });
+
+  it('returns the code options and logs once when the SDK fails while mapping them', async () => {
+    await serve(variation('candidate'));
+    const options = codeOptions();
+    // A getter that throws stands in for any failure while the copy is built.
+    Object.defineProperty(options, 'hooks', {
+      enumerable: true,
+      get() {
+        throw new Error('unreadable');
+      },
+    });
+    expect(await resolveClaudeAgentOptions(options, ARGS)).toBe(options);
+    expect(await resolveClaudeAgentOptions(options, ARGS)).toBe(options);
+    expect(codeLogs('error').filter((c) => String(c[0]).includes('the SDK failed to apply it'))).toHaveLength(1);
+    expect(names(client)).toEqual([]);
   });
 });

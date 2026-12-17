@@ -67,7 +67,9 @@ type Run = ReturnType<Resolution['startRun']>;
  *   condition is logged once.
  *
  * Pass `callbacks` in each run's config. Each root run is tracked as `config().invoke()` tracks
- * one, with the variation's judges and shadows in the background once it succeeds.
+ * one, with the variation's judges and shadows in the background once it succeeds. A root run is a
+ * chain or agent, or a chat model called directly with the callbacks. Its end or error ends the
+ * run exactly, so `runTimeoutSeconds` is accepted and ignored.
  *
  * @example
  * ```ts
@@ -176,6 +178,23 @@ function chainOutput(outputs: unknown): string {
   return typeof outputs === 'string' ? outputs : '';
 }
 
+/**
+ * The input of a chat model called directly: its last user message, and the user and assistant
+ * messages before it. A completion model's prompt is the input.
+ */
+function modelInput(messages: unknown, prompts: unknown): { userInput?: string; history?: Message[] } {
+  if (Array.isArray(messages)) return chainInput({ messages: (messages as unknown[]).flat() });
+  if (Array.isArray(prompts) && typeof prompts.at(-1) === 'string') return { userInput: prompts.at(-1) as string };
+  return {};
+}
+
+/** The text of one LangChain generation: its message's content, or its text. */
+function generationText(generation: unknown): string {
+  const g = generation as { message?: { content?: unknown }; text?: unknown } | undefined;
+  if (g?.message && 'content' in g.message) return langChainContentText(g.message.content);
+  return typeof g?.text === 'string' ? g.text : '';
+}
+
 const RUN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
@@ -190,9 +209,10 @@ function parentRunIdOf(rest: unknown[]): string | undefined {
 /**
  * LangChain callbacks that track each root run: the root chain's start and end bracket the run,
  * each chat model call is a `chat` span with its usage, and each tool call an `execute_tool` span
- * and a `$ld:ai:tool_call`. Runs are keyed on LangChain's root run id, so one result's callbacks
- * can track concurrent runs. Every callback is synchronous, so its work is done before `invoke()`
- * resolves.
+ * and a `$ld:ai:tool_call`. A chat model called directly, with no chain around it, is a root run
+ * too: its start and end bracket the run, with the one `chat` span. Runs are keyed on LangChain's
+ * root run id, so one result's callbacks can track concurrent runs. Every callback is synchronous,
+ * so its work is done before `invoke()` resolves.
  */
 function trackingCallbacks(resolution: Resolution, systemPrompt: string): CallbackHandlerMethods {
   const runs = new Map<string, Run>();
@@ -202,6 +222,8 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
   const toolSpans = new Map<string, { span: Span; settle: (outcome: { result?: unknown; error?: unknown }) => void }>();
   // The root run each open span belongs to, so a run's cleanup ends only its own children.
   const spanRoots = new Map<string, string>();
+  /** The root runs that are a chat model called directly, with no chain around it. */
+  const modelRoots = new Set<string>();
   const config = resolution.config;
   const captureContent = resolution.captureContent;
 
@@ -227,6 +249,7 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
     const run = runs.get(runId);
     if (!run) return undefined;
     runs.delete(runId);
+    modelRoots.delete(runId);
     for (const [id, root] of roots) if (root === runId) roots.delete(id);
     return run;
   };
@@ -243,7 +266,13 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
     runId: string,
     parentRunId: string | undefined,
     metadata: Record<string, unknown> | undefined,
+    prompts?: unknown,
   ) => {
+    // A chat model called directly, with no chain around it, is its own root run.
+    if (parentRunId === undefined && !runs.has(runId) && !roots.has(runId) && config) {
+      modelRoots.add(runId);
+      startRoot(runId, modelInput(messages, prompts));
+    }
     const run = rootOf(runId, parentRunId);
     if (!run || !config || modelSpans.has(runId)) return;
     run.touch();
@@ -259,6 +288,32 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
     spanRoots.set(runId, rootIdOf(runId));
   };
 
+  /** Starts the root run `runId`. Its end or error is reported exactly, so no timeout applies. */
+  const startRoot = (runId: string, input: { userInput?: string; history?: Message[] }) => {
+    const run = resolution.startRun({ ...input, systemInstructions: systemPrompt, endsExactly: true });
+    // Open children end with the run's own `error.type`; a tool still open is `tool_error` unless
+    // the run was cancelled.
+    run.onUnfinished((error, type) => {
+      endRoot(runId);
+      for (const [id, root] of [...spanRoots]) {
+        if (root !== runId) continue;
+        spanRoots.delete(id);
+        const model = modelSpans.get(id);
+        if (model) {
+          modelSpans.delete(id);
+          failSpan(model, error, undefined, type);
+        }
+        const tool = toolSpans.get(id);
+        if (tool) {
+          toolSpans.delete(id);
+          failSpan(tool.span, error, undefined, type === 'cancelled' ? 'cancelled' : 'tool_error');
+        }
+      }
+    });
+    runs.set(runId, run);
+    return run;
+  };
+
   return {
     handleChainStart: guard('chain start', (_chain: unknown, inputs: unknown, runId: string, ...rest: unknown[]) => {
       const parentRunId = parentRunIdOf(rest);
@@ -267,28 +322,7 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
         return;
       }
       if (runs.has(runId)) return;
-      const input = chainInput(inputs);
-      const run = resolution.startRun({ ...input, systemInstructions: systemPrompt });
-      // Open children end with the run's own `error.type`; a tool still open is `tool_error` unless
-      // the run was cancelled.
-      run.onUnfinished((error, type) => {
-        endRoot(runId);
-        for (const [id, root] of [...spanRoots]) {
-          if (root !== runId) continue;
-          spanRoots.delete(id);
-          const model = modelSpans.get(id);
-          if (model) {
-            modelSpans.delete(id);
-            failSpan(model, error, undefined, type);
-          }
-          const tool = toolSpans.get(id);
-          if (tool) {
-            toolSpans.delete(id);
-            failSpan(tool.span, error, undefined, type === 'cancelled' ? 'cancelled' : 'tool_error');
-          }
-        }
-      });
-      runs.set(runId, run);
+      startRoot(runId, chainInput(inputs));
     }) as CallbackHandlerMethods['handleChainStart'],
     handleChainEnd: guard('chain end', (outputs: unknown, runId: string) => {
       endRoot(runId)?.succeed(chainOutput(outputs));
@@ -312,13 +346,13 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
       'llm start',
       (
         llm: unknown,
-        _prompts: unknown,
+        prompts: unknown,
         runId: string,
         parentRunId?: string,
         _extra?: unknown,
         _tags?: unknown,
         metadata?: Record<string, unknown>,
-      ) => startModel(llm, undefined, runId, parentRunId, metadata),
+      ) => startModel(llm, undefined, runId, parentRunId, metadata, prompts),
     ) as CallbackHandlerMethods['handleLLMStart'],
     handleLLMEnd: guard('llm end', (output: unknown, runId: string) => {
       const span = modelSpans.get(runId);
@@ -334,13 +368,17 @@ function trackingCallbacks(resolution: Resolution, systemPrompt: string): Callba
       const turnUsage = extractLLMUsage(output);
       run?.addUsage(langChainSpanUsage(turnUsage) ?? {});
       finishModelSpan(span, config, turnUsage, langChainFinishReasons(output));
+      // A chat model called directly ends its own run.
+      if (modelRoots.has(runId)) endRoot(runId)?.succeed(generationText(generations[0]));
     }) as CallbackHandlerMethods['handleLLMEnd'],
     handleLLMError: guard('llm error', (err: unknown, runId: string) => {
       const span = modelSpans.get(runId);
-      if (!span) return;
-      modelSpans.delete(runId);
-      spanRoots.delete(runId);
-      failSpan(span, err);
+      if (span) {
+        modelSpans.delete(runId);
+        spanRoots.delete(runId);
+        failSpan(span, err);
+      }
+      if (modelRoots.has(runId)) endRoot(runId)?.fail(err);
     }) as CallbackHandlerMethods['handleLLMError'],
     handleToolStart: guard(
       'tool start',

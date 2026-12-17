@@ -1,6 +1,6 @@
 // The real LangChain agent runs here, with a fake chat model, so the callbacks see LangChain's own
 // callback machinery.
-import { AIMessage, HumanMessage } from '@langchain/core/messages';
+import { AIMessage, HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { tool } from '@langchain/core/tools';
 import { FakeChatModel } from '@langchain/core/utils/testing';
 import {
@@ -19,6 +19,19 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { z } from 'zod';
 import { resetCodeDefinedForTesting, waitForCodeRunsForTesting } from '../../../client/src/code-defined.js';
 import { resolveLangChainPrompt } from '../resolve.js';
+
+// Lets a test make building a chat model fail, as any failure of the SDK while it maps the result.
+const { failBuild } = vi.hoisted(() => ({ failBuild: { on: false } }));
+vi.mock('../handler.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../handler.js')>();
+  return {
+    ...actual,
+    resolveBaseModel: (async (...args: Parameters<typeof actual.resolveBaseModel>) => {
+      if (failBuild.on) throw new Error('cannot build');
+      return actual.resolveBaseModel(...args);
+    }) as typeof actual.resolveBaseModel,
+  };
+});
 
 const CONTEXT: LDContext = { kind: 'user', key: 'u1' };
 const BOOKKEEPING = new Set(['$ld:ai:sdk:usage', '$ld:ai:sdk:info']);
@@ -499,5 +512,127 @@ describe('ownership of the linked variation (_ldMeta.managedInCode)', () => {
     const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
     expect(resolved).toMatchObject({ prompt: CODE_PROMPT, source: 'fallback', callbacks: [] });
     expect(codeLogs('warn')).toHaveLength(1);
+  });
+
+  it('reads ownership on every evaluation: a flip between two calls takes effect on the next', async () => {
+    const values: Record<string, unknown> = { 'prompt-key': linkedWith(true) };
+    client = makeClient(values);
+    await initClient(client);
+    const model = new ScriptedModel([]);
+    expect((await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never })).source).toBe('linked');
+    values['prompt-key'] = linkedWith(false);
+    const second = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    expect(second).toMatchObject({ prompt: 'LaunchDarkly content.', source: 'variation', variationKey: 'code' });
+  });
+
+  it('treats a non-linked variation with managedInCode true as another variation', async () => {
+    const value = variation('candidate');
+    await serve({ ...value, _ldMeta: { ...value._ldMeta, managedInCode: true } });
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, ARGS);
+    expect(resolved).toMatchObject({ prompt: 'Served prompt for u1.', source: 'variation' });
+  });
+});
+
+describe('failures of the client or the SDK', () => {
+  it('returns the code values, untracked, for a client whose every method throws', async () => {
+    await initClient({
+      variation: () => {
+        throw new Error('boom');
+      },
+      variationDetail: () => {
+        throw new Error('boom');
+      },
+      track: () => {
+        throw new Error('boom');
+      },
+      flush: async () => {},
+      close: async () => {},
+    } as unknown as LDClientInterface);
+    const model = new ScriptedModel([]);
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, { ...ARGS, model: model as never });
+    expect(resolved).toMatchObject({ prompt: CODE_PROMPT, source: 'fallback', callbacks: [] });
+    expect(resolved.model).toBe(model);
+  });
+
+  it('returns the code values and logs once when the SDK fails while mapping them', async () => {
+    await serve(variation('code'));
+    failBuild.on = true;
+    try {
+      // The linked row with no code model builds one from the variation, which fails here.
+      expect(await resolveLangChainPrompt(CODE_PROMPT, ARGS)).toMatchObject({
+        prompt: CODE_PROMPT,
+        source: 'fallback',
+        callbacks: [],
+      });
+      await resolveLangChainPrompt(CODE_PROMPT, ARGS);
+    } finally {
+      failBuild.on = false;
+    }
+    expect(codeLogs('error').filter((c) => String(c[0]).includes('the SDK failed to apply it'))).toHaveLength(1);
+    expect(names(client)).toEqual([]);
+  });
+});
+
+describe('a chat model called directly, with no chain around it', () => {
+  it('is tracked as a run when the app passes the callbacks to the model itself', async () => {
+    await serve(variation('code'));
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, ARGS);
+    const model = new ScriptedModel([reply('answer')]);
+    await model.invoke([new SystemMessage(resolved.prompt), new HumanMessage('hi')], {
+      callbacks: resolved.callbacks,
+    });
+    await waitForCodeRunsForTesting();
+    expect(names(client), 'a bare chat-model call is not tracked at all').toContain('$ld:ai:generation:success');
+    expect(names(client).filter((n) => n === '$ld:ai:generation:success')).toHaveLength(1);
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:input')?.[2]).toBe(10);
+    const [root] = roots();
+    expect(root.status.code).toBe(1);
+    const chats = spans().filter((s) => s.parentSpanContext?.spanId === root.spanContext().spanId);
+    expect(chats.map((s) => s.name)).toEqual(['chat gpt-4o']);
+  });
+
+  it('ends the run as a failure at once when the model call fails', async () => {
+    await serve(variation('code'));
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, ARGS);
+    const model = new ScriptedModel([new Error('rate limited')]);
+    await expect(model.invoke([new HumanMessage('hi')], { callbacks: resolved.callbacks })).rejects.toThrow(
+      'rate limited',
+    );
+    expect(names(client)).toContain('$ld:ai:generation:error');
+    expect(names(client)).not.toContain('$ld:ai:generation:success');
+    expect(roots()).toHaveLength(1);
+  });
+
+  it('starts no second run for a chat model inside a chain', async () => {
+    await serve(variation('code'));
+    const resolved = await resolveLangChainPrompt(CODE_PROMPT, ARGS);
+    await runAgent(resolved, new ScriptedModel([reply('answer')]));
+    await waitForCodeRunsForTesting();
+    expect(names(client).filter((n) => n === '$ld:ai:generation:success')).toHaveLength(1);
+    expect(roots()).toHaveLength(1);
+  });
+});
+
+describe('a message variation for a string prompt', () => {
+  it('uses its system text, and drops its non-system messages with one warning per variation', async () => {
+    const values: Record<string, unknown> = {
+      'prompt-key': variation('candidate', {
+        instructions: undefined,
+        messages: [
+          { role: 'system', content: 'System for {{ldContext.key}}.' },
+          { role: 'user', content: 'A template turn.' },
+        ],
+      }),
+    };
+    client = makeClient(values);
+    await initClient(client);
+    const dropped = () => codeLogs('warn').filter((c) => String(c[0]).includes('non-system messages'));
+    expect((await resolveLangChainPrompt(CODE_PROMPT, ARGS)).prompt).toBe('System for u1.');
+    await resolveLangChainPrompt(CODE_PROMPT, ARGS);
+    expect(dropped()).toHaveLength(1);
+    const other = values['prompt-key'] as { _ldMeta: Record<string, unknown> };
+    values['prompt-key'] = { ...other, _ldMeta: { ...other._ldMeta, variationKey: 'other' } };
+    await resolveLangChainPrompt(CODE_PROMPT, ARGS);
+    expect(dropped()).toHaveLength(2);
   });
 });

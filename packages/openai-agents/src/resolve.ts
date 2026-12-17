@@ -106,7 +106,10 @@ function copyListeners(from: AnyAgent, to: AnyAgent): void {
  * The model a copy's turns go through, wrapped so each turn is a `chat` span under its run and
  * each failed call reaches its run at once. A string model keeps the settings the Runner applies
  * by default to a model it resolves from a name (the GPT-5 reasoning effort and `verbosity: 'low'`),
- * unless the agent sets its own model settings.
+ * unless the agent sets its own model settings. It is resolved where the Runner would resolve it:
+ * through `modelProvider` when the app passed one to resolve, and otherwise through the model
+ * provider of the `Runner` the turn runs in (the Agents SDK's default for a Runner from another
+ * copy of `@openai/agents`, which gives no such signal). Each provider's lookup is kept.
  */
 function wrapModel(
   copy: AnyAgent,
@@ -119,11 +122,27 @@ function wrapModel(
   // No model: the Runner's own (`RunConfig.model`, or its default) applies, and wrapping would override it.
   if (model === undefined || model === Agent.DEFAULT_MODEL_PLACEHOLDER) return model;
   if (typeof model === 'string') {
-    const provider = modelProvider ?? defaultModelProvider();
-    return new SpanningModel(async () => provider.getModel(model), { model: { name: model } }, parent, captureContent, {
+    const lookups = new WeakMap<ModelProvider, Promise<Model>>();
+    let fallbackProvider: ModelProvider | undefined;
+    const resolveModel = () => {
+      fallbackProvider ??= defaultModelProvider();
+      const provider = modelProvider ?? runnerCalls.getStore()?.modelProvider ?? fallbackProvider;
+      let pending = lookups.get(provider);
+      if (!pending) {
+        pending = Promise.resolve(provider.getModel(model));
+        lookups.set(provider, pending);
+        // A lookup that fails is not kept, so a later turn tries again.
+        pending.catch(() => {
+          if (lookups.get(provider) === pending) lookups.delete(provider);
+        });
+      }
+      return pending;
+    };
+    return new SpanningModel(resolveModel, { model: { name: model } }, parent, captureContent, {
       observer,
       modelName: model,
       implicitSettings: () => (hasExplicitModelSettings(copy) ? undefined : getDefaultModelSettings(model)),
+      resolveEachTurn: true,
     });
   }
   const name = (model as { model?: unknown; name?: unknown }).model ?? (model as { name?: unknown }).name;
@@ -173,9 +192,11 @@ type ToolOutcome = { state: 'pending' } | { state: 'ok' } | { state: 'handled' |
  * when the copy is released, after `runTimeoutSeconds`, on `shutdown()`, or before the process
  * exits.
  *
- * A string model is resolved through `modelProvider`, or the Agents SDK's default model provider
- * when it is not set. Whenever the app gives its `Runner` a `modelProvider`, it must pass the same
- * one here.
+ * A string model is resolved through `modelProvider` when it is set, and otherwise through the
+ * model provider of the `Runner` that runs the copy, as the Runner resolves an agent's model, so a
+ * Runner with its own provider (a proxy, Azure) serves the copy too. A `Runner` from another copy
+ * of `@openai/agents` is not seen, so the Agents SDK's default provider serves it; pass that
+ * Runner's provider here.
  *
  * @example
  * ```ts
@@ -184,10 +205,10 @@ type ToolOutcome = { state: 'pending' } | { state: 'ok' } | { state: 'handled' |
  * ```
  *
  * @example
- * With the app's own model provider, the same one on the `Runner` and here:
+ * With the app's own model provider on its `Runner`, which also serves the copy:
  * ```ts
  * const modelProvider = new OpenAIProvider({ baseURL, apiKey });
- * const agent = await resolveOpenAIAgent(supportAgent, { key: 'support-agent', context, linkedVariation: 'code', modelProvider });
+ * const agent = await resolveOpenAIAgent(supportAgent, { key: 'support-agent', context, linkedVariation: 'code' });
  * const result = await new Runner({ modelProvider }).run(agent, question);
  * ```
  */
@@ -198,8 +219,8 @@ export async function resolveOpenAIAgent<TAgent extends Agent<any, any>>(
     /** Implementations of tools a served variation names and the code agent does not define. */
     toolHandlers?: Record<string, ToolHandlerFn>;
     /**
-     * The model provider that resolves a string model. Defaults to the Agents SDK's default. Must be
-     * the same provider the app gives its `Runner`, whenever it gives it one.
+     * The model provider that resolves a string model. Defaults to the provider of the `Runner` that
+     * runs the copy. Needed only for a `Runner` from another copy of `@openai/agents`.
      */
     modelProvider?: ModelProvider;
   },
@@ -258,6 +279,8 @@ type RunEntry = {
   agentsSpan?: AgentsSpan;
   /** Undoes the hook on `agentsSpan`. */
   unhook?: () => void;
+  /** Stops listening for an abort of the `Runner.run` call. */
+  offAbort?: () => void;
   /** The last failed model call, cleared when a later call (a retry) succeeds. */
   lastModelError?: { error: unknown; cancelled: boolean };
   /** A more specific `error.type` the Runner reported before the run error, such as max turns. */
@@ -291,10 +314,18 @@ function runErrorFromSpan(entry: RunEntry, text: string): { error: unknown; type
   return { error, type: entry.noted ?? (model ? failureErrorType(model.error) : 'Error'), cancelled: false };
 }
 
-type HeldRun = { holdAfterSuccess(): void; releaseAfterSuccess(): void };
+type HeldRun = { holdAfterSuccess(options?: { bounded?: boolean }): void; releaseAfterSuccess(): void };
 
-/** The runs of one `Runner.run` call whose judges and shadows wait for it to return. */
-const runnerCalls = new AsyncLocalStorage<{ held: Set<HeldRun> }>();
+/**
+ * The runs of one `Runner.run` call whose judges and shadows wait for it to return, and the model
+ * provider of its Runner, which resolves a copy's string model.
+ */
+const runnerCalls = new AsyncLocalStorage<{
+  held: Set<HeldRun>;
+  modelProvider?: ModelProvider;
+  /** The call's `signal`, whose abort cancels each run of a copy in the call at once. */
+  signal?: AbortSignal;
+}>();
 let runnerWatched = false;
 let unwrappedRun: ((...args: unknown[]) => Promise<unknown>) | undefined;
 
@@ -322,7 +353,11 @@ function watchRunnerCalls(): void {
   const original = proto.run;
   unwrappedRun = original;
   proto.run = function (this: unknown, ...args: unknown[]) {
-    const scope = { held: new Set<HeldRun>() };
+    const scope = {
+      held: new Set<HeldRun>(),
+      modelProvider: runnerModelProvider(this),
+      signal: callSignal(args[2]),
+    };
     const release = () => {
       for (const run of scope.held) run.releaseAfterSuccess();
       scope.held.clear();
@@ -352,16 +387,41 @@ function watchRunnerCalls(): void {
   };
 }
 
+/** The `signal` of a `Runner.run` call's options, when it has one. */
+function callSignal(options: unknown): AbortSignal | undefined {
+  try {
+    const signal = (options as { signal?: unknown } | undefined)?.signal;
+    return signal && typeof (signal as AbortSignal).addEventListener === 'function'
+      ? (signal as AbortSignal)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The model provider a Runner resolves string models through, read from its public `config`. */
+function runnerModelProvider(runner: unknown): ModelProvider | undefined {
+  try {
+    const provider = (runner as { config?: { modelProvider?: unknown } } | undefined)?.config?.modelProvider;
+    return provider && typeof (provider as ModelProvider).getModel === 'function'
+      ? (provider as ModelProvider)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Holds `run`'s judges and shadows until the `Runner.run` call it runs in returns. A run outside
- * any wrapped call (a Runner from another copy of `@openai/agents`) gives no such signal. Its hold
- * ends, best effort, when the copy gives the call's final output (see `end`), as the Runner
- * returns straight after that, and otherwise, after a handoff away, when `runTimeoutSeconds`
- * passes; `shutdown()` drops them first. Returns whether the run is in a wrapped call.
+ * Holds `run`'s judges and shadows until the `Runner.run` call it runs in settles, however long
+ * that takes. A run outside any wrapped call (a Runner from another copy of `@openai/agents`) gives
+ * no such signal. Its hold ends, best effort, when the copy gives the call's final output (see
+ * `end`), as the Runner returns straight after that, and otherwise, after a handoff away, when
+ * `runTimeoutSeconds` passes. `shutdown()` drops them first. Returns whether the run is in a
+ * wrapped call.
  */
 function holdUntilRunnerReturns(run: HeldRun): boolean {
-  run.holdAfterSuccess();
   const scope = runnerCalls.getStore();
+  run.holdAfterSuccess({ bounded: scope === undefined });
   scope?.held.add(run);
   return scope !== undefined;
 }
@@ -428,6 +488,8 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
     if (runs.get(runContext) === entry) runs.delete(runContext);
     entry.unhook?.();
     entry.unhook = undefined;
+    entry.offAbort?.();
+    entry.offAbort = undefined;
   };
 
   const failRun = (
@@ -568,6 +630,30 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
       runs.set(runContext, entry);
       // The judges and shadows start once Runner.run returns, not at the run's own end.
       entry.inWrappedCall = holdUntilRunnerReturns(run);
+      // An abort of the call cancels the run at once, with every tool still open: the Runner itself
+      // waits for a running tool before it rejects, or never rejects if the tool never returns.
+      const signal = runnerCalls.getStore()?.signal;
+      if (signal) {
+        // A macrotask later, so a tool that returns as the abort lands still ends OK, and only a
+        // tool still running is ended as cancelled.
+        const onAbort = () =>
+          setTimeout(
+            guard('abort', () => {
+              const reason = (signal as { reason?: unknown }).reason;
+              const error =
+                reason instanceof Error
+                  ? reason
+                  : Object.assign(new Error('The run was aborted.'), { name: 'AbortError' });
+              failRun(runContext, entry, error, { cancelled: true });
+            }),
+            0,
+          );
+        if (signal.aborted) onAbort();
+        else {
+          signal.addEventListener('abort', onAbort, { once: true });
+          entry.offAbort = () => signal.removeEventListener('abort', onAbort);
+        }
+      }
       // The Runner makes the copy's agent span current before it fires agent_start.
       const span = currentAgentsSpan() as { spanData?: { type?: unknown; name?: unknown } } | undefined;
       if (span?.spanData?.type === 'agent' && span.spanData.name === copy.name) hookAgentsSpan(runContext, entry, span);
@@ -605,11 +691,15 @@ function attachTracking(copy: AnyAgent, resolution: Resolution, modelProvider: M
       const timedOut = outcome?.state === 'pending';
       const timeoutRaises = timedOut && (t as { timeoutBehavior?: unknown }).timeoutBehavior === 'raise_exception';
       if (outcome?.state === 'thrown' || timeoutRaises) {
-        // The Runner rejects the run with this error (as a ToolCallError or ToolTimeoutError).
+        // The Runner rejects the run with this error (as a ToolCallError or ToolTimeoutError). A
+        // tool that stopped because the run was cancelled is `cancelled`, the tool and the run both.
         const error = outcome?.state === 'thrown' ? outcome.error : new Error(result);
-        failToolSpan(open.span, error);
+        const cancelled = failureErrorType(error) === 'cancelled';
+        if (cancelled) failSpan(open.span, error, undefined, 'cancelled');
+        else failToolSpan(open.span, error);
         open.settle({ error });
-        failRun(runContext, entry, error, { type: timeoutRaises ? 'ToolTimeoutError' : 'ToolCallError' });
+        if (cancelled) failRun(runContext, entry, error, { cancelled: true });
+        else failRun(runContext, entry, error, { type: timeoutRaises ? 'ToolTimeoutError' : 'ToolCallError' });
         return;
       }
       if (outcome?.state === 'handled' || timedOut) {

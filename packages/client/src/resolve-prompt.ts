@@ -212,6 +212,8 @@ async function trackCall<R>(
       history: Array.isArray(history) && history.length ? [...history] : undefined,
       systemInstructions: typeof prompt === 'string' ? prompt : systemPromptText(prompt),
       inputMessages: spanMessages(prompt, input),
+      // `call` settles exactly once, so no timeout can end the run while the provider call runs.
+      endsExactly: true,
     });
     chat = trace.getTracer(TRACER_NAME).startSpan(`chat ${model}`, undefined, run.context);
     chat.setAttribute('gen_ai.operation.name', 'chat');

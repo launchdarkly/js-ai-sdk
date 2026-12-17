@@ -238,6 +238,24 @@ const ownNameWarning = (key: string, qualified: string[]): [string, string] => [
 ];
 
 /**
+ * Whether the code's run may offer skills, so tool selection keeps `Skill`. Skills are on with
+ * `skills: 'all'` or a non-empty list, or with `Skill` in the code's tools. With `skills` unset,
+ * Claude Code finds skills through the filesystem settings it loads (all of them when
+ * `settingSources` is unset) and through `plugins`, which cannot be read before the run, so a
+ * code that loads any of them is treated as having skills, unless it lists its tools without
+ * `Skill`. Only `skills: []`, or no settings and no plugins, leave them off.
+ */
+function codeSkillsMayBeOn(options: Options, codeNames: string[]): boolean {
+  const { skills, settingSources, plugins } = options;
+  if (codeNames.includes('Skill') || skills === 'all') return true;
+  if (Array.isArray(skills)) return skills.length > 0;
+  // A tools list without `Skill` never offered it to the code's own run.
+  if (Array.isArray(options.tools)) return false;
+  const loadsSettings = !Array.isArray(settingSources) || settingSources.length > 0;
+  return loadsSettings || (Array.isArray(plugins) && plugins.length > 0);
+}
+
+/**
  * Matches a variation's tool keys against the code's tools. A key matches a tool by its own name.
  * For a custom tool on one of the code's MCP servers, which Claude names `mcp__<server>__<tool>`,
  * the short `<tool>` key matches it and is translated to the qualified name. When two of the
@@ -289,8 +307,7 @@ function toolSelection(
     }
     for (const name of qualified) if (!listedServers.has(serverOf(name))) keptUnlisted.add(name);
   }
-  const skills = options.skills;
-  const skillsOn = skills === 'all' || (Array.isArray(skills) && skills.length > 0) || codeNames.includes('Skill');
+  const skillsOn = codeSkillsMayBeOn(options, codeNames);
   if (skillsOn) names.add('Skill');
   // A known tool is selected when the selection names it. A tool not known before the run (one
   // on a server whose tool list could not be read) is matched when it is called; see
@@ -489,6 +506,11 @@ function withTrackingHooks(
   denied?: (toolName: string) => boolean,
 ): NonNullable<Options['hooks']> {
   const runs = new Map<string, RunEntry>();
+  /**
+   * Runs past their `Stop` whose final response is still being read, by session. A new prompt on
+   * the session cuts the read at the new run's offset, so its turns are never counted on this run.
+   */
+  const stopping = new Map<string, { cut(offset: number): void }>();
   const captureContent = resolution.captureContent;
   const modelName = () => copy.model ?? resolution.config?.model.name ?? '';
 
@@ -606,6 +628,9 @@ function withTrackingHooks(
               (s) => s.size,
               () => 0,
             );
+            // The last run's final response is in the transcript before this prompt, so a read
+            // still waiting for it ends at this run's offset.
+            stopping.get(input.session_id)?.cut(transcriptOffset);
             const run = resolution.startRun({
               userInput: input.prompt,
               systemInstructions: typeof copy.systemPrompt === 'string' ? copy.systemPrompt : undefined,
@@ -707,28 +732,47 @@ function withTrackingHooks(
             if (!entry) return;
             runs.delete(input.session_id);
             const finalMessage = input.last_assistant_message;
-            const end = (turns: Turn[]) => {
-              emitChatSpans(entry.run, turns, modelName(), captureContent);
-              entry.run.succeed(finalMessage ?? turns.at(-1)?.text ?? '');
+            let latest: Turn[] = [];
+            let finished = false;
+            // Ends the run once, as a success, with the turns read so far.
+            const end = () => {
+              if (finished) return;
+              finished = true;
+              if (stopping.get(input.session_id) === pending) stopping.delete(input.session_id);
+              emitChatSpans(entry.run, latest, modelName(), captureContent);
+              entry.run.succeed(finalMessage ?? latest.at(-1)?.text ?? '');
             };
-            const turns = await readTurns(input.transcript_path, entry.transcriptOffset);
-            if (finalResponseWritten(turns, finalMessage)) {
-              end(turns);
+            // Set by the session's next prompt: the transcript offset this run's entries end at.
+            let endOffset: number | undefined;
+            const pending = {
+              cut(offset: number) {
+                endOffset = offset;
+              },
+            };
+            stopping.set(input.session_id, pending);
+            latest = await readTurns(input.transcript_path, entry.transcriptOffset);
+            if (finalResponseWritten(latest, finalMessage)) {
+              end();
               return;
             }
             // An older CLI writes the final response after this hook returns, so the hook returns
-            // now and the run ends once the response is in the transcript, or after a bounded wait
-            // with the turns it has.
+            // now and the run ends once the response is in the transcript, once the session's next
+            // prompt arrives, or after a bounded wait, with the turns it has. A fallback that fires
+            // during the wait ends it the same way.
             const done = (async () => {
               const deadline = Date.now() + STOP_POLL_MS;
-              let latest = turns;
-              while (!finalResponseWritten(latest, finalMessage) && Date.now() < deadline) {
+              while (!finished && !finalResponseWritten(latest, finalMessage) && Date.now() < deadline) {
+                if (endOffset !== undefined) {
+                  latest = await readTurns(input.transcript_path, entry.transcriptOffset, endOffset);
+                  break;
+                }
                 await new Promise((resolve) => setTimeout(resolve, 50));
-                latest = await readTurns(input.transcript_path, entry.transcriptOffset);
+                const read = await readTurns(input.transcript_path, entry.transcriptOffset, endOffset);
+                if (!finished) latest = read;
               }
-              end(latest);
+              end();
             })();
-            entry.run.ending(done);
+            entry.run.ending(done, end);
             void done.catch(() => {});
           }),
         ],
@@ -821,11 +865,11 @@ type Turn = {
  * by it and usage is read once. Responses the CLI wrote itself (`<synthetic>`) are skipped. The
  * transcript format is the CLI's, not a documented contract: anything unreadable yields no turns.
  */
-export async function readTurns(path: string, offset: number): Promise<Turn[]> {
+export async function readTurns(path: string, offset: number, end?: number): Promise<Turn[]> {
   let text: string;
   try {
     const buffer = await readFile(path);
-    text = buffer.subarray(Math.min(offset, buffer.length)).toString('utf8');
+    text = buffer.subarray(Math.min(offset, buffer.length), end).toString('utf8');
   } catch {
     return [];
   }

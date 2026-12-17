@@ -129,7 +129,7 @@ const result = await agent.invoke({ messages: [new HumanMessage(question)] }, { 
 - **Another variation served:** that variation's prompt, rendered, and a chat model built from its provider, model name and parameters, as the handler builds one (OpenAI, Anthropic, Bedrock or Gemini). Its tools are not applied: you bind your own.
 - **Off, missing or unreachable, or another provider:** your own values, with no callbacks. The condition is logged once.
 
-Each root run the callbacks see is tracked as `config().invoke()` tracks one, with the variation's judges and shadows in the background once it succeeds. A run that throws is tracked as a failure, with the token events for the model calls it completed before it failed.
+Each root run the callbacks see is tracked as `config().invoke()` tracks one, with the variation's judges and shadows in the background once it succeeds. A root run is a chain or agent, or a chat model you call directly with the callbacks (`model.invoke(messages, { callbacks })`). A run that throws is tracked as a failure, with the token events for the model calls it completed before it failed. The root run's end or error ends the run exactly, so `runTimeoutSeconds` is accepted and ignored: a model call that runs longer is never ended early.
 
 ## How It Works
 

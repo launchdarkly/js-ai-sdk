@@ -393,6 +393,11 @@ export type SpanningModelOptions = {
   modelName?: string;
   /** Sums each turn as it completes, so a run that fails or is cancelled later still knows what it spent. */
   runUsage?: RunUsage;
+  /**
+   * Calls the `inner` function on every turn instead of once, for a lookup that depends on the turn,
+   * such as the provider of the Runner the turn runs in. The function caches what it can itself.
+   */
+  resolveEachTurn?: boolean;
 };
 
 const NESTED_SETTINGS = ['reasoning', 'text'] as const;
@@ -465,10 +470,12 @@ export class SpanningModel implements Model {
 
   /**
    * The wrapped model, resolved once: a code agent's model name is resolved on its first turn. A
-   * lookup that fails is not kept, so a later turn tries again.
+   * lookup that fails is not kept, so a later turn tries again. With `resolveEachTurn`, it is
+   * looked up on every turn.
    */
   private resolveInner(): Promise<Model> {
     if (typeof this.inner !== 'function') return Promise.resolve(this.inner);
+    if (this.options.resolveEachTurn) return this.inner();
     if (!this.resolvedInner) {
       const pending = this.inner();
       this.resolvedInner = pending;

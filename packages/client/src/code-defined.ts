@@ -81,9 +81,12 @@ export interface ResolveOptions {
   /** Capture prompt and completion content on spans. Defaults to the process setting (`configure()`). */
   captureContent?: boolean;
   /**
-   * How long a run that reported no end may stay open, in seconds, before it is ended as a failure
-   * (`error.type` `run_unfinished`). Default 600. A run whose failure the SDK observes is ended at
-   * once, so this only bounds a run that stops reporting anything.
+   * How long a run may go without reporting anything, in seconds, before it is ended as a failure
+   * (`error.type` `run_unfinished`). Default 600. It counts from the run's last signal (a model
+   * turn, a tool call or its result), not from its start, so a long run that keeps reporting stays
+   * open. A run whose failure the SDK observes is ended at once, so this only bounds a run that
+   * stops reporting anything. The prompt and LangChain forms accept it and ignore it: their runs
+   * end exactly when the app's call, or the root chain, settles.
    */
   runTimeoutSeconds?: number;
 }
@@ -262,6 +265,13 @@ export type CodeRunStart = {
   inputMessages?: SpanMessage[];
   /** Tool keys the run was offered, for its judges' trajectory. */
   availableTools?: string[];
+  /**
+   * The framework reports every end of this run itself (a call the SDK awaits, a root chain's end
+   * or error), so `runTimeoutSeconds` arms no timer: a long call in flight is never ended as
+   * `run_unfinished`, and its success is never dropped. Release, `shutdown()` and process exit still
+   * end a run that never settles.
+   */
+  endsExactly?: boolean;
 };
 
 /** One run of a code-defined agent: one `runId`, one root span, one set of events. */
@@ -297,19 +307,23 @@ export type CodeRun = {
   succeed(output: unknown, options?: { outputKnown?: boolean }): void;
   /**
    * Holds the run's judges and shadows until {@link releaseAfterSuccess}, for a framework whose run
-   * can end before its runner returns to the app (an OpenAI Agents handoff away from the copy). The
-   * hold is bounded by `runTimeoutSeconds`. Call it before {@link succeed}.
+   * can end before its runner returns to the app (an OpenAI Agents handoff away from the copy). With
+   * `bounded`, for a runner that gives no return signal, the hold also ends after
+   * `runTimeoutSeconds`; otherwise it lasts until the release, `shutdown()` or process exit. Call it
+   * before {@link succeed}.
    */
-  holdAfterSuccess(): void;
+  holdAfterSuccess(options?: { bounded?: boolean }): void;
   /** Lets the held judges and shadows start: the framework's runner is returning to the app. */
   releaseAfterSuccess(): void;
   /**
    * Says the framework has seen the run end and is reading its last signals, such as a response
-   * the CLI writes after its `Stop` hook. A fallback that fires first (`shutdown()`, `beforeExit`)
-   * waits for `done`, for at most {@link UNFINISHED_CLEANUP_MS}, so a run that ended is not reported
-   * unfinished. It ends the run only if `done` did not.
+   * the CLI writes after its `Stop` hook. A fallback that fires first (`shutdown()`, `beforeExit`,
+   * the timeout) waits for `done`, for at most {@link UNFINISHED_CLEANUP_MS}, so a run that ended is
+   * not reported unfinished. If `done` has not ended the run by then, `settle` is called to end it
+   * with what the framework has read so far, and only a run still open after that is ended as
+   * `run_unfinished`. Every fallback that fires during the wait shares it.
    */
-  ending(done: Promise<unknown>): void;
+  ending(done: Promise<unknown>, settle?: () => void): void;
   /**
    * Ends the run as a failure, at once. `error.type` on the root is `type` when given, `cancelled`
    * with `cancelled: true`, and otherwise the error's class name (see `failureErrorType`).
@@ -634,8 +648,9 @@ function startRun(
   const startedAt = Date.now();
   let lastSignalAt = startedAt;
   let ended = false;
-  // Set by holdAfterSuccess: the judges and shadows wait for releaseAfterSuccess.
-  let afterRun: { promise: Promise<void>; release: () => void } | undefined;
+  // Set by holdAfterSuccess: the judges and shadows wait for releaseAfterSuccess, and, when
+  // `bounded`, for at most runTimeoutSeconds.
+  let afterRun: { promise: Promise<void>; release: () => void; bounded: boolean } | undefined;
   let input: { userInput?: string; history?: Message[] } = { userInput: start.userInput, history: start.history };
   const usage: SpanUsage = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
   const recorder = new TrajectoryRecorder();
@@ -674,7 +689,8 @@ function startRun(
   });
 
   // `runTimeoutSeconds` counts from the run's last signal, not its start: a run that keeps
-  // reporting stays open, and only one that stops reporting is ended as `run_unfinished`.
+  // reporting stays open, and only one that stops reporting is ended as `run_unfinished`. A run
+  // whose framework reports its end exactly arms no timer.
   const timeoutMs = (options.runTimeoutSeconds ?? DEFAULT_RUN_TIMEOUT_SECONDS) * 1000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const scheduleTimeout = (delayMs: number) => {
@@ -685,7 +701,7 @@ function startRun(
     }, delayMs);
     (timer as { unref?: () => void }).unref?.();
   };
-  scheduleTimeout(timeoutMs);
+  if (!start.endsExactly) scheduleTimeout(timeoutMs);
 
   const finish = (): boolean => {
     if (ended) return false;
@@ -716,25 +732,31 @@ function startRun(
     });
   };
 
-  // Set by ending(): the framework is ending the run, and the fallback waits for it first.
-  let ending: Promise<unknown> | undefined;
+  // Set by ending(): the framework is ending the run, and the fallback waits for it first. `wait`
+  // is shared, so a second fallback during the wait does not end the run under the first.
+  let ending: { done: Promise<unknown>; settle?: () => void; wait?: Promise<void> } | undefined;
 
   const state: RunState = {
     unfinished() {
       if (ended) return Promise.resolve();
       if (ending) {
-        const done = ending;
-        ending = undefined;
-        let bound: ReturnType<typeof setTimeout> | undefined;
-        return Promise.race([
-          done.catch(() => {}),
-          new Promise((resolve) => {
-            bound = setTimeout(resolve, UNFINISHED_CLEANUP_MS);
-          }),
-        ]).then(() => {
-          clearTimeout(bound);
-          return state.unfinished();
-        });
+        const pending = ending;
+        if (!pending.wait) {
+          let bound: ReturnType<typeof setTimeout> | undefined;
+          pending.wait = Promise.race([
+            pending.done.catch(() => {}),
+            new Promise((resolve) => {
+              bound = setTimeout(resolve, UNFINISHED_CLEANUP_MS);
+            }),
+          ]).then(() => {
+            clearTimeout(bound);
+            // The framework saw the run end but has not finished reading it: it ends the run with
+            // what it has, so a run that ended is not reported unfinished.
+            if (!ended && pending.settle) safely('ending', pending.settle);
+            if (ending === pending) ending = undefined;
+          });
+        }
+        return pending.wait.then(() => state.unfinished());
       }
       if (!finish()) return Promise.resolve();
       const error = new Error('The run reported no end: it failed, or was abandoned.');
@@ -781,14 +803,9 @@ function startRun(
       }
       // runJudges needs a parent handler for its last routing step; the prompt form has none.
       const parentHandler = args.ownHandler ?? handlers[0];
-      if (!parentHandler) {
-        logOnce('debug', `${key}\0judges-no-handlers`, `Skipping the judges of "${key}": pass handlers for them.`);
-        return;
-      }
       const judgeArgs = {
         config: served.config,
         userContext,
-        handler: parentHandler,
         handlers,
         userInput,
         llmResponse: output,
@@ -796,12 +813,21 @@ function startRun(
         trajectory,
       };
       if (options.skipJudges) {
-        for (const task of await buildJudgeTasksInternal(judgeArgs)) {
-          safely('onJudgeTask', () => options.onJudgeTask?.(task));
-        }
+        // The app runs each task later with its own handlers, so none are needed to build it. With
+        // no handlers, the task's handler is never read.
+        const tasks = await buildJudgeTasksInternal({
+          ...judgeArgs,
+          handler: parentHandler as ProviderHandler,
+          handlers: handlers.length > 0 ? handlers : undefined,
+        });
+        for (const task of tasks) safely('onJudgeTask', () => options.onJudgeTask?.(task));
         return;
       }
-      await runJudges({ ...judgeArgs, logJudgeErrors: true });
+      if (!parentHandler) {
+        logOnce('debug', `${key}\0judges-no-handlers`, `Skipping the judges of "${key}": pass handlers for them.`);
+        return;
+      }
+      await runJudges({ ...judgeArgs, handler: parentHandler, logJudgeErrors: true });
     };
     const runShadowsStep = () => {
       if (handlers.length === 0 || userInput === undefined) {
@@ -830,16 +856,20 @@ function startRun(
     const generation = processState.shutdownGeneration;
     hold(
       (async () => {
-        // A framework whose runner goes on after the run's end holds them until the runner returns,
-        // for at most runTimeoutSeconds.
+        // A framework whose runner goes on after the run's end holds them until the runner returns.
+        // Only a runner that gives no return signal is bounded, by runTimeoutSeconds.
         if (afterRun) {
           let bound: ReturnType<typeof setTimeout> | undefined;
           await Promise.race([
             afterRun.promise,
-            new Promise<void>((resolve) => {
-              bound = setTimeout(resolve, timeoutMs);
-              (bound as { unref?: () => void }).unref?.();
-            }),
+            ...(afterRun.bounded
+              ? [
+                  new Promise<void>((resolve) => {
+                    bound = setTimeout(resolve, timeoutMs);
+                    (bound as { unref?: () => void }).unref?.();
+                  }),
+                ]
+              : []),
           ]);
           clearTimeout(bound);
           afterRun.release();
@@ -896,7 +926,7 @@ function startRun(
     onUnfinished(cleanup) {
       cleanups.push(cleanup);
     },
-    holdAfterSuccess() {
+    holdAfterSuccess({ bounded = true } = {}) {
       if (afterRun) return;
       let resolveHold: () => void = () => {};
       const promise = new Promise<void>((resolve) => {
@@ -907,13 +937,13 @@ function startRun(
         resolveHold();
       };
       processState.held.add(release);
-      afterRun = { promise, release };
+      afterRun = { promise, release, bounded };
     },
     releaseAfterSuccess() {
       afterRun?.release();
     },
-    ending(done) {
-      if (!ended) ending = done;
+    ending(done, settle) {
+      if (!ended && !ending) ending = { done, settle };
     },
     succeed(output, { outputKnown = true } = {}) {
       if (!finish()) return;

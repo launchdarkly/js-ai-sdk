@@ -646,6 +646,21 @@ describe('judges on a tracked run', () => {
     expect(tasks[0]).toMatchObject({ configKey: 'judge', actualOutput: 'answer', userInput: 'hi' });
   });
 
+  it('hands judge tasks to onJudgeTask with skipJudges even when the app passes no handlers yet', async () => {
+    // The app supplies handlers later, when it runs each task, so none are needed to build them.
+    const client = makeClient({
+      'prompt-key': variation('code', { judgeConfiguration: { judges: [{ key: 'judge', samplingRate: 1 }] } }),
+      judge: judgeVariation(),
+    });
+    await initClient(client);
+    const tasks: JudgeTask[] = [];
+    const resolved = await resolvePrompt(CODE_PROMPT, { ...ARGS, skipJudges: true, onJudgeTask: (t) => tasks.push(t) });
+    await resolved.track(() => chatResponse(), { input: 'hi' });
+    await waitForCodeRunsForTesting();
+    expect(tasks, 'skipJudges with no handlers dropped the judge task').toHaveLength(1);
+    expect(tasks[0]).toMatchObject({ configKey: 'judge', actualOutput: 'answer', userInput: 'hi' });
+  });
+
   it('starts no held judge or shadow after shutdown(), even when the hold is released later', async () => {
     const order: string[] = [];
     const judge = recordingHandler('OpenAI', 'messages', '{"score": 0.9, "reasoning": "fine"}', () =>
@@ -693,7 +708,8 @@ describe('judges on a tracked run', () => {
         variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
       },
     };
-    await initClient(makeClient({ 'prompt-key': served, judge: judgeVariation() }));
+    const client = makeClient({ 'prompt-key': served, judge: judgeVariation() });
+    await initClient(client);
     const resolved = await resolvePrompt(CODE_PROMPT, { ...ARGS, handlers: [judge, shadow] });
     await resolved.track(() => chatResponse(), { input: 'hi' });
     while (!order.includes('judge')) await new Promise((r) => setTimeout(r, 1));
@@ -701,6 +717,18 @@ describe('judges on a tracked run', () => {
     releaseJudge();
     await new Promise((r) => setTimeout(r, 20));
     expect(order).toEqual(['judge']);
+    // The judge in flight at shutdown() reports nothing to the closed client.
+    expect(names(client).filter((n) => n.startsWith('$ld:ai:judge:'))).toEqual([]);
+  });
+
+  it('ends a track call that rejects with an abort as a cancelled run', async () => {
+    const client = makeClient({ 'prompt-key': variation('code') });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
+    const abort = Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+    await expect(resolved.track(() => Promise.reject(abort), { input: 'hi' })).rejects.toBe(abort);
+    expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+    expect(root().attributes['error.type']).toBe('cancelled');
   });
 
   it('starts no held shadow of another copy of the package after shutdown()', async () => {
@@ -1159,6 +1187,129 @@ describe('the end-of-run fallback', () => {
     }
   });
 
+  it('does not end a run as run_unfinished while its provider call is still in flight', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = makeClient({ 'prompt-key': variation('code') });
+      await initClient(client);
+      const resolved = await resolvePrompt(CODE_PROMPT, ARGS); // runTimeoutSeconds defaults to 600
+      const call = resolved.track(() => new Promise((resolve) => setTimeout(() => resolve(chatResponse()), 700_000)), {
+        input: 'hi',
+      });
+      await vi.advanceTimersByTimeAsync(650_000);
+      expect(names(client), 'a call still running at 650 s was reported as failed').not.toContain(
+        '$ld:ai:generation:error',
+      );
+      await vi.advanceTimersByTimeAsync(60_000);
+      await call;
+      expect(names(client)).toContain('$ld:ai:generation:success');
+      expect(names(client)).not.toContain('$ld:ai:generation:error');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('arms no timeout for a run whose framework reports its end exactly, and still ends it on shutdown()', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, resolution } = await start(1);
+      const run = resolution.startRun({ endsExactly: true });
+      vi.advanceTimersByTime(10_000);
+      expect(names(client)).toEqual([]);
+      run.succeed('late but real');
+      expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:success']);
+      resolution.startRun({ endsExactly: true });
+      await shutdown();
+      expect(names(client).filter((n) => n === '$ld:ai:generation:error')).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shares one wait for an ending run between fallbacks that land during it, and ends it as a success', async () => {
+    const { client, resolution } = await start();
+    const run = resolution.startRun();
+    let finish: () => void = () => {};
+    run.ending(
+      new Promise<void>((resolve) => {
+        finish = () => {
+          run.succeed('done');
+          resolve();
+        };
+      }),
+    );
+    // Two fallbacks while the framework is still reading.
+    const ends = Promise.all([shutdown(), new Promise((r) => setTimeout(r, 5)).then(() => shutdown())]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(names(client)).toEqual([]);
+    finish();
+    await ends;
+    expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:success']);
+  });
+
+  it("ends an ending run with what the framework read when its read outlasts the fallback's wait", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, resolution } = await start();
+      const run = resolution.startRun();
+      const settle = vi.fn(() => {
+        run.addUsage({ input: 5, output: 2 });
+        run.succeed('read so far');
+      });
+      run.ending(new Promise<void>(() => {}), settle);
+      const ended = shutdown();
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(names(client)).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await ended;
+      expect(settle).toHaveBeenCalledTimes(1);
+      expect(names(client)).toEqual([
+        '$ld:ai:duration:total',
+        '$ld:ai:generation:success',
+        '$ld:ai:tokens:total',
+        '$ld:ai:tokens:input',
+        '$ld:ai:tokens:output',
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('holds judges and shadows past runTimeoutSeconds when the hold is unbounded, until it is released', async () => {
+    const order: string[] = [];
+    const shadow = recordingHandler('ShadowProvider', 'messages', 'shadow', () => order.push('shadow'));
+    const served = {
+      ...variation('code'),
+      shadowConfiguration: {
+        shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+        variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+      },
+    };
+    await initClient(makeClient({ 'prompt-key': served }));
+    const resolution = await resolveCodeDefinedInternal({
+      options: { ...ARGS, handlers: [shadow], runTimeoutSeconds: 0.02 },
+      tracerName: 'test',
+      providerName: () => 'openai',
+    });
+    const unbounded = resolution.startRun({ userInput: 'hi' });
+    unbounded.holdAfterSuccess({ bounded: false });
+    unbounded.succeed('answer');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(order).toEqual([]);
+    unbounded.releaseAfterSuccess();
+    await waitForCodeRunsForTesting();
+    while (!order.includes('shadow')) await new Promise((r) => setTimeout(r, 1));
+    expect(order).toEqual(['shadow']);
+
+    // A bounded hold, for a runner with no return signal, ends after runTimeoutSeconds.
+    const bounded = resolution.startRun({ userInput: 'hi' });
+    bounded.holdAfterSuccess();
+    bounded.succeed('answer');
+    await new Promise((r) => setTimeout(r, 60));
+    while (order.length < 2) await new Promise((r) => setTimeout(r, 1));
+    expect(order).toEqual(['shadow', 'shadow']);
+  });
+
   it('ends an open run when the returned copy is released', async () => {
     let finalize: ((held: unknown) => void) | undefined;
     const registered: unknown[] = [];
@@ -1292,6 +1443,46 @@ describe('ownership of the linked variation (_ldMeta.managedInCode)', () => {
     expect(second.source).toBe('variation');
     expect(second.prompt).toBe('LaunchDarkly content for u1.');
     expect(codeLogs('info').filter((c) => String(c[0]).includes('owned by LaunchDarkly'))).toHaveLength(1);
+  });
+
+  it('logs the detached and drift conditions once per variation version, so a new version logs once more', async () => {
+    const values: Record<string, unknown> = { 'prompt-key': linkedWith(false) };
+    await initClient(makeClient(values));
+    const detached = () => codeLogs('info').filter((c) => String(c[0]).includes('owned by LaunchDarkly'));
+    const drift = () => codeLogs('info').filter((c) => String(c[0]).includes('differs from'));
+    await resolvePrompt(CODE_PROMPT, ARGS);
+    await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(detached()).toHaveLength(1);
+    const v4 = linkedWith(false);
+    values['prompt-key'] = { ...v4, _ldMeta: { ...v4._ldMeta, version: 4 } };
+    await resolvePrompt(CODE_PROMPT, ARGS);
+    await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(detached()).toHaveLength(2);
+
+    values['prompt-key'] = variation('code');
+    await resolvePrompt('A newer code prompt.', ARGS);
+    await resolvePrompt('A newer code prompt.', ARGS);
+    expect(drift()).toHaveLength(1);
+    const next = variation('code', {}, { version: 4 });
+    values['prompt-key'] = next;
+    await resolvePrompt('A newer code prompt.', ARGS);
+    await resolvePrompt('A newer code prompt.', ARGS);
+    expect(drift()).toHaveLength(2);
+  });
+
+  it('logs that a variation cannot run once per variation key, so another variation logs once more', async () => {
+    const values: Record<string, unknown> = { 'prompt-key': variation('candidate') };
+    await initClient(makeClient(values));
+    const cannotRun = () => codeLogs('warn').filter((c) => String(c[0]).includes('cannot run on it'));
+    const resolve = () =>
+      resolveCodeDefinedInternal({ options: ARGS, tracerName: 'test', providerName: () => 'openai' });
+    (await resolve()).cannotRun('no such provider');
+    (await resolve()).cannotRun('no such provider');
+    expect(cannotRun()).toHaveLength(1);
+    values['prompt-key'] = variation('other');
+    (await resolve()).cannotRun('no such provider');
+    (await resolve()).cannotRun('no such provider');
+    expect(cannotRun()).toHaveLength(2);
   });
 
   it('treats a non-linked variation with managedInCode true as another variation', async () => {
