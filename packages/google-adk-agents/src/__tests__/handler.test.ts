@@ -327,7 +327,7 @@ describe('run, tools, and telemetry', () => {
     expect(tracked).toEqual(['google_search']);
   });
 
-  it('skips outputSchema when tools are present', async () => {
+  it('keeps outputSchema when local tools are present', async () => {
     const lookup = vi.fn(() => 'ok');
     const schema = { type: 'object', properties: { ok: { type: 'boolean' } } };
     await createGoogleAdkAgentsHandler()(
@@ -339,7 +339,8 @@ describe('run, tools, and telemetry', () => {
       'hello',
       { lookup },
     );
-    expect(created.agents[0]?.config.outputSchema).toBeUndefined();
+    // ADK supports outputSchema with local tools via set_model_response.
+    expect(created.agents[0]?.config.outputSchema).toMatchObject({ type: 'OBJECT', required: ['ok'] });
   });
 
   it('warns when a NativeTool has no matching ADK export', async () => {
