@@ -1072,6 +1072,54 @@ describe('a final response the CLI writes after Stop', () => {
       expect(inputTokens().map(([, v]) => v)).toEqual([18, 100]);
     });
 
+    it('keeps a linked final even when another turn after the prompt has no link', async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      // An unlinked response first, then the earlier run's linked final.
+      line({
+        type: 'assistant',
+        uuid: 'x1',
+        timestamp: '2026-01-01T00:00:02.000Z',
+        message: {
+          id: 'mx',
+          model: 'claude-haiku-4-5',
+          usage: { input_tokens: 1, output_tokens: 1 },
+          content: [{ type: 'text', text: 'Unrelated.' }],
+        },
+      });
+      linkedAssistant('a2', 'r1', 'm2', { input_tokens: 8, output_tokens: 32 }, [{ type: 'text', text: 'Done.' }]);
+      await vi.waitFor(() => expect(successes()).toBe(1));
+      await waitForCodeRunsForTesting();
+      expect(inputTokens().map(([, v]) => v)).toEqual([18]);
+    });
+
+    it('follows the chain through context and compaction entries the CLI adds as user entries', async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      line({
+        type: 'user',
+        uuid: 'meta1',
+        parentUuid: 'r1',
+        isMeta: true,
+        message: { content: 'Context the CLI adds.' },
+      });
+      line({
+        type: 'user',
+        uuid: 'sum1',
+        parentUuid: 'meta1',
+        isCompactSummary: true,
+        message: { content: 'Summary.' },
+      });
+      linkedAssistant('a2', 'sum1', 'm2', { input_tokens: 8, output_tokens: 32 }, [{ type: 'text', text: 'Done.' }]);
+      await vi.waitFor(() => expect(successes()).toBe(1));
+      await waitForCodeRunsForTesting();
+      expect(inputTokens().map(([, v]) => v)).toEqual([18]);
+    });
+
     it('waits for a final response that is only partly written, then counts it whole', async () => {
       await serve(variation('code'));
       const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);

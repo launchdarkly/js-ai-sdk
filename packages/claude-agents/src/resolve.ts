@@ -836,7 +836,9 @@ function withTrackingHooks(
               if (after.length === 0) return { turns: before, complete: false };
               const own = await readEntryLinks(path, entry.transcriptOffset, cut);
               const next = await readEntryLinks(path, cut);
-              const linked = own.size > 0 && after.every((turn) => turn.parentUuid !== undefined);
+              // Unlinked only when nothing after the cut carries a link: one unlinked turn does not
+              // hide a final whose own chain reaches this run.
+              const linked = own.size > 0 && after.some((turn) => turn.parentUuid !== undefined);
               if (!linked) {
                 // biome-ignore lint/suspicious/noConsole: a debug note, so an uncounted final turn can be traced
                 console.debug(
@@ -992,15 +994,23 @@ export async function readEntryLinks(path: string, offset: number, end?: number)
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     try {
-      const entry = JSON.parse(line) as { uuid?: unknown; parentUuid?: unknown; type?: unknown; message?: unknown };
+      const entry = JSON.parse(line) as {
+        uuid?: unknown;
+        parentUuid?: unknown;
+        type?: unknown;
+        message?: unknown;
+        isMeta?: unknown;
+        isCompactSummary?: unknown;
+      };
       if (typeof entry.uuid !== 'string') continue;
       const content = (entry.message as { content?: unknown } | undefined)?.content;
-      // A user entry is a prompt unless it carries tool results back to the model.
+      // A user entry is a prompt unless it carries tool results back to the model, or is context
+      // the CLI adds itself (`isMeta`) or a compaction summary.
       const toolResult =
         Array.isArray(content) && content.some((block) => (block as { type?: unknown }).type === 'tool_result');
       links.set(entry.uuid, {
         ...(typeof entry.parentUuid === 'string' && { parentUuid: entry.parentUuid }),
-        prompt: entry.type === 'user' && !toolResult,
+        prompt: entry.type === 'user' && !toolResult && entry.isMeta !== true && entry.isCompactSummary !== true,
       });
     } catch {
       // An unreadable line has no link.
