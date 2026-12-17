@@ -479,6 +479,27 @@ describe('createVercelAgentsHandler', () => {
     });
   });
 
+  it('sums cache tokens across steps beside the inclusive input', async () => {
+    const step = {
+      usage: {
+        inputTokens: 500,
+        outputTokens: 5,
+        inputTokenDetails: { cacheReadTokens: 400, cacheWriteTokens: 50 },
+      },
+    };
+    aiMocks.generate.mockResolvedValue({ text: 'done', steps: [step, step] });
+    const result = await createVercelAgentsHandler()(baseConfig, 'q');
+    expect(result.usage).toEqual({
+      input_tokens: 100,
+      output_tokens: 10,
+      cache_read_input_tokens: 800,
+      cache_creation_input_tokens: 100,
+      total_tokens: 1010,
+    });
+    expect(spanMocks.root.setAttribute).toHaveBeenCalledWith('gen_ai.usage.cache_read.input_tokens', 800);
+    expect(spanMocks.root.setAttribute).toHaveBeenCalledWith('gen_ai.usage.cache_creation.input_tokens', 100);
+  });
+
   it('normalizes aggregate agent usage', async () => {
     aiMocks.generate.mockResolvedValue({
       text: 'done',

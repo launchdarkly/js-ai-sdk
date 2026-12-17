@@ -34,6 +34,7 @@ import {
   type Tool,
   type ToolDefinitionInput,
   type ToolHandlerFn,
+  toHandlerUsage,
   toolResultString,
 } from '@launchdarkly/ai-server';
 import type {
@@ -750,7 +751,7 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
             Object.keys(runOptions).length ? runOptions : undefined,
           );
           const finalOutput = result.finalOutput ?? '';
-          const { inputTokens, outputTokens } = result.state.usage;
+          const { inputTokens, outputTokens, inputTokensDetails } = result.state.usage;
 
           setOutputContentAttributes(span, captureContent, [
             { role: 'assistant', parts: [{ type: 'text', content: String(finalOutput) }] },
@@ -760,7 +761,15 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
           span.end();
           // When outputFormat is set the Agents SDK returns a parsed object; pass it through directly.
           const output = config.outputFormat ? finalOutput : String(finalOutput);
-          return { output, usage: { input_tokens: inputTokens, output_tokens: outputTokens } };
+          return {
+            output,
+            usage: toHandlerUsage({
+              input: inputTokens,
+              output: outputTokens,
+              cacheRead: sumCachedTokens(inputTokensDetails),
+              cacheCreation: 0,
+            }),
+          };
         } catch (err) {
           toolTelemetry.closeOpenSpans(err);
           // The tokens a failed run already spent are still owed to whoever reads its cost.
@@ -846,7 +855,7 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
           }
         }
 
-        const { inputTokens, outputTokens } = streamedResult.state.usage;
+        const { inputTokens, outputTokens, inputTokensDetails } = streamedResult.state.usage;
         const finalOutput = streamedResult.finalOutput;
         const output =
           typeof finalOutput === 'string'
@@ -865,7 +874,12 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
         yield {
           type: 'done' as const,
           output,
-          usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+          usage: toHandlerUsage({
+            input: inputTokens,
+            output: outputTokens,
+            cacheRead: sumCachedTokens(inputTokensDetails),
+            cacheCreation: 0,
+          }),
         };
       } catch (err) {
         toolTelemetry.closeOpenSpans(err);

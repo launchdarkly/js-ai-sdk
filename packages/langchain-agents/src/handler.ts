@@ -35,6 +35,7 @@ import {
   type Tool,
   type ToolDefinitionInput,
   type ToolHandlerFn,
+  toHandlerUsage,
   toolResultString,
 } from '@launchdarkly/ai-server';
 import { type Context, context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
@@ -530,7 +531,7 @@ export function createLangChainAgentsHandlerInternal(
           finishRootSpan(span, config, runUsage.total);
           span.setStatus({ code: SpanStatusCode.OK });
           span.end();
-          return { output, usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output } };
+          return { output, usage: toHandlerUsage(runUsage.total) };
         } catch (err) {
           spanCallbacks.closeOpenSpans(err);
           // There is no `result` to sum, so the run total comes from the callbacks, which saw every
@@ -623,7 +624,7 @@ export function createLangChainAgentsHandlerInternal(
         yield {
           type: 'done' as const,
           output: fullOutput,
-          usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output },
+          usage: toHandlerUsage(runUsage.total),
         };
       } catch (err) {
         spanCallbacks.closeOpenSpans(err);

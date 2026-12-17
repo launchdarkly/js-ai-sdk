@@ -585,6 +585,28 @@ describe('createVercelMessagesHandler', () => {
     });
   });
 
+  it('returns cache tokens beside the inclusive input', async () => {
+    aiMocks.generateText.mockResolvedValue({
+      text: 'done',
+      usage: {
+        inputTokens: 1000,
+        outputTokens: 7,
+        totalTokens: 1007,
+        inputTokenDetails: { cacheReadTokens: 900, cacheWriteTokens: 88 },
+      },
+    });
+    const result = await createVercelMessagesHandler()(baseConfig, 'q');
+    expect(result.usage).toEqual({
+      input_tokens: 12,
+      output_tokens: 7,
+      cache_read_input_tokens: 900,
+      cache_creation_input_tokens: 88,
+      total_tokens: 1007,
+    });
+    expect(spanMocks.root.setAttribute).toHaveBeenCalledWith('gen_ai.usage.cache_read.input_tokens', 900);
+    expect(spanMocks.root.setAttribute).toHaveBeenCalledWith('gen_ai.usage.cache_creation.input_tokens', 88);
+  });
+
   it('normalizes and accumulates usage across model steps', async () => {
     aiMocks.generateText.mockResolvedValue({
       text: 'done',

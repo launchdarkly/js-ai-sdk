@@ -36,6 +36,7 @@ import {
   type Tool,
   type ToolDefinitionInput,
   type ToolHandlerFn,
+  toHandlerUsage,
   toolResultString,
   validateMaxRetries,
 } from '@launchdarkly/ai-server';
@@ -507,7 +508,7 @@ function createLangChainMessagesHandlerInternal(
             span.end();
             return {
               output: result.parsed as unknown,
-              usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output },
+              usage: toHandlerUsage(runUsage.total),
             };
           }
 
@@ -599,7 +600,7 @@ function createLangChainMessagesHandlerInternal(
           finishRootSpan(span, config, runUsage.total);
           span.setStatus({ code: SpanStatusCode.OK });
           span.end();
-          return { output, usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output } };
+          return { output, usage: toHandlerUsage(runUsage.total) };
         } catch (err) {
           // The turns that completed were billed, and the root is the only span a config-scoped
           // cost query can find them on.
@@ -823,7 +824,7 @@ function createLangChainMessagesHandlerInternal(
         yield {
           type: 'done' as const,
           output: fullOutputStr,
-          usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output },
+          usage: toHandlerUsage(runUsage.total),
         };
       } catch (err) {
         if (openModelSpan) failSpan(openModelSpan, err, endedSpans);
