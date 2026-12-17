@@ -72,7 +72,10 @@ export interface ResolveOptions {
   skipJudges?: boolean;
   /** Receives each sampled judge with `skipJudges`. Must only enqueue it, for `runJudge`. */
   onJudgeTask?: (task: JudgeTask) => void;
-  /** Hand each shadow to `onShadowTask` instead of running it. Requires `onShadowTask`. */
+  /**
+   * Hand each shadow to `onShadowTask` instead of running it. Requires `onShadowTask`, and, for the
+   * prompt form, which has no handler of its own, `handlers` to run the tasks with.
+   */
   skipShadows?: boolean;
   /** Receives each sampled shadow with `skipShadows`. Must only enqueue it, for `runShadow`. */
   onShadowTask?: (task: ShadowTask) => void;
@@ -493,6 +496,11 @@ const outputText = (output: unknown): string =>
 export async function resolveCodeDefinedInternal(args: CodeDefinedArgs): Promise<CodeResolution> {
   const { options } = args;
   assertResolveOptions(options);
+  // A deferred shadow handed to an app with nothing to run it on would never complete. A framework
+  // package's own handler can run it, so only a form with none (the prompt form) needs `handlers`.
+  if (options.skipShadows && !options.handlers?.length && !args.ownHandler) {
+    throw new TypeError('skipShadows requires handlers, which runShadow runs each shadow task with');
+  }
   const { key } = options;
   const captureContent = effectiveCaptureContent(options.captureContent);
   const runs = new Set<RunState>();
@@ -831,8 +839,8 @@ function startRun(
       await runJudges({ ...judgeArgs, handler: parentHandler, logJudgeErrors: true });
     };
     const runShadowsStep = () => {
-      // With skipShadows the app runs each task later with its own handlers, so none are needed
-      // to hand it over; the coverage check uses the handlers it passed, if any.
+      // With skipShadows the app runs each task later with its own handlers, so a shadow is checked
+      // for a covering handler only against the handlers it passed, never the package's own alone.
       const deferred = options.skipShadows === true;
       if ((!deferred && handlers.length === 0) || userInput === undefined) {
         logOnce(
@@ -847,7 +855,7 @@ function startRun(
         key,
         evaluation,
         { userInput, context: userContext, variables: options.variables, history },
-        deferred && handlers.length === 0 ? undefined : handlers,
+        deferred && !options.handlers?.length ? undefined : handlers,
         options.shadowTimeoutSeconds ?? DEFAULT_SHADOW_TIMEOUT_SECONDS,
       );
       for (const task of tasks) {

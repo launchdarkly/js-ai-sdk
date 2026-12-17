@@ -25,6 +25,7 @@ import {
   sdkServerToolNames,
   setStopPollMsForTesting,
   unselectedToolCalls,
+  whenHooksIdleForTesting,
 } from '../resolve.js';
 
 const CONTEXT: LDContext = { kind: 'user', key: 'u1' };
@@ -107,6 +108,8 @@ async function fire(options: Options, event: HookEvent, input: Record<string, un
       );
     }
   }
+  // The hooks return at once and end runs in the background; this waits for that work, not the wait.
+  await whenHooksIdleForTesting();
 }
 
 /** One run: a prompt, one MCP tool call, two model responses (one written as two entries), and Stop. */
@@ -1120,6 +1123,105 @@ describe('a final response the CLI writes after Stop', () => {
       expect(inputTokens().map(([, v]) => v)).toEqual([18]);
     });
 
+    it('never holds a hook while an earlier run waits for a final response that never lands', async () => {
+      setStopPollMsForTesting(undefined);
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      const timed = async (event: HookEvent, input: Record<string, unknown>) => {
+        const started = Date.now();
+        await fire(copy, event, input);
+        return Date.now() - started;
+      };
+      expect(await timed('StopFailure', { error: 'rate_limit' })).toBeLessThan(300);
+      expect(await timed('UserPromptSubmit', { prompt: 'Third.' })).toBeLessThan(300);
+      await shutdown();
+      expect(successes()).toBe(1);
+    }, 10_000);
+
+    it('keeps the cut at the first of two prompts when the final lands after both', async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      linkedAssistant('aA', 'u2', 'mA', { input_tokens: 40, output_tokens: 4 }, [{ type: 'text', text: 'A.' }]);
+      await fire(copy, 'UserPromptSubmit', { prompt: 'Second.' });
+      line({ type: 'user', uuid: 'u3', parentUuid: 'aA', message: { content: 'Second.' } });
+      // The earlier run's final lands only now, after both prompts.
+      linkedAssistant('a2', 'r1', 'm2', { input_tokens: 8, output_tokens: 32 }, [{ type: 'text', text: 'Done.' }]);
+      await vi.waitFor(() => expect(successes()).toBe(1));
+      await vi.waitFor(() => expect(names(client)).toContain('$ld:ai:generation:error'));
+      await waitForCodeRunsForTesting();
+      const byRun = new Map(inputTokens());
+      const [first] = events(client).filter(([n]) => n === '$ld:ai:generation:success');
+      // The first run is 10 + 8; the response of the prompt between is not on it.
+      expect(byRun.get(first[1].runId)).toBe(18);
+      expect([...byRun.values()].sort((a, b) => a - b)).toEqual([18, 40]);
+    });
+
+    it('lets an earlier run read its final before a later run counts, when shutdown() ends both', async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      linkedAssistant('a2', 'r1', 'm2', { input_tokens: 8, output_tokens: 32 }, [{ type: 'text', text: 'Done.' }]);
+      // Before the waiting run polls again, everything is shut down.
+      await shutdown();
+      const [first] = events(client).filter(([n]) => n === '$ld:ai:generation:success');
+      expect(new Map(inputTokens()).get(first[1].runId)).toBe(18);
+      expect(inputTokens()).toHaveLength(1);
+    });
+
+    it('takes nothing after the prompt when only its own entries carry links, and logs it', async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      line({
+        type: 'assistant',
+        timestamp: '2026-01-01T00:00:02.000Z',
+        message: {
+          id: 'm2',
+          model: 'claude-haiku-4-5',
+          usage: { input_tokens: 8, output_tokens: 32 },
+          content: [{ type: 'text', text: 'Done.' }],
+        },
+      });
+      await vi.waitFor(() => expect(successes()).toBe(1), { timeout: 500 });
+      expect(inputTokens().map(([, v]) => v)).toEqual([10]);
+      expect(codeLogs('debug').filter((c) => String(c[0]).includes('no entry links'))).toHaveLength(1);
+    });
+
+    it('follows the chain through a tool result the CLI writes after the prompt, which is not a prompt', async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      line({
+        type: 'user',
+        uuid: 'tr2',
+        parentUuid: 'r1',
+        message: { content: [{ type: 'tool_result', tool_use_id: 't9' }] },
+      });
+      linkedAssistant('a2', 'tr2', 'm2', { input_tokens: 8, output_tokens: 32 }, [{ type: 'text', text: 'Done.' }]);
+      await vi.waitFor(() => expect(successes()).toBe(1));
+      expect(inputTokens().map(([, v]) => v)).toEqual([18]);
+    });
+
+    it('counts a final the next prompt splits, part before it and part after, once', async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      linkedAssistant('a2', 'r1', 'm2', { input_tokens: 8, output_tokens: 32 }, [{ type: 'thinking', thinking: 'hm' }]);
+      await nextPrompt(copy);
+      linkedAssistant('a2b', 'a2', 'm2', { input_tokens: 8, output_tokens: 32 }, [{ type: 'text', text: 'Done.' }]);
+      await vi.waitFor(() => expect(successes()).toBe(1));
+      await waitForCodeRunsForTesting();
+      expect(inputTokens().map(([, v]) => v)).toEqual([18]);
+      expect(spans().filter((s) => s.name.startsWith('chat '))).toHaveLength(2);
+    });
+
     it('waits for a final response that is only partly written, then counts it whole', async () => {
       await serve(variation('code'));
       const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
@@ -1145,7 +1247,9 @@ describe('a final response the CLI writes after Stop', () => {
           linkedAssistant('a2', 'r1', 'm2', { input_tokens: 8, output_tokens: 32 }, [{ type: 'text', text: 'Done.' }]),
         100,
       );
+      // The hook returns at once; the failed run is reported once the earlier run has its final.
       await fire(copy, 'StopFailure', { error: 'rate_limit' });
+      await vi.waitFor(() => expect(names(client)).toContain('$ld:ai:generation:error'));
       await waitForCodeRunsForTesting();
       expect(successes()).toBe(1);
       // The first run has its own final response; the failed run has nothing of it.
@@ -1153,13 +1257,13 @@ describe('a final response the CLI writes after Stop', () => {
       expect(names(client)).toContain('$ld:ai:generation:error');
     });
 
-    it("leaves the next run's answer with it at once, even with the same text", async () => {
+    it("leaves the next run's answer with it, even with the same text", async () => {
       await serve(variation('code'));
       const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
       await linkedRunToStop(copy);
       await nextPrompt(copy, 'Say done.');
       linkedAssistant('a3', 'u2', 'm3', { input_tokens: 100, output_tokens: 50 }, [{ type: 'text', text: 'Done.' }]);
-      await vi.waitFor(() => expect(successes()).toBe(1), { timeout: 300 });
+      await vi.waitFor(() => expect(successes()).toBe(1), { timeout: 3000 });
       await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
       await vi.waitFor(() => expect(successes()).toBe(2));
       await waitForCodeRunsForTesting();
@@ -1190,6 +1294,17 @@ describe('a final response the CLI writes after Stop', () => {
     writeFinal();
     await vi.waitFor(() => expect(names(client)).toContain('$ld:ai:generation:success'));
     expect(events(client).find(([n]) => n === '$ld:ai:tokens:input')?.[2]).toBe(18);
+  }, 10_000);
+
+  it('ends a final response that never comes after 5 seconds by default, and not before', async () => {
+    setStopPollMsForTesting(undefined);
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await runToStop(copy);
+    await new Promise((r) => setTimeout(r, 4500));
+    expect(names(client)).not.toContain('$ld:ai:generation:success');
+    await new Promise((r) => setTimeout(r, 1000));
+    expect(names(client)).toContain('$ld:ai:generation:success');
   }, 10_000);
 
   it('ends with the turns it read, and logs at debug, when the final response never comes', async () => {

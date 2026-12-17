@@ -1299,3 +1299,26 @@ describe('a cancelled run with a tool still open', () => {
     void running.catch(() => {});
   });
 });
+
+describe('deferred shadows with no app handlers', () => {
+  it("hands a shadow the package's own handler cannot run to onShadowTask, for the app to run later", async () => {
+    await serve({
+      ...variation('code'),
+      shadowConfiguration: {
+        shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+        variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+      },
+    });
+    const tasks: ShadowTask[] = [];
+    const copy = await resolveOpenAIAgent(codeAgent(), {
+      ...ARGS,
+      skipShadows: true,
+      onShadowTask: (t) => tasks.push(t),
+    });
+    script.push(() => text('answer'));
+    await run(copy, 'hi');
+    await waitForCodeRunsForTesting();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(tasks.map((t) => t.shadowRequestId)).toEqual(['s1']);
+  });
+});

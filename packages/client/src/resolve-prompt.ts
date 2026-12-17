@@ -112,8 +112,8 @@ export type ResolvedPrompt<P extends string | Message[] = string | Message[]> = 
  * its model, provider and parameters. When the config is off, missing or unreachable, the code's
  * own values are returned, untracked, and the condition is logged once.
  *
- * Rejects only for invalid arguments: an empty `linkedVariation`, or `skipJudges` / `skipShadows`
- * without their callback.
+ * Rejects only for invalid arguments: an empty `linkedVariation`, `skipJudges` / `skipShadows`
+ * without their callback, or `skipShadows` without `handlers` to run the shadow tasks with.
  *
  * @example
  * ```ts

@@ -661,8 +661,18 @@ describe('judges on a tracked run', () => {
     expect(tasks[0]).toMatchObject({ configKey: 'judge', actualOutput: 'answer', userInput: 'hi' });
   });
 
-  it('hands shadow tasks to onShadowTask with skipShadows even when the app passes no handlers yet', async () => {
-    // The app supplies handlers later, when it runs each task, so none are needed to build them.
+  it('rejects skipShadows with no handlers to run the shadow tasks on', async () => {
+    await initClient(makeClient({ 'prompt-key': variation('code') }));
+    await expect(resolvePrompt(CODE_PROMPT, { ...ARGS, skipShadows: true, onShadowTask: () => {} })).rejects.toThrow(
+      'skipShadows requires handlers',
+    );
+    // Deferred judges are unchanged: they need no handlers.
+    await expect(
+      resolvePrompt(CODE_PROMPT, { ...ARGS, skipJudges: true, onJudgeTask: () => {} }),
+    ).resolves.toBeDefined();
+  });
+
+  it('hands every sampled shadow to onShadowTask with skipShadows, checked only against the app handlers', async () => {
     const client = makeClient({
       'prompt-key': {
         ...variation('code'),
@@ -676,19 +686,14 @@ describe('judges on a tracked run', () => {
     const tasks: ShadowTask[] = [];
     const resolved = await resolvePrompt(CODE_PROMPT, {
       ...ARGS,
+      handlers: [recordingHandler('ShadowProvider', 'messages', 'shadow')],
       skipShadows: true,
       onShadowTask: (t) => tasks.push(t),
     });
     await resolved.track(() => chatResponse(), { input: 'hi' });
     await waitForCodeRunsForTesting();
-    expect(tasks, 'skipShadows with no handlers dropped the shadow task').toHaveLength(1);
+    expect(tasks).toHaveLength(1);
     expect(tasks[0]).toMatchObject({ configKey: 'prompt-key', shadowRequestId: 's1', userInput: 'hi' });
-
-    // Without an input there is nothing to shadow, deferred or not.
-    tasks.length = 0;
-    await resolved.track(() => chatResponse());
-    await waitForCodeRunsForTesting();
-    expect(tasks).toEqual([]);
   });
 
   it('starts no held judge or shadow after shutdown(), even when the hold is released later', async () => {

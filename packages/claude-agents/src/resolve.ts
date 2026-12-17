@@ -427,6 +427,38 @@ const MAX_TURNS_SETTLE_MS = 250;
 const DEFAULT_STOP_POLL_MS = 5000;
 let STOP_POLL_MS = DEFAULT_STOP_POLL_MS;
 
+/** How many background run ends are working (reading or counting), not sleeping or waiting. */
+let backgroundBusy = 0;
+
+/** Runs `work` as background work, counted as busy, so a test can wait for it to settle. */
+function background(work: () => Promise<void>): Promise<void> {
+  backgroundBusy++;
+  return work().finally(() => {
+    backgroundBusy--;
+  });
+}
+
+/** Awaits `waiting` as idle time: a background end that sleeps or waits on another is not busy. */
+async function idle<T>(waiting: Promise<T>): Promise<T> {
+  backgroundBusy--;
+  try {
+    return await waiting;
+  } finally {
+    backgroundBusy++;
+  }
+}
+
+/**
+ * @internal For tests: resolves once every background run end has ended or is sleeping in its wait
+ * after `Stop`, so a test sees what a hook's end has reported without waiting out the wait.
+ */
+export async function whenHooksIdleForTesting(): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  do {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  } while (backgroundBusy > 0 && Date.now() < deadline);
+}
+
 /** @internal For tests: shortens the wait after `Stop`. `undefined` restores the default. */
 export function setStopPollMsForTesting(ms: number | undefined): void {
   STOP_POLL_MS = ms ?? DEFAULT_STOP_POLL_MS;
@@ -532,11 +564,22 @@ function withTrackingHooks(
    * prompt cuts each read at the new run's offset, so the new run's turns are never counted on it,
    * and `settle` makes it take its own final response and end, before the new run counts any turn.
    */
-  type Stopping = { cut(offset: number): void; settle(): Promise<void> };
+  type Stopping = {
+    cut(offset: number): void;
+    /** Resolves once the run has ended, with its final response or after its bounded wait. */
+    settle(): Promise<void>;
+    /** Reads the transcript once more and ends the run now, for a fallback that is ending everything. */
+    finishNow(): Promise<void>;
+  };
   const stopping = new Map<string, Set<Stopping>>();
-  /** Ends every earlier run of the session still waiting after `Stop`, so it takes its final first. */
-  const settleEarlier = async (sessionId: string, own?: Stopping) => {
-    const waiting = [...(stopping.get(sessionId) ?? [])].filter((pending) => pending !== own);
+  /**
+   * The runs of the session waiting after `Stop` when this is called, other than `own`. Taken when
+   * the hook fires, before any await, so a run only ever waits for runs that stopped before it.
+   */
+  const earlierOf = (sessionId: string, own?: Stopping): Stopping[] =>
+    [...(stopping.get(sessionId) ?? [])].filter((pending) => pending !== own);
+  /** Waits until each of `waiting` has taken its own final response and ended. */
+  const settleEarlier = async (waiting: Stopping[]) => {
     if (waiting.length === 0) return;
     // Each ends within its own bounded wait; the bound here only guards a hook that failed midway.
     let bound: ReturnType<typeof setTimeout> | undefined;
@@ -565,23 +608,50 @@ function withTrackingHooks(
   const modelName = () => copy.model ?? resolution.config?.model.name ?? '';
 
   /**
+   * Ends `entry`'s run in the background, never in the hook that saw its end: the hook returns at
+   * once, so the CLI is never held. The run's turns are read up to `end` (the next run's offset, when
+   * there is one), and counted after any earlier run of the session still waiting after `Stop` has
+   * taken its own final response. A fallback during the wait (`shutdown()`) ends it with the turns
+   * read so far.
+   */
+  const finishLater = (sessionId: string, entry: RunEntry, finish: () => void, end?: number) => {
+    const earlier = earlierOf(sessionId);
+    let latest: Turn[] = [];
+    let finished = false;
+    const finalize = () => {
+      if (finished) return;
+      finished = true;
+      countTurns(sessionId, entry.run, latest);
+      finish();
+    };
+    const done = background(async () => {
+      latest = await readTurns(entry.transcriptPath, entry.transcriptOffset, end);
+      await idle(settleEarlier(earlier));
+      if (finished) return;
+      const read = await readTurns(entry.transcriptPath, entry.transcriptOffset, end);
+      if (!finished) latest = read;
+      finalize();
+    });
+    entry.run.ending(done, finalize);
+    void done.catch(() => finalize());
+  };
+
+  /**
    * Ends a run that will get no end hook, with the turns it has in the transcript. Claude Code fires
    * no Stop or StopFailure when a run hits `maxTurns`, is interrupted or aborted, or fails during
-   * execution, so these are reported from what the SDK can observe instead.
+   * execution, so these are reported from what the SDK can observe instead. Its tool spans end at
+   * once; its usage is counted in the background (see `finishLater`).
    */
-  const failRun = async (sessionId: string, entry: RunEntry, error: Error, type: string) => {
+  const failRun = (sessionId: string, entry: RunEntry, error: Error, type: string, end?: number) => {
     if (runs.get(sessionId) !== entry) return;
     runs.delete(sessionId);
-    await settleEarlier(sessionId);
-    const turns = await readTurns(entry.transcriptPath, entry.transcriptOffset);
-    countTurns(sessionId, entry.run, turns);
     const cancelled = type === 'cancelled';
     for (const { span, settle } of entry.toolSpans.values()) {
       failSpan(span, error, undefined, cancelled ? 'cancelled' : 'tool_error');
       settle({ error });
     }
     entry.toolSpans.clear();
-    entry.run.fail(error, { type, cancelled });
+    finishLater(sessionId, entry, () => entry.run.fail(error, { type, cancelled }), end);
   };
 
   // An abort through the app's own controller ends every open run of these options at once.
@@ -589,7 +659,7 @@ function withTrackingHooks(
   if (signal && typeof signal.addEventListener === 'function') {
     const onAbort = () => {
       for (const [sessionId, entry] of [...runs]) {
-        void failRun(sessionId, entry, new Error('The query was aborted.'), 'cancelled').catch(() => {});
+        failRun(sessionId, entry, new Error('The query was aborted.'), 'cancelled');
       }
     };
     if (signal.aborted) onAbort();
@@ -628,12 +698,7 @@ function withTrackingHooks(
         metKey = key;
       } else if (Date.now() - metSince >= MAX_TURNS_SETTLE_MS) {
         if (runs.get(sessionId) !== entry || entry.toolSpans.size > 0) return;
-        await failRun(
-          sessionId,
-          entry,
-          new Error(`Reached the maximum number of turns (${maxTurns}).`),
-          'error_max_turns',
-        );
+        failRun(sessionId, entry, new Error(`Reached the maximum number of turns (${maxTurns}).`), 'error_max_turns');
         return;
       }
       if (Date.now() >= deadline + (met ? MAX_TURNS_SETTLE_MS : 0)) return;
@@ -659,6 +724,10 @@ function withTrackingHooks(
         hooks: [
           guarded('UserPromptSubmit', async (input) => {
             if (input.hook_event_name !== 'UserPromptSubmit') return;
+            const transcriptOffset = await stat(input.transcript_path).then(
+              (s) => s.size,
+              () => 0,
+            );
             const previous = runs.get(input.session_id);
             if (previous) {
               // A new prompt on a session whose last run never reported an end: that run is over.
@@ -668,17 +737,15 @@ function withTrackingHooks(
                 .subarray(previous.transcriptOffset)
                 .toString('utf8')
                 .includes(INTERRUPT_MARKER);
-              await failRun(
+              // Its turns end where this run's begin.
+              failRun(
                 input.session_id,
                 previous,
                 new Error(interrupted ? 'The run was interrupted.' : 'The run ended with no Stop or StopFailure.'),
                 interrupted ? 'cancelled' : 'run_unfinished',
+                transcriptOffset,
               );
             }
-            const transcriptOffset = await stat(input.transcript_path).then(
-              (s) => s.size,
-              () => 0,
-            );
             // A run still waiting after Stop ends its read at this run's offset, except for its own
             // final response if the CLI writes that after this prompt.
             for (const pending of stopping.get(input.session_id) ?? []) pending.cut(transcriptOffset);
@@ -704,7 +771,11 @@ function withTrackingHooks(
                 settle({ error });
               }
               entry.toolSpans.clear();
-              await settleEarlier(input.session_id);
+              // Everything is ending: an earlier run still waiting after Stop reads once more and
+              // ends now, taking its own final response before this run counts.
+              await Promise.allSettled(
+                [...(stopping.get(input.session_id) ?? [])].map((pending) => pending.finishNow()),
+              );
               const turns = await readTurns(entry.transcriptPath, entry.transcriptOffset);
               countTurns(input.session_id, entry.run, turns);
             });
@@ -798,8 +869,13 @@ function withTrackingHooks(
               cut(offset) {
                 cutAt ??= offset;
               },
-              // Resolves once this run has ended: with its final response, or after its bounded wait.
               settle: () => ended,
+              async finishNow() {
+                if (finished) return;
+                const read = await readOwn();
+                if (!finished) latest = read.turns;
+                end();
+              },
             };
             // Ends the run once, as a success, with the turns read so far. Removes only its own entry.
             const end = () => {
@@ -829,10 +905,22 @@ function withTrackingHooks(
                 return { turns, complete: finalResponseWritten(turns, finalMessage) };
               }
               const before = await readTurns(path, entry.transcriptOffset, cut);
+              const later = await readTurns(path, cut);
+              // A response the cut splits (the CLI writes one line per content block) is one turn:
+              // the lines past the cut join the turn they belong to.
+              const byId = new Map(before.map((turn) => [turn.id, turn]));
+              const after: Turn[] = [];
+              for (const turn of later) {
+                const split = byId.get(turn.id);
+                if (!split) after.push(turn);
+                else {
+                  split.content.push(...turn.content);
+                  split.text += turn.text;
+                }
+              }
               if (finalMessage === undefined || finalResponseWritten(before, finalMessage)) {
                 return { turns: before, complete: true };
               }
-              const after = await readTurns(path, cut);
               if (after.length === 0) return { turns: before, complete: false };
               const own = await readEntryLinks(path, entry.transcriptOffset, cut);
               const next = await readEntryLinks(path, cut);
@@ -848,27 +936,24 @@ function withTrackingHooks(
               }
               const final = after.find((turn) => linksTo(turn.parentUuid, own, next));
               if (final) return { turns: [...before, final], complete: finalResponseWritten([final], finalMessage) };
-              // The next run has answered and this run's final is not among the responses: it will not come.
-              return { turns: before, complete: true };
+              // Not written yet, or not at all: the bounded wait decides.
+              return { turns: before, complete: false };
             };
+            const earlier = earlierOf(sessionId);
             const waiting = stopping.get(sessionId) ?? new Set<Stopping>();
             waiting.add(pending);
             stopping.set(sessionId, waiting);
-            // An earlier run still waiting takes its own final response before this run counts any turn.
-            await settleEarlier(sessionId, pending);
-            const first = await readOwn();
-            latest = first.turns;
-            if (first.complete) {
-              end();
-              return;
-            }
-            // An older CLI writes the final response after this hook returns, so the hook returns
-            // now and the run ends once the response is in the transcript, or after a bounded wait,
-            // with the turns it has. A fallback that fires during the wait ends it the same way.
-            const done = (async () => {
+            // The hook returns at once, so the CLI is never held: the run ends in the background,
+            // once its final response is in the transcript, or after a bounded wait, with the turns
+            // it has. An older CLI writes the final response after this hook returns. An earlier run
+            // still waiting takes its own final response before this run counts any turn. A fallback
+            // that fires during the wait ends it the same way.
+            const done = background(async () => {
               const deadline = Date.now() + STOP_POLL_MS;
-              while (!finished && Date.now() < deadline) {
-                await new Promise((resolve) => setTimeout(resolve, 50));
+              latest = (await readOwn()).turns;
+              await idle(settleEarlier(earlier));
+              for (let first = true; !finished && Date.now() < deadline; first = false) {
+                if (!first) await idle(new Promise((resolve) => setTimeout(resolve, 50)));
                 if (finished) break;
                 const read = await readOwn();
                 if (finished) break;
@@ -885,7 +970,7 @@ function withTrackingHooks(
                 );
               }
               end();
-            })();
+            });
             entry.run.ending(done, end);
             void done.catch(() => {});
           }),
@@ -900,16 +985,15 @@ function withTrackingHooks(
             const entry = runs.get(input.session_id);
             if (!entry) return;
             runs.delete(input.session_id);
-            await settleEarlier(input.session_id);
-            const turns = await readTurns(input.transcript_path, entry.transcriptOffset);
-            countTurns(input.session_id, entry.run, turns);
             for (const { span } of entry.toolSpans.values()) {
               failSpan(span, new Error(String(input.error)), undefined, 'tool_error');
             }
             // `error` is Claude Code's API error category (`rate_limit`, `authentication_failed`, ...).
-            entry.run.fail(
-              new Error(input.error_details ? `${input.error}: ${input.error_details}` : String(input.error)),
-              { type: String(input.error || 'unknown') },
+            const error = new Error(
+              input.error_details ? `${input.error}: ${input.error_details}` : String(input.error),
+            );
+            finishLater(input.session_id, entry, () =>
+              entry.run.fail(error, { type: String(input.error || 'unknown') }),
             );
           }),
         ],
