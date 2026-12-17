@@ -23,6 +23,7 @@ import {
   readTurns,
   resolveClaudeAgentOptions,
   sdkServerToolNames,
+  setStopPollMsForTesting,
   unselectedToolCalls,
 } from '../resolve.js';
 
@@ -171,11 +172,14 @@ beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'ld-claude-resolve-'));
   transcript = join(dir, 'session.jsonl');
   writeFileSync(transcript, '');
+  // A shorter wait after Stop keeps the suite fast; the 5-second default has its own test.
+  setStopPollMsForTesting(1500);
 });
 
 afterEach(async () => {
   vi.restoreAllMocks();
   await shutdown();
+  setStopPollMsForTesting(undefined);
 });
 
 const userHook = vi.fn(async () => ({ continue: true }));
@@ -1171,6 +1175,80 @@ describe('a final response the CLI writes after Stop', () => {
       await waitForCodeRunsForTesting();
       expect(inputTokens().map(([, v]) => v)).toEqual([10, 100]);
     });
+  });
+
+  it('waits up to 5 seconds after Stop by default, so a final response at 1.7 s is counted', async () => {
+    setStopPollMsForTesting(undefined);
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await runToStop(copy);
+    await new Promise((r) => setTimeout(r, 1700));
+    expect(names(client)).not.toContain('$ld:ai:generation:success');
+    writeFinal();
+    await vi.waitFor(() => expect(names(client)).toContain('$ld:ai:generation:success'));
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:input')?.[2]).toBe(18);
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:output')?.[2]).toBe(164);
+  }, 10_000);
+
+  it('ends with the turns it read, and logs at debug, when the final response never comes', async () => {
+    setStopPollMsForTesting(200);
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await runToStop(copy);
+    await vi.waitFor(() => expect(names(client)).toContain('$ld:ai:generation:success'));
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:input')?.[2]).toBe(10);
+    expect(codeLogs('debug').filter((c) => String(c[0]).includes('did not reach the transcript'))).toHaveLength(1);
+  });
+
+  it('ends the run as a success with its final turn when two shutdown() calls come during the wait', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await runToStop(copy);
+    setTimeout(writeFinal, 30);
+    await Promise.all([shutdown(), shutdown()]);
+    expect(names(client)).not.toContain('$ld:ai:generation:error');
+    expect(names(client).filter((n) => n === '$ld:ai:generation:success')).toHaveLength(1);
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:input')?.[2]).toBe(18);
+  });
+
+  it('keeps the next run out of a run whose final lands 10 ms before the next run writes', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await runToStop(copy);
+    writeFinal();
+    await new Promise((r) => setTimeout(r, 10));
+    await fire(copy, 'UserPromptSubmit', { prompt: 'Next.' });
+    assistant(
+      'm3',
+      'claude-haiku-4-5',
+      { input_tokens: 100, output_tokens: 50 },
+      [{ type: 'text', text: 'Next.' }],
+      '2026-01-01T00:00:05.000Z',
+    );
+    await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Next.' });
+    await vi.waitFor(() => expect(successes()).toBe(2));
+    await waitForCodeRunsForTesting();
+    expect(inputTokens().map(([, v]) => v)).toEqual([18, 100]);
+  });
+
+  it('keeps waiting when the last turn is written but its text differs from the reported final message', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await fire(copy, 'UserPromptSubmit', { prompt: 'Say done.' });
+    assistant(
+      'm1',
+      'claude-haiku-4-5',
+      { input_tokens: 10, output_tokens: 2 },
+      [{ type: 'text', text: 'Thinking it over.' }],
+      '2026-01-01T00:00:01.000Z',
+    );
+    await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+    await new Promise((r) => setTimeout(r, 120));
+    // A text turn is there, but not the one Stop reported: the run waits for it.
+    expect(names(client)).not.toContain('$ld:ai:generation:success');
+    writeFinal();
+    await vi.waitFor(() => expect(names(client)).toContain('$ld:ai:generation:success'));
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:input')?.[2]).toBe(18);
   });
 
   it('ends the run as a success with the turns it has when shutdown() comes and the final response never arrives', async () => {

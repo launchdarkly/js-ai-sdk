@@ -419,12 +419,18 @@ const MAX_TURNS_POLL_MS = 2000;
 const MAX_TURNS_SETTLE_MS = 250;
 
 /**
- * How long a run waits after `Stop` for its final response to reach the transcript. Older CLIs
- * (Claude Code 2.1.220, bundled with Agent SDK 0.3.220) write it only after the hook returns.
- * Inside the core's 2-second bound on a fallback's cleanup, so a `shutdown()` during the wait still
- * ends the run as a success.
+ * How long a run waits after `Stop` for its final response to reach the transcript, in ms. Older
+ * CLIs (Claude Code 2.1.220, bundled with Agent SDK 0.3.220) write it only after the hook returns,
+ * sometimes seconds later. Independent of the core's 2-second bound on a fallback: a `shutdown()`
+ * during the wait waits at most that long, then ends the run as a success with the turns read.
  */
-const STOP_POLL_MS = 1500;
+const DEFAULT_STOP_POLL_MS = 5000;
+let STOP_POLL_MS = DEFAULT_STOP_POLL_MS;
+
+/** @internal For tests: shortens the wait after `Stop`. `undefined` restores the default. */
+export function setStopPollMsForTesting(ms: number | undefined): void {
+  STOP_POLL_MS = ms ?? DEFAULT_STOP_POLL_MS;
+}
 
 /** The text Claude Code writes to the transcript when the user interrupts a turn. */
 const INTERRUPT_MARKER = '[Request interrupted by user';
@@ -443,7 +449,8 @@ const INTERRUPT_MARKER = '[Request interrupted by user';
  *
  * The copy's `hooks` gain LaunchDarkly's matchers after the code's own, which track each run (one
  * prompt to its `Stop`) as `config().invoke()` does, with the variation's judges and shadows in the
- * background. Per-turn usage and `chat` spans are read from the session transcript at `Stop`. The
+ * background. Per-turn usage and `chat` spans are read from the session transcript at `Stop`, waiting
+ * up to 5 seconds for a final response an older CLI writes after it. The
  * original is never changed.
  *
  * A failed run is reported at once with `$ld:ai:generation:error`, the token events for the turns
@@ -865,7 +872,16 @@ function withTrackingHooks(
                 const read = await readOwn();
                 if (finished) break;
                 latest = read.turns;
-                if (read.complete) break;
+                if (read.complete) {
+                  end();
+                  return;
+                }
+              }
+              if (!finished) {
+                // biome-ignore lint/suspicious/noConsole: a debug note, so a missing final turn can be traced
+                console.debug(
+                  `[LaunchDarkly] The final response of a Claude run did not reach the transcript within ${STOP_POLL_MS} ms after Stop. The run ends with the turns read.`,
+                );
               }
               end();
             })();
