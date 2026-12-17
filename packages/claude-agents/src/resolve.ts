@@ -133,10 +133,13 @@ export function mapVariationOntoOptions(
     if (options.allowedTools) {
       // An entry for a server whose tools could not be listed stays when its short name is a
       // selected key: such a tool is matched when it is called.
-      changes.allowedTools = options.allowedTools.filter((name) => selected(name) || keptUnlisted.has(name));
+      // A permission rule stays when the variation selects its tool.
+      changes.allowedTools = options.allowedTools.filter(
+        (name) => selected(ruleTool(name)) || keptUnlisted.has(ruleTool(name)),
+      );
     }
     if (Array.isArray(options.tools)) {
-      changes.tools = options.tools.filter(selected);
+      changes.tools = options.tools.filter((name) => selected(ruleTool(name)));
       // Selecting tools never turns skills off: `Skill` joins a list that omits it.
       if (selection.skillsOn && !changes.tools.includes('Skill')) changes.tools.push('Skill');
     } else {
@@ -238,6 +241,16 @@ const ownNameWarning = (key: string, qualified: string[]): [string, string] => [
 ];
 
 /**
+ * The tool a permission rule names: `Bash` for `Bash(git status:*)`, and the name itself for a
+ * plain tool name. Claude Code matches `allowedTools` and `disallowedTools` entries this way, so a
+ * rule is selected, or disallowed, by its tool.
+ */
+function ruleTool(name: string): string {
+  const open = name.indexOf('(');
+  return open > 0 && name.endsWith(')') ? name.slice(0, open) : name;
+}
+
+/**
  * Whether the code's run may offer skills, so tool selection keeps `Skill`. Skills are on with
  * `skills: 'all'` or a non-empty list, or with `Skill` in the code's tools. With `skills` unset,
  * Claude Code finds skills through the filesystem settings it loads (all of them when
@@ -277,7 +290,8 @@ function toolSelection(
   const listed = Array.isArray(options.tools) ? options.tools : [];
   // The code's tools: the names it lists, and the qualified names its in-process SDK MCP servers
   // report (see `sdkServerToolNames`), so a tool it never lists is still known.
-  const codeNames = [...new Set([...(options.allowedTools ?? []), ...listed, ...serverTools])];
+  // A permission rule (`Bash(git status:*)`) names its tool before the parenthesis.
+  const codeNames = [...new Set([...(options.allowedTools ?? []), ...listed].map(ruleTool).concat(serverTools))];
   // The servers whose tool lists were read. Any other server's tools are matched when called.
   const listedServers = new Set(serverTools.map(serverOf));
   const isOwnName = (key: string) => !isQualified(key) && (BUILT_IN_TOOLS.has(key) || codeNames.includes(key));
@@ -511,6 +525,19 @@ function withTrackingHooks(
    * the session cuts the read at the new run's offset, so its turns are never counted on this run.
    */
   const stopping = new Map<string, { cut(offset: number): void }>();
+  /**
+   * The responses already counted on a run, by session, so a response is counted once even when two
+   * runs' transcript reads overlap (a final response the CLI writes after the next prompt).
+   */
+  const counted = new Map<string, Set<string>>();
+  /** Emits the `chat` spans and usage of the turns no earlier run of the session counted. */
+  const countTurns = (sessionId: string, run: Run, turns: Turn[]) => {
+    const seen = counted.get(sessionId) ?? new Set<string>();
+    counted.set(sessionId, seen);
+    const fresh = turns.filter((turn) => !seen.has(turn.id));
+    for (const turn of fresh) seen.add(turn.id);
+    emitChatSpans(run, fresh, modelName(), captureContent);
+  };
   const captureContent = resolution.captureContent;
   const modelName = () => copy.model ?? resolution.config?.model.name ?? '';
 
@@ -523,7 +550,7 @@ function withTrackingHooks(
     if (runs.get(sessionId) !== entry) return;
     runs.delete(sessionId);
     const turns = await readTurns(entry.transcriptPath, entry.transcriptOffset);
-    emitChatSpans(entry.run, turns, modelName(), captureContent);
+    countTurns(sessionId, entry.run, turns);
     const cancelled = type === 'cancelled';
     for (const { span, settle } of entry.toolSpans.values()) {
       failSpan(span, error, undefined, cancelled ? 'cancelled' : 'tool_error');
@@ -654,7 +681,7 @@ function withTrackingHooks(
               }
               entry.toolSpans.clear();
               const turns = await readTurns(entry.transcriptPath, entry.transcriptOffset);
-              emitChatSpans(entry.run, turns, modelName(), captureContent);
+              countTurns(input.session_id, entry.run, turns);
             });
             runs.set(input.session_id, entry);
           }),
@@ -739,7 +766,7 @@ function withTrackingHooks(
               if (finished) return;
               finished = true;
               if (stopping.get(input.session_id) === pending) stopping.delete(input.session_id);
-              emitChatSpans(entry.run, latest, modelName(), captureContent);
+              countTurns(input.session_id, entry.run, latest);
               entry.run.succeed(finalMessage ?? latest.at(-1)?.text ?? '');
             };
             // Set by the session's next prompt: the transcript offset this run's entries end at.
@@ -756,19 +783,31 @@ function withTrackingHooks(
               return;
             }
             // An older CLI writes the final response after this hook returns, so the hook returns
-            // now and the run ends once the response is in the transcript, once the session's next
-            // prompt arrives, or after a bounded wait, with the turns it has. A fallback that fires
-            // during the wait ends it the same way.
+            // now and the run ends once the response is in the transcript, or after a bounded wait,
+            // with the turns it has. A fallback that fires during the wait ends it the same way. Once
+            // the session's next prompt arrives, this run's turns are the ones before its offset, plus
+            // its final response if the CLI writes that after the prompt: the response matching
+            // `last_assistant_message` is taken from the next run's entries, and counted once.
             const done = (async () => {
               const deadline = Date.now() + STOP_POLL_MS;
               while (!finished && !finalResponseWritten(latest, finalMessage) && Date.now() < deadline) {
-                if (endOffset !== undefined) {
-                  latest = await readTurns(input.transcript_path, entry.transcriptOffset, endOffset);
+                await new Promise((resolve) => setTimeout(resolve, 50));
+                if (finished) break;
+                if (endOffset === undefined) {
+                  latest = await readTurns(input.transcript_path, entry.transcriptOffset);
+                  continue;
+                }
+                const before = await readTurns(input.transcript_path, entry.transcriptOffset, endOffset);
+                if (finished) break;
+                latest = before;
+                if (finalResponseWritten(before, finalMessage) || finalMessage === undefined) break;
+                const after = await readTurns(input.transcript_path, endOffset);
+                const final = after.find((turn) => finalResponseWritten([turn], finalMessage));
+                if (finished) break;
+                if (final) {
+                  latest = [...before, final];
                   break;
                 }
-                await new Promise((resolve) => setTimeout(resolve, 50));
-                const read = await readTurns(input.transcript_path, entry.transcriptOffset, endOffset);
-                if (!finished) latest = read;
               }
               end();
             })();
@@ -787,7 +826,7 @@ function withTrackingHooks(
             if (!entry) return;
             runs.delete(input.session_id);
             const turns = await readTurns(input.transcript_path, entry.transcriptOffset);
-            emitChatSpans(entry.run, turns, modelName(), captureContent);
+            countTurns(input.session_id, entry.run, turns);
             for (const { span } of entry.toolSpans.values()) {
               failSpan(span, new Error(String(input.error)), undefined, 'tool_error');
             }
@@ -851,6 +890,8 @@ function finalResponseWritten(turns: Turn[], finalMessage: string | undefined): 
 
 /** One model response, read from the session transcript. */
 type Turn = {
+  /** The response's `message.id`, which each of its transcript entries shares. */
+  id: string;
   model: string;
   usage: Record<string, unknown>;
   content: unknown[];
@@ -903,6 +944,7 @@ export async function readTurns(path: string, offset: number, end?: number): Pro
       continue;
     }
     turns.set(id, {
+      id,
       model: String(message.model ?? ''),
       usage: (message.usage as Record<string, unknown>) ?? {},
       content: [...content],

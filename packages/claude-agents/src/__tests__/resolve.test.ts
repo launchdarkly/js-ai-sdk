@@ -916,6 +916,33 @@ describe('a final response the CLI writes after Stop', () => {
     expect(new Set(events(client).map(([, d]) => d.runId)).size).toBe(2);
   });
 
+  it('counts a final response the CLI writes after the next prompt on its own run, once', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await runToStop(copy);
+    // The next prompt arrives first, and the first run's final response is written after it.
+    await fire(copy, 'UserPromptSubmit', { prompt: 'And again.' });
+    writeFinal();
+    line({ type: 'user', timestamp: '2026-01-01T00:00:04.000Z', message: { content: 'And again.' } });
+    assistant(
+      'm3',
+      'claude-haiku-4-5',
+      { input_tokens: 100, output_tokens: 50 },
+      [{ type: 'text', text: 'Again.' }],
+      '2026-01-01T00:00:05.000Z',
+    );
+    await vi.waitFor(() => expect(names(client)).toContain('$ld:ai:generation:success'));
+    await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Again.' });
+    await vi.waitFor(() => expect(names(client).filter((n) => n === '$ld:ai:generation:success')).toHaveLength(2));
+    await waitForCodeRunsForTesting();
+    const inputs = events(client)
+      .filter(([n]) => n === '$ld:ai:tokens:input')
+      .map(([, , v]) => v as number);
+    // The first run is 10 + 8, with its late final response; the second is only its own 100.
+    expect(inputs.sort((a, b) => a - b)).toEqual([18, 100]);
+    expect(spans().filter((s) => s.name.startsWith('chat '))).toHaveLength(3);
+  });
+
   it('ends the run as a success with the turns it has when shutdown() comes and the final response never arrives', async () => {
     await serve(variation('code'));
     const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
@@ -1334,6 +1361,23 @@ describe('mapVariationOntoOptions', () => {
       expect(copy.disallowedTools).toEqual(['mcp__a__search', 'mcp__b__search']);
       expect(codeLogs('warn').filter((c) => String(c[0]).includes('more than one MCP server'))).toHaveLength(1);
     });
+  });
+
+  it('matches a permission rule in allowedTools by its tool, keeping it when the tool is selected', () => {
+    const code: Options = { allowedTools: ['Bash(git status:*)', 'Read'], tools: ['Bash', 'Read'] };
+    const bash = config({ tools: { Bash: { name: 'Bash', type: 'function' } } });
+    const kept = mapVariationOntoOptions(code, bash, undefined);
+    expect(kept.allowedTools).toEqual(['Bash(git status:*)']);
+    expect(kept.tools).toEqual(['Bash']);
+    expect(kept.disallowedTools).toEqual(['Read']);
+    expect(unselectedToolCalls(code, bash)?.('Bash')).toBe(false);
+
+    const read = config({ tools: { Read: { name: 'Read', type: 'function' } } });
+    const dropped = mapVariationOntoOptions(code, read, undefined);
+    expect(dropped.allowedTools).toEqual(['Read']);
+    // The unselected tool is disallowed by its name, not by the rule that pre-approved one use of it.
+    expect(dropped.disallowedTools).toEqual(['Bash']);
+    expect(unselectedToolCalls(code, read)?.('Bash')).toBe(true);
   });
 
   it('selects none of the code tools for an empty tools map, and keeps them all for no tools', () => {
