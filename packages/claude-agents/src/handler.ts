@@ -562,6 +562,16 @@ function recordNativeTools(span: Span, message: { type: string }, capture: boole
 }
 
 /**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+/**
  * `endedSpans` is passed only from the streaming path, where a `finally` may race this to the same
  * span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
@@ -653,21 +663,27 @@ function toolDisplayName(providerName: string): string {
   return providerName.startsWith(MCP_TOOL_PREFIX) ? providerName.slice(MCP_TOOL_PREFIX.length) : providerName;
 }
 
-function buildToolHooks(nativeToolMap: Map<string, ToolHandlerFn>, parentContext: Context, captureContent: boolean) {
+function buildToolHooks(
+  nativeToolMap: Map<string, ToolHandlerFn>,
+  parentContext: Context,
+  captureContent: boolean,
+  signal?: AbortSignal,
+) {
   const toolSpans = new Map<string, Span>();
   const finishToolSpan = (input: HookInput, error?: unknown) => {
     if (!('tool_use_id' in input)) return;
     const span = toolSpans.get(input.tool_use_id);
     if (!span) return;
     toolSpans.delete(input.tool_use_id);
-    if ('tool_response' in input) {
-      setToolCallContentAttributes(span, captureContent, { result: input.tool_response });
-    }
     if (error === undefined) {
+      // Only an OK span carries a result.
+      if ('tool_response' in input) {
+        setToolCallContentAttributes(span, captureContent, { result: input.tool_response });
+      }
       span.setStatus({ code: SpanStatusCode.OK });
       span.end();
     } else {
-      failSpan(span, error);
+      failToolSpan(span, error, signal?.aborted);
     }
   };
 
@@ -720,8 +736,14 @@ function buildToolHooks(nativeToolMap: Map<string, ToolHandlerFn>, parentContext
         },
       ],
     },
-    closeOpenSpans(error: unknown) {
-      for (const span of toolSpans.values()) failSpan(span, error);
+    // `runAborted`: the run's signal aborted, so a tool still open was stopped, not failed.
+    closeOpenSpans(error: unknown, runAborted = false) {
+      for (const span of toolSpans.values()) failToolSpan(span, error, runAborted);
+      toolSpans.clear();
+    },
+    // Abandoning the stream cancels the call: open tool spans end ERROR `cancelled`, marked abandoned.
+    abandonOpenSpans() {
+      for (const span of toolSpans.values()) endSpanOnce(span, new Set(), true);
       toolSpans.clear();
     },
   };
@@ -1138,7 +1160,7 @@ export function createClaudeAgentsHandlerInternal(
           const mcpAllowedTools = Object.keys(userConfigTools).map((n) => MCP_TOOL_PREFIX + n);
           toolTelemetry =
             nativeToolNames.length > 0 || mcpAllowedTools.length > 0 || extraBuiltins.length > 0
-              ? buildToolHooks(nativeToolMap, parentContext, captureContent)
+              ? buildToolHooks(nativeToolMap, parentContext, captureContent, signal)
               : undefined;
 
           const output = '';
@@ -1206,7 +1228,7 @@ export function createClaudeAgentsHandlerInternal(
           // Before the root: the exporter only receives ended spans, so a chat span left open by
           // the throw would never reach the trace.
           inference.finish();
-          toolTelemetry?.closeOpenSpans(failure);
+          toolTelemetry?.closeOpenSpans(failure, signal?.aborted);
           // No `result` message ever arrived, so the run's spend was only ever visible per
           // response. Those tokens were billed, and the root is the only span a config-scoped
           // cost query can find them on.
@@ -1269,7 +1291,7 @@ export function createClaudeAgentsHandlerInternal(
       let prepared: QueryPreparation | undefined;
       // The CLI's run-level total, once a `result` message carries it.
       let resultUsage: Record<string, unknown> | undefined;
-      reportRunSpend(variables, inference, () => resultUsage);
+      const signal = reportRunSpend(variables, inference, () => resultUsage);
       try {
         prepared = await prepare?.(config);
         const extraBuiltins = prepared?.extraBuiltins ?? [];
@@ -1278,7 +1300,7 @@ export function createClaudeAgentsHandlerInternal(
         const mcpAllowedTools = Object.keys(userConfigTools).map((n) => MCP_TOOL_PREFIX + n);
         toolTelemetry =
           nativeToolNames.length > 0 || mcpAllowedTools.length > 0 || extraBuiltins.length > 0
-            ? buildToolHooks(nativeToolMap, parentContext, captureContent)
+            ? buildToolHooks(nativeToolMap, parentContext, captureContent, signal)
             : undefined;
 
         let fullOutput = '';
@@ -1350,7 +1372,7 @@ export function createClaudeAgentsHandlerInternal(
         endSpanOnce(span, endedSpans);
         yield { type: 'done' as const, output: fullOutput, usage: streamedUsage.total };
       } catch (err) {
-        toolTelemetry?.closeOpenSpans(err);
+        toolTelemetry?.closeOpenSpans(err, signal?.aborted);
         if (!rootUsageWritten && inference.runUsage.reported) {
           finishRootSpan(span, config, inference.runUsage.total);
           rootUsageWritten = true;
@@ -1367,7 +1389,7 @@ export function createClaudeAgentsHandlerInternal(
           // the tree, including any tool span whose PostToolUse hook never fired — and the only
           // chance to report what the responses that did arrive cost.
           if (!endedSpans.has(span)) {
-            toolTelemetry?.closeOpenSpans(new Error('stream abandoned before completion'));
+            toolTelemetry?.abandonOpenSpans();
             if (!rootUsageWritten && inference.runUsage.reported) {
               finishRootSpan(span, config, inference.runUsage.total);
             }

@@ -168,6 +168,16 @@ function startToolSpan(toolName: string, toolUseId: string, parentContext: Conte
 }
 
 /**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+/**
  * `endedSpans` is passed only from the streaming path, where a `finally` may race this to the
  * same span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
@@ -647,7 +657,7 @@ function createClaudeMessagesHandlerInternal({
               toolSpan.end();
               return { type: 'tool_result' as const, tool_use_id: toolUse.id, content: toolResultString(result) };
             } catch (err) {
-              failSpan(toolSpan, err);
+              failToolSpan(toolSpan, err, signal?.aborted);
               throw err;
             }
           }),
@@ -830,7 +840,7 @@ function createClaudeMessagesHandlerInternal({
                   toolSpan.end();
                   return { type: 'tool_result' as const, tool_use_id: toolUse.id, content: toolResultString(result) };
                 } catch (err) {
-                  failSpan(toolSpan, err);
+                  failToolSpan(toolSpan, err, runUsage.signal?.aborted);
                   throw err;
                 }
               }),

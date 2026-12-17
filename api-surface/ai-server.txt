@@ -46,7 +46,7 @@ EvalTool
 EvaluationsError
 EvaluationsModule
 + EvalVerdict
-- failureErrorType  # internal: plumbing for the handler packages; moves to the internal entry point
+- failureErrorType
 - FDv2Mode  # deprecated alias of LaunchDarklySkillStoreMode
 - FDv2SkillStore  # deprecated alias of LaunchDarklySkillStore
 - FDv2SkillStoreOptions  # deprecated alias of LaunchDarklySkillStoreOptions
@@ -136,12 +136,12 @@ Registry
 - reportSpentUsage
 - reportUsage  # internal: plumbing for the handler packages; moves to the internal entry point
 - resolveCodeDefinedInternal  # internal: plumbing for the handler packages; moves to the internal entry point
-+ ResolvedPrompt  # joining: code-defined prompts and agents
-+ ResolvedSource  # joining: code-defined prompts and agents
++ ResolvedPrompt  # joining: code-defined prompts and agents (§10)
++ ResolvedSource  # joining: code-defined prompts and agents (§10)
 resolveGraph  usage=client.resolveGraph
-+ ResolveOptions  # joining: code-defined prompts and agents
-+ resolvePrompt  usage=client.resolvePrompt  # joining: code-defined prompts and agents
-+ ResolvePromptArgs  # joining: code-defined prompts and agents
++ ResolveOptions  # joining: code-defined prompts and agents (§10)
++ resolvePrompt  usage=client.resolvePrompt  # joining: code-defined prompts and agents (§10)
++ ResolvePromptArgs  # joining: code-defined prompts and agents (§10)
 - RouteResult
 runJudge  usage=client.runJudge
 - RunNodeOptions
@@ -185,6 +185,7 @@ StreamEvent
 + StreamHandlerFn
 TextContentBlock
 - textMessage
+- toHandlerUsage
 TokenUsage
 Tool
 - ToolDefinitionInput

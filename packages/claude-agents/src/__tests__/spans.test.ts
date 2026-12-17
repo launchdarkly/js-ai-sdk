@@ -1,5 +1,5 @@
 import { ConversationIdSpanProcessor, NATIVE_TOOL_KEY, NativeTool, withConversationId } from '@launchdarkly/ai-server';
-import { context, trace } from '@opentelemetry/api';
+import { context, SpanStatusCode, trace } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1058,5 +1058,272 @@ describe('claude-agents span tree against a real tracer', () => {
       expect(child.attributes['context.contextKeys.user']).toBeUndefined();
       expect(child.events.find((event) => event.name === 'feature_flag')).toBeUndefined();
     }
+  });
+
+  describe('a failed tool call', () => {
+    const twoToolConfig = {
+      ...baseConfig,
+      tools: {
+        okTool: { name: 'okTool', type: 'function' as const, parameters: {} },
+        badTool: { name: 'badTool', type: 'function' as const, parameters: {} },
+      },
+    };
+    const handlers = () => ({ okTool: vi.fn(), badTool: vi.fn() });
+    const hookInput = (toolUseId: string, toolName: string) => ({
+      tool_name: `mcp__tool-mcp__${toolName}`,
+      tool_use_id: toolUseId,
+      tool_input: { q: toolName },
+      session_id: 'sess-1',
+    });
+    const preToolUse = (hooks: any, toolUseId: string, toolName: string) =>
+      hooks.PreToolUse[0].hooks[0]({ hook_event_name: 'PreToolUse', ...hookInput(toolUseId, toolName) });
+
+    // Unlike the messages handlers, a failed tool does not end this run: the CLI answers the failure
+    // to the model and the loop goes on.
+    it('marks the failing execute_tool span tool_error and leaves the succeeding one clean', async () => {
+      mockQuery.mockImplementation(async function* ({ options }: any) {
+        yield assistantMessage(10, 2, 'req_1');
+        await preToolUse(options.hooks, 'tu_ok', 'okTool');
+        await options.hooks.PostToolUse[0].hooks[0]({
+          hook_event_name: 'PostToolUse',
+          ...hookInput('tu_ok', 'okTool'),
+          tool_response: 'fine',
+        });
+        await preToolUse(options.hooks, 'tu_bad', 'badTool');
+        await options.hooks.PostToolUseFailure[0].hooks[0]({
+          hook_event_name: 'PostToolUseFailure',
+          ...hookInput('tu_bad', 'badTool'),
+          error: 'tool broke',
+        });
+        yield assistantMessage(12, 3, 'req_2');
+        yield resultMessage('done');
+      });
+
+      const result = await createClaudeAgentsHandler({ captureContent: true })(twoToolConfig as never, 'q', handlers());
+
+      expect(result.output).toBe('done');
+      expect(named('chat')).toHaveLength(2);
+      expect(root()?.status.code).toBe(SpanStatusCode.OK);
+      const ok = named('execute_tool okTool')[0];
+      const bad = named('execute_tool badTool')[0];
+      expect(ok.status.code).toBe(SpanStatusCode.OK);
+      expect(ok.attributes['error.type']).toBeUndefined();
+      expect(ok.attributes['gen_ai.tool.call.result']).toBe('fine');
+      expect(bad.status.code).toBe(SpanStatusCode.ERROR);
+      expect(bad.attributes['error.type']).toBe('tool_error');
+      expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(bad.events.map((e) => e.name)).toContain('exception');
+    });
+
+    it('marks a tool span still open when the run throws tool_error', async () => {
+      mockQuery.mockImplementation(async function* ({ options }: any) {
+        yield assistantMessage();
+        await preToolUse(options.hooks, 'tu_bad', 'badTool');
+        throw new Error('agent crashed');
+      });
+
+      await expect(
+        createClaudeAgentsHandler({ captureContent: true })(twoToolConfig as never, 'q', handlers()),
+      ).rejects.toThrow('agent crashed');
+
+      const [bad] = named('execute_tool badTool');
+      expect(bad.status.code).toBe(SpanStatusCode.ERROR);
+      expect(bad.attributes['error.type']).toBe('tool_error');
+      expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(bad.events.map((e) => e.name)).toContain('exception');
+    });
+
+    // The real OpenAI and Anthropic SDK abort errors keep `name === 'Error'`; only the class is named.
+    class APIUserAbortError extends Error {}
+    it.each([
+      { shape: 'directly', make: () => new APIUserAbortError('Request was aborted.') },
+      {
+        shape: 'as the cause of an Error',
+        make: () => new Error('run aborted', { cause: new APIUserAbortError('Request was aborted.') }),
+      },
+    ])('ends a tool span open when the run throws a real-shaped APIUserAbortError $shape cancelled', async ({
+      make,
+    }) => {
+      mockQuery.mockImplementation(async function* ({ options }: any) {
+        yield assistantMessage();
+        await preToolUse(options.hooks, 'tu_bad', 'badTool');
+        throw make();
+      });
+
+      await expect(
+        createClaudeAgentsHandler({ captureContent: true })(twoToolConfig as never, 'q', handlers()),
+      ).rejects.toThrow('aborted');
+
+      const [bad] = named('execute_tool badTool');
+      expect(bad.attributes['error.type']).toBe('cancelled');
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(true);
+    });
+
+    it('ends a tool span open when the run aborts ERROR cancelled, not tool_error', async () => {
+      mockQuery.mockImplementation(async function* ({ options }: any) {
+        yield assistantMessage();
+        await preToolUse(options.hooks, 'tu_bad', 'badTool');
+        throw new DOMException('aborted', 'AbortError');
+      });
+
+      await expect(
+        createClaudeAgentsHandler({ captureContent: true })(twoToolConfig as never, 'q', handlers()),
+      ).rejects.toThrow('aborted');
+
+      const [bad] = named('execute_tool badTool');
+      expect(bad.status.code).toBe(SpanStatusCode.ERROR);
+      expect(bad.attributes['error.type']).toBe('cancelled');
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(true);
+      expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(bad.events.map((e) => e.name)).toContain('exception');
+    });
+
+    // The run's signal is the caller's cancellation (a shadow's timeout). Once it has aborted, a tool
+    // failure the CLI reports, even a plain error, is that cancellation; with the signal live it is a
+    // tool failure. The run's own outcome is not the point here, so it is swallowed.
+    const runSignalCases = [
+      { aborted: true, errorType: 'cancelled' },
+      { aborted: false, errorType: 'tool_error' },
+    ];
+    const failingToolRun = (aborted: boolean) => {
+      const controller = new AbortController();
+      const variables = { [Symbol.for('@launchdarkly/ai-server:run-report')]: { signal: controller.signal } };
+      mockQuery.mockImplementation(async function* ({ options }: any) {
+        yield assistantMessage();
+        await preToolUse(options.hooks, 'tu_bad', 'badTool');
+        if (aborted) controller.abort();
+        await options.hooks.PostToolUseFailure[0].hooks[0]({
+          hook_event_name: 'PostToolUseFailure',
+          ...hookInput('tu_bad', 'badTool'),
+          error: 'tool broke',
+        });
+        yield resultMessage('done');
+      });
+      return variables as Record<string, unknown>;
+    };
+    const expectBadSpan = (aborted: boolean, errorType: string) => {
+      const [bad] = named('execute_tool badTool');
+      expect(bad.status.code).toBe(SpanStatusCode.ERROR);
+      expect(bad.attributes['error.type']).toBe(errorType);
+      expect(bad.attributes['launchdarkly.run.cancelled']).toBe(aborted ? true : undefined);
+      expect(bad.attributes['gen_ai.tool.call.result']).toBeUndefined();
+      expect(bad.events.map((e) => e.name)).toContain('exception');
+    };
+
+    it.each(runSignalCases)('ends a reported tool failure $errorType when the run signal aborted is $aborted', async ({
+      aborted,
+      errorType,
+    }) => {
+      const variables = failingToolRun(aborted);
+
+      await createClaudeAgentsHandler({ captureContent: true })(
+        twoToolConfig as never,
+        'q',
+        handlers(),
+        variables,
+      ).catch(() => undefined);
+
+      expectBadSpan(aborted, errorType);
+    });
+
+    it.each(runSignalCases)('does the same on the streaming path with the run signal aborted is $aborted', async ({
+      aborted,
+      errorType,
+    }) => {
+      const variables = failingToolRun(aborted);
+
+      const gen = createClaudeAgentsHandler({ captureContent: true }).stream?.(
+        twoToolConfig as never,
+        'q',
+        handlers(),
+        variables,
+      ) as AsyncGenerator<unknown>;
+      await collectStream(gen).catch(() => undefined);
+
+      expectBadSpan(aborted, errorType);
+    });
+
+    // The run ends on a plain error with a tool span still open (no failure hook ever fires for it):
+    // only the failure-path closer ends the span, and it needs the run signal to tell a cancellation.
+    it.each(
+      runSignalCases,
+    )('ends a tool span left open by a failed stream $errorType when the run signal aborted is $aborted', async ({
+      aborted,
+      errorType,
+    }) => {
+      const controller = new AbortController();
+      const variables = { [Symbol.for('@launchdarkly/ai-server:run-report')]: { signal: controller.signal } };
+      mockQuery.mockImplementation(async function* ({ options }: any) {
+        yield assistantMessage();
+        await preToolUse(options.hooks, 'tu_bad', 'badTool');
+        if (aborted) controller.abort();
+        throw new Error('stream broke');
+      });
+
+      const gen = createClaudeAgentsHandler({ captureContent: true }).stream?.(
+        twoToolConfig as never,
+        'q',
+        handlers(),
+        variables as Record<string, unknown>,
+      ) as AsyncGenerator<unknown>;
+      await expect(collectStream(gen)).rejects.toThrow('stream broke');
+
+      expectBadSpan(aborted, errorType);
+    });
+
+    // The blocking twin of the test above: `closeOpenSpans(failure, signal?.aborted)` is the only thing
+    // that ends the span. A cancelled run fails with the signal's reason, so the signal aborts with a
+    // plain Error (a bare `abort()` reason is an AbortError, cancelled by name without the flag).
+    it.each(
+      runSignalCases,
+    )('ends a tool span left open by a failed run $errorType when the run signal aborted is $aborted', async ({
+      aborted,
+      errorType,
+    }) => {
+      const controller = new AbortController();
+      const variables = { [Symbol.for('@launchdarkly/ai-server:run-report')]: { signal: controller.signal } };
+      mockQuery.mockImplementation(async function* ({ options }: any) {
+        yield assistantMessage();
+        await preToolUse(options.hooks, 'tu_bad', 'badTool');
+        if (aborted) controller.abort(new Error('deadline'));
+        throw new Error('run broke');
+      });
+
+      await createClaudeAgentsHandler({ captureContent: true })(
+        twoToolConfig as never,
+        'q',
+        handlers(),
+        variables as Record<string, unknown>,
+      ).catch(() => undefined);
+
+      expectBadSpan(aborted, errorType);
+    });
+
+    // Abandonment is the consumer's choice, not a tool failure.
+    it('ends a tool span open at abandonment ERROR cancelled and marked abandoned', async () => {
+      mockQuery.mockImplementation(async function* ({ options }: any) {
+        yield assistantMessage();
+        await preToolUse(options.hooks, 'tu_bad', 'badTool');
+        yield {
+          type: 'stream_event',
+          event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'H' } },
+        };
+        yield resultMessage('never read');
+      });
+
+      const gen = createClaudeAgentsHandler({ captureContent: true }).stream?.(
+        twoToolConfig as never,
+        'q',
+        handlers(),
+        {},
+      ) as AsyncGenerator<unknown>;
+      for await (const _event of gen) break;
+
+      const [tool] = named('execute_tool badTool');
+      expect(tool.status.code).toBe(SpanStatusCode.ERROR);
+      expect(tool.attributes['launchdarkly.stream.abandoned']).toBe(true);
+      expect(tool.attributes['error.type']).toBe('cancelled');
+      expect(tool.attributes['launchdarkly.run.cancelled']).toBe(true);
+    });
   });
 });

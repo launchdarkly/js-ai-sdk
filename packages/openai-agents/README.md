@@ -7,7 +7,7 @@ OpenAI handler for `@launchdarkly/ai-server` using the **OpenAI Agents SDK** (`@
 ## Installation
 
 ```bash
-yarn add @launchdarkly/ai-server @launchdarkly/ai-openai-agents dotenv
+yarn add @launchdarkly/ai-server @launchdarkly/ai-openai-agents @opentelemetry/api dotenv
 ```
 
 Set `OPENAI_API_KEY` in your environment (the OpenAI SDK reads it automatically).

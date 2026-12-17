@@ -7,7 +7,7 @@ Amazon Bedrock Converse handler for `@launchdarkly/ai-server`. It runs a manual 
 ## Installation
 
 ```bash
-yarn add @launchdarkly/ai-server @launchdarkly/ai-bedrock-messages
+yarn add @launchdarkly/ai-server @launchdarkly/ai-bedrock-messages @opentelemetry/api
 ```
 
 Use the normal AWS credential chain, set `AWS_BEARER_TOKEN_BEDROCK`, pass `apiKey`, or inject a configured client.

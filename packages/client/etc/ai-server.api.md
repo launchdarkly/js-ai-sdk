@@ -1190,6 +1190,9 @@ export type TextContentBlock = {
 export const textMessage: (role: SpanMessage["role"], content: string) => SpanMessage;
 
 // @public (undocumented)
+export function toHandlerUsage(usage: SpanUsage): Record<string, number>;
+
+// @public (undocumented)
 export type TokenUsage = {
     input: number;
     output: number;

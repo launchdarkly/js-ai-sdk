@@ -153,7 +153,7 @@ Span attributes set after the agent run:
 - `gen_ai.usage.output_tokens` — summed from all messages
 - `gen_ai.usage.total_tokens`
 
-On error: `span.recordException(err)`, status ERROR, span ended, error re-thrown.
+On error: `span.recordException(err)`, status ERROR, span ended, error re-thrown. The span also carries `error.type` (the error's class name, or `cancelled` with `launchdarkly.run.cancelled: true` for an abort or a stream the app stops reading) and `http.response.status_code` when the error has one.
 
 ---
 

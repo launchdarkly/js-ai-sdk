@@ -772,6 +772,22 @@ describe('createOpenAIMessagesHandler', () => {
     expect(modelSpan?.setAttribute).toHaveBeenCalledWith('gen_ai.usage.cache_creation.input_tokens', 0);
   });
 
+  it('returns cache reads split out of the inclusive input', async () => {
+    mockResponsesCreate.mockResolvedValue({
+      ...mockFinalResponse('hi', 50, 5),
+      usage: { input_tokens: 50, output_tokens: 5, input_tokens_details: { cached_tokens: 30 } },
+    });
+
+    const result = await createOpenAIMessagesHandler()(baseConfig, 'q');
+
+    expect(result.usage).toEqual({
+      input_tokens: 20,
+      output_tokens: 5,
+      cache_read_input_tokens: 30,
+      cache_creation_input_tokens: 0,
+    });
+  });
+
   it('fails the chat span when the provider call throws', async () => {
     const err = new Error('provider down');
     mockResponsesCreate.mockRejectedValueOnce(err);

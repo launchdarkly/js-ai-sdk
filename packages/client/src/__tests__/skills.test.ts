@@ -443,6 +443,7 @@ const ROOT_VALUES = [
   // Non-reporting skills plumbing for the handler packages.
   'skillRefsInternal',
   'textMessage',
+  'toHandlerUsage',
   'toolResultString',
   'toSemconvFinishReason',
   'validateMaxRetries',

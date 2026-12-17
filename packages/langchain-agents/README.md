@@ -9,7 +9,7 @@ Pass `{ providers: ['Bedrock'] }` to `createLangChainAgentsHandler`, `langchainA
 ## Installation
 
 ```bash
-yarn add @launchdarkly/ai-server @launchdarkly/ai-langchain-agents dotenv
+yarn add @launchdarkly/ai-server @launchdarkly/ai-langchain-agents @opentelemetry/api dotenv
 ```
 
 The default model is `ChatOpenAI`, so set `OPENAI_API_KEY` unless you pass a custom `BaseChatModel`.

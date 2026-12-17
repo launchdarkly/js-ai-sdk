@@ -36,6 +36,7 @@ import {
   type Tool,
   type ToolDefinitionInput,
   type ToolHandlerFn,
+  toHandlerUsage,
   toolResultString,
   validateMaxRetries,
 } from '@launchdarkly/ai-server';
@@ -142,6 +143,16 @@ function startToolSpan(toolName: string, toolCallId: string, parentContext: Cont
   span.setAttribute('gen_ai.tool.name', toolName);
   span.setAttribute('gen_ai.tool.call.id', toolCallId);
   return span;
+}
+
+/**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
+  span.end();
 }
 
 /**
@@ -497,7 +508,7 @@ function createLangChainMessagesHandlerInternal(
             span.end();
             return {
               output: result.parsed as unknown,
-              usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output },
+              usage: toHandlerUsage(runUsage.total),
             };
           }
 
@@ -574,7 +585,7 @@ function createLangChainMessagesHandlerInternal(
                   toolSpan.end();
                   return new ToolMessage({ tool_call_id: tc.id ?? tc.name, content: toolResultString(result) });
                 } catch (err) {
-                  failSpan(toolSpan, err);
+                  failToolSpan(toolSpan, err, signal?.aborted);
                   throw err;
                 }
               }),
@@ -589,7 +600,7 @@ function createLangChainMessagesHandlerInternal(
           finishRootSpan(span, config, runUsage.total);
           span.setStatus({ code: SpanStatusCode.OK });
           span.end();
-          return { output, usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output } };
+          return { output, usage: toHandlerUsage(runUsage.total) };
         } catch (err) {
           // The turns that completed were billed, and the root is the only span a config-scoped
           // cost query can find them on.
@@ -620,7 +631,8 @@ function createLangChainMessagesHandlerInternal(
       const endedSpans = new Set<Span>();
       let openModelSpan: Span | undefined;
       const runUsage = createRunUsage();
-      reportSpentUsage(variables, runUsage);
+      // Aborts when the caller cancels the run (a shadow's timeout): a tool failing after it is `cancelled`.
+      const signal = reportSpentUsage(variables, runUsage);
 
       const initialMessages = buildMessages(config, userInput, variables, history);
       if (captureContent) {
@@ -793,7 +805,7 @@ function createLangChainMessagesHandlerInternal(
                 toolSpan.end();
                 return new ToolMessage({ tool_call_id: tc.id ?? tc.name, content: toolResultString(result) });
               } catch (err) {
-                failSpan(toolSpan, err);
+                failToolSpan(toolSpan, err, signal?.aborted);
                 throw err;
               }
             }),
@@ -812,7 +824,7 @@ function createLangChainMessagesHandlerInternal(
         yield {
           type: 'done' as const,
           output: fullOutputStr,
-          usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output },
+          usage: toHandlerUsage(runUsage.total),
         };
       } catch (err) {
         if (openModelSpan) failSpan(openModelSpan, err, endedSpans);

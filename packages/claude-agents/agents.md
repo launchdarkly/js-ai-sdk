@@ -260,7 +260,7 @@ and reasoning blocks included) and no input, and `execute_tool` spans carry
 `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`. Content is never
 emitted as a span event.
 
-On error: `span.recordException(err)`, status set to ERROR, span ended, error re-thrown.
+On error: `span.recordException(err)`, status set to ERROR, span ended, error re-thrown. The span also carries `error.type` (the error's class name, or `cancelled` with `launchdarkly.run.cancelled: true` for an abort or a stream the app stops reading) and `http.response.status_code` when the error has one.
 
 ### 5. Agent Skills (`src/skills.ts`)
 
