@@ -1275,6 +1275,31 @@ describe('the end-of-run fallback', () => {
     }
   });
 
+  it('disarms the run timeout once the framework says the run is ending', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, resolution } = await start(1);
+      const run = resolution.startRun();
+      vi.advanceTimersByTime(900);
+      let finish: () => void = () => {};
+      run.ending(
+        new Promise<void>((resolve) => {
+          finish = () => {
+            run.succeed('late final');
+            resolve();
+          };
+        }),
+      );
+      // Past runTimeoutSeconds, and past the fallback's own 2-second bound: nothing ends the run.
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(names(client)).toEqual([]);
+      finish();
+      expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:success']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('holds judges and shadows past runTimeoutSeconds when the hold is unbounded, until it is released', async () => {
     const order: string[] = [];
     const shadow = recordingHandler('ShadowProvider', 'messages', 'shadow', () => order.push('shadow'));

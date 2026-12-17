@@ -321,7 +321,8 @@ export type CodeRun = {
    * the timeout) waits for `done`, for at most {@link UNFINISHED_CLEANUP_MS}, so a run that ended is
    * not reported unfinished. If `done` has not ended the run by then, `settle` is called to end it
    * with what the framework has read so far, and only a run still open after that is ended as
-   * `run_unfinished`. Every fallback that fires during the wait shares it.
+   * `run_unfinished`. Every fallback that fires during the wait shares it. It disarms the
+   * `runTimeoutSeconds` timer: the framework bounds its own read.
    */
   ending(done: Promise<unknown>, settle?: () => void): void;
   /**
@@ -943,7 +944,10 @@ function startRun(
       afterRun?.release();
     },
     ending(done, settle) {
-      if (!ended && !ending) ending = { done, settle };
+      if (ended || ending) return;
+      ending = { done, settle };
+      // The framework has seen the run end and bounds its own read, so no timeout cuts it short.
+      clearTimeout(timer);
     },
     succeed(output, { outputKnown = true } = {}) {
       if (!finish()) return;

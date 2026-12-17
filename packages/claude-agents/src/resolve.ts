@@ -532,7 +532,7 @@ function withTrackingHooks(
    * prompt cuts each read at the new run's offset, so the new run's turns are never counted on it,
    * and `settle` makes it take its own final response and end, before the new run counts any turn.
    */
-  type Stopping = { cut(offset: number, at: number): void; settle(): Promise<void> };
+  type Stopping = { cut(offset: number): void; settle(): Promise<void> };
   const stopping = new Map<string, Set<Stopping>>();
   /** Ends every earlier run of the session still waiting after `Stop`, so it takes its final first. */
   const settleEarlier = async (sessionId: string, own?: Stopping) => {
@@ -681,8 +681,7 @@ function withTrackingHooks(
             );
             // A run still waiting after Stop ends its read at this run's offset, except for its own
             // final response if the CLI writes that after this prompt.
-            const promptAt = Date.now();
-            for (const pending of stopping.get(input.session_id) ?? []) pending.cut(transcriptOffset, promptAt);
+            for (const pending of stopping.get(input.session_id) ?? []) pending.cut(transcriptOffset);
             const run = resolution.startRun({
               userInput: input.prompt,
               systemInstructions: typeof copy.systemPrompt === 'string' ? copy.systemPrompt : undefined,
@@ -789,15 +788,15 @@ function withTrackingHooks(
             const path = input.transcript_path;
             let latest: Turn[] = [];
             let finished = false;
-            // Set once, by the session's next prompt: the offset this run's entries end at, and when.
-            let cutAt: { offset: number; at: number } | undefined;
+            // Set once, by the session's next prompt: the offset this run's entries end at.
+            let cutAt: number | undefined;
             let markEnded: () => void = () => {};
             const ended = new Promise<void>((resolve) => {
               markEnded = resolve;
             });
             const pending: Stopping = {
-              cut(offset, at) {
-                cutAt ??= { offset, at };
+              cut(offset) {
+                cutAt ??= offset;
               },
               // Resolves once this run has ended: with its final response, or after its bounded wait.
               settle: () => ended,
@@ -815,40 +814,40 @@ function withTrackingHooks(
             };
             /**
              * This run's turns, and whether they are complete. Before the cut, every turn after the
-             * run's offset. After it, the turns before the cut, plus the first response after the
-             * cut when it is this run's final response. The transcript links each entry to the one
-             * it follows (`parentUuid`), so a response that follows one of this run's entries is
-             * this run's, and once its text is `last_assistant_message` the run is complete; a
-             * response that follows the next prompt is the next run's, and this run's final will
-             * not come. A transcript without those links falls back to the text, with a timestamp
-             * no later than the next prompt.
+             * run's offset. After it, the turns before the cut, plus this run's final response if the
+             * CLI writes it after the next prompt. Claude Code links each transcript entry to the one
+             * it follows (`parentUuid`), so a response after the cut is this run's only when its chain
+             * of links reaches this run's entries without passing through the next prompt; it is
+             * complete once its text is `last_assistant_message`. Any other response is the next
+             * run's. With no links to follow, nothing after the cut is taken: the run ends with the
+             * turns before it.
              */
             const readOwn = async (): Promise<{ turns: Turn[]; complete: boolean }> => {
               const cut = cutAt;
-              if (!cut) {
+              if (cut === undefined) {
                 const turns = await readTurns(path, entry.transcriptOffset);
                 return { turns, complete: finalResponseWritten(turns, finalMessage) };
               }
-              const before = await readTurns(path, entry.transcriptOffset, cut.offset);
+              const before = await readTurns(path, entry.transcriptOffset, cut);
               if (finalMessage === undefined || finalResponseWritten(before, finalMessage)) {
                 return { turns: before, complete: true };
               }
-              const [first] = await readTurns(path, cut.offset);
-              if (!first) return { turns: before, complete: false };
-              const matches = finalResponseWritten([first], finalMessage);
-              const own = first.parentUuid
-                ? await readEntryUuids(path, entry.transcriptOffset, cut.offset)
-                : new Set<string>();
-              if (first.parentUuid && own.size > 0) {
-                // Linked: it is this run's, complete once fully written, or the next run's.
-                if (!own.has(first.parentUuid)) return { turns: before, complete: true };
-                return { turns: [...before, first], complete: matches };
+              const after = await readTurns(path, cut);
+              if (after.length === 0) return { turns: before, complete: false };
+              const own = await readEntryLinks(path, entry.transcriptOffset, cut);
+              const next = await readEntryLinks(path, cut);
+              const linked = own.size > 0 && after.every((turn) => turn.parentUuid !== undefined);
+              if (!linked) {
+                // biome-ignore lint/suspicious/noConsole: a debug note, so an uncounted final turn can be traced
+                console.debug(
+                  '[LaunchDarkly] The Claude transcript has no entry links, so a final response written after the next prompt is not counted on the earlier run.',
+                );
+                return { turns: before, complete: true };
               }
-              if (matches && (first.endedAt === undefined || first.endedAt <= cut.at)) {
-                return { turns: [...before, first], complete: true };
-              }
-              // Not linked and not yet a match: it may be this run's final, partly written.
-              return { turns: before, complete: false };
+              const final = after.find((turn) => linksTo(turn.parentUuid, own, next));
+              if (final) return { turns: [...before, final], complete: finalResponseWritten([final], finalMessage) };
+              // The next run has answered and this run's final is not among the responses: it will not come.
+              return { turns: before, complete: true };
             };
             const waiting = stopping.get(sessionId) ?? new Set<Stopping>();
             waiting.add(pending);
@@ -977,26 +976,54 @@ type Turn = {
   parentUuid?: string;
 };
 
-/** The `uuid` of every transcript entry between `offset` and `end`, of any type. */
-export async function readEntryUuids(path: string, offset: number, end?: number): Promise<Set<string>> {
-  const uuids = new Set<string>();
+/** One transcript entry's link: the entry it follows, and whether it is a prompt the user sent. */
+type EntryLink = { parentUuid?: string; prompt: boolean };
+
+/** The links of every transcript entry between `offset` and `end`, of any type, by `uuid`. */
+export async function readEntryLinks(path: string, offset: number, end?: number): Promise<Map<string, EntryLink>> {
+  const links = new Map<string, EntryLink>();
   let text: string;
   try {
     const buffer = await readFile(path);
     text = buffer.subarray(Math.min(offset, buffer.length), end).toString('utf8');
   } catch {
-    return uuids;
+    return links;
   }
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     try {
-      const uuid = (JSON.parse(line) as { uuid?: unknown }).uuid;
-      if (typeof uuid === 'string') uuids.add(uuid);
+      const entry = JSON.parse(line) as { uuid?: unknown; parentUuid?: unknown; type?: unknown; message?: unknown };
+      if (typeof entry.uuid !== 'string') continue;
+      const content = (entry.message as { content?: unknown } | undefined)?.content;
+      // A user entry is a prompt unless it carries tool results back to the model.
+      const toolResult =
+        Array.isArray(content) && content.some((block) => (block as { type?: unknown }).type === 'tool_result');
+      links.set(entry.uuid, {
+        ...(typeof entry.parentUuid === 'string' && { parentUuid: entry.parentUuid }),
+        prompt: entry.type === 'user' && !toolResult,
+      });
     } catch {
-      // An unreadable line has no uuid.
+      // An unreadable line has no link.
     }
   }
-  return uuids;
+  return links;
+}
+
+/**
+ * Whether the chain of `parentUuid` links from `parentUuid` reaches one of `own`'s entries, through
+ * entries in `next` that are not a prompt. Reaching a prompt, or an unknown entry, means it does not.
+ */
+function linksTo(parentUuid: string | undefined, own: Map<string, EntryLink>, next: Map<string, EntryLink>): boolean {
+  const seen = new Set<string>();
+  let current = parentUuid;
+  while (current !== undefined && !seen.has(current)) {
+    if (own.has(current)) return true;
+    const link = next.get(current);
+    if (!link || link.prompt) return false;
+    seen.add(current);
+    current = link.parentUuid;
+  }
+  return false;
 }
 
 /**
