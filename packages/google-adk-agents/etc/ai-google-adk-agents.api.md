@@ -18,6 +18,7 @@ import { ToolHandlerFn } from '@launchdarkly/ai-server';
 
 // @public (undocumented)
 export interface AdkGraphCallOptions {
+    abortSignal?: AbortSignal;
     // (undocumented)
     context?: Record<string, unknown>;
     // (undocumented)
@@ -62,6 +63,7 @@ export interface AdkGraphNode {
             description?: string;
             parameters?: unknown;
         }>;
+        outputFormat?: Record<string, unknown>;
     };
     // (undocumented)
     edges?: Array<{

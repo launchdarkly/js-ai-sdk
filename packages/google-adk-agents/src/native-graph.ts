@@ -358,10 +358,11 @@ function visit(
   }
   const config = (node.config ?? {}) as never;
   const generateContentConfig = buildGenerateContentConfig(node.config?.model?.parameters);
-  // Gemini does not reliably combine structured output with tool calling; skip
-  // outputSchema on nodes that still have transfer (or other) tools.
+  // Gemini does not reliably combine structured output with transfer tools; skip
+  // outputSchema only when the node has outgoing edges (transfer tools). Terminal
+  // nodes with local tools keep their structured output.
   const outputSchema =
-    tools.length === 0 && node.config?.outputFormat
+    targets.length === 0 && node.config?.outputFormat
       ? geminiSchema(node.config.outputFormat as Record<string, unknown>)
       : undefined;
   agents.set(
@@ -429,8 +430,8 @@ async function runAgent(
         code === 'canceled' ||
         /abort/i.test(String(typed.errorMessage ?? ''))
       ) {
-        const err =
-          abortSignal?.reason instanceof Error ? abortSignal.reason : new Error(String(typed.errorMessage ?? code));
+        const reason = abortSignal?.reason;
+        const err = new Error(reason instanceof Error ? reason.message : String(typed.errorMessage ?? code));
         err.name = 'AbortError';
         throw err;
       }
