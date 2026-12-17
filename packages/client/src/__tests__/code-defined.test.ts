@@ -661,6 +661,36 @@ describe('judges on a tracked run', () => {
     expect(tasks[0]).toMatchObject({ configKey: 'judge', actualOutput: 'answer', userInput: 'hi' });
   });
 
+  it('hands shadow tasks to onShadowTask with skipShadows even when the app passes no handlers yet', async () => {
+    // The app supplies handlers later, when it runs each task, so none are needed to build them.
+    const client = makeClient({
+      'prompt-key': {
+        ...variation('code'),
+        shadowConfiguration: {
+          shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+          variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+        },
+      },
+    });
+    await initClient(client);
+    const tasks: ShadowTask[] = [];
+    const resolved = await resolvePrompt(CODE_PROMPT, {
+      ...ARGS,
+      skipShadows: true,
+      onShadowTask: (t) => tasks.push(t),
+    });
+    await resolved.track(() => chatResponse(), { input: 'hi' });
+    await waitForCodeRunsForTesting();
+    expect(tasks, 'skipShadows with no handlers dropped the shadow task').toHaveLength(1);
+    expect(tasks[0]).toMatchObject({ configKey: 'prompt-key', shadowRequestId: 's1', userInput: 'hi' });
+
+    // Without an input there is nothing to shadow, deferred or not.
+    tasks.length = 0;
+    await resolved.track(() => chatResponse());
+    await waitForCodeRunsForTesting();
+    expect(tasks).toEqual([]);
+  });
+
   it('starts no held judge or shadow after shutdown(), even when the hold is released later', async () => {
     const order: string[] = [];
     const judge = recordingHandler('OpenAI', 'messages', '{"score": 0.9, "reasoning": "fine"}', () =>

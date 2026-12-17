@@ -831,7 +831,10 @@ function startRun(
       await runJudges({ ...judgeArgs, handler: parentHandler, logJudgeErrors: true });
     };
     const runShadowsStep = () => {
-      if (handlers.length === 0 || userInput === undefined) {
+      // With skipShadows the app runs each task later with its own handlers, so none are needed
+      // to hand it over; the coverage check uses the handlers it passed, if any.
+      const deferred = options.skipShadows === true;
+      if ((!deferred && handlers.length === 0) || userInput === undefined) {
         logOnce(
           'debug',
           `${key}\0shadows-no-input`,
@@ -844,7 +847,7 @@ function startRun(
         key,
         evaluation,
         { userInput, context: userContext, variables: options.variables, history },
-        handlers,
+        deferred && handlers.length === 0 ? undefined : handlers,
         options.shadowTimeoutSeconds ?? DEFAULT_SHADOW_TIMEOUT_SECONDS,
       );
       for (const task of tasks) {
