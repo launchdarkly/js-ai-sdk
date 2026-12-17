@@ -1741,3 +1741,140 @@ describe('shadow event keys', () => {
     expect(served.map((e) => e[0])).toEqual([metricKey]);
   });
 });
+
+/** A shadow handler that stops at a gate, so a test can replace the client while the shadow is in flight. */
+function gatedShadow(opts: { fail?: boolean } = {}) {
+  let release!: () => void;
+  let enter!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const started = new Promise<void>((r) => {
+    enter = r;
+  });
+  const handler = (async () => {
+    enter();
+    await gate;
+    if (opts.fail) throw new Error('gated shadow failed');
+    return { output: 'shadow answer', usage: { input_tokens: 3, output_tokens: 2 } };
+  }) as ProviderHandler;
+  handler.providesFor = ['ShadowProvider', 'messages'];
+  return { handler, started, release };
+}
+
+const settle = () => new Promise((r) => setTimeout(r, 20));
+const shadowKeys = (client: FakeClient) => events(client).filter((e) => e[0].startsWith('$ld:ai-shadow:'));
+
+describe('a shadow that outlives its client', () => {
+  it('tracks nothing on the client installed after it began (background shadow)', async () => {
+    const client1 = await use(makeClient(variationA()));
+    const gated = gatedShadow({ fail: true });
+    await config({ key: 'flag', handler: [recorder('TestProvider').handler, gated.handler] }).invoke('hi', CONTEXT);
+    await gated.started;
+    await shutdown();
+    const client2 = await use(makeClient(variationA()));
+    gated.release();
+    await settle();
+    expect(shadowKeys(client2)).toEqual([]);
+    expect(shadowKeys(client1)).toEqual([]);
+  });
+
+  it('tracks nothing on the client installed after it began (stream shadow)', async () => {
+    const client1 = await use(makeClient(variationA()));
+    const gated = gatedShadow();
+    await collect(
+      await config({ key: 'flag', handler: [recorder('TestProvider').handler, gated.handler] }).stream('hi', CONTEXT),
+    );
+    await gated.started;
+    await shutdown();
+    const client2 = await use(makeClient(variationA()));
+    gated.release();
+    await settle();
+    expect(shadowKeys(client2)).toEqual([]);
+    expect(shadowKeys(client1)).toEqual([]);
+  });
+
+  it('keeps its own result when it finishes on a replaced client (deferred runShadow)', async () => {
+    const task = await deferredTask(makeClient(variationA()));
+    const gated = gatedShadow({ fail: true });
+    const pending = runShadow(task, [gated.handler]);
+    await gated.started;
+    await shutdown();
+    const client2 = await use(makeClient(variationA()));
+    gated.release();
+    const result = await pending;
+    expect(result.error).toBe('gated shadow failed');
+    expect(shadowKeys(client2)).toEqual([]);
+  });
+
+  it('runs no judge and tracks no judge score on the client installed after it began', async () => {
+    const task = await judgedTask(twoJudgeClient());
+    let release!: () => void;
+    let enter!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const started = new Promise<void>((r) => {
+      enter = r;
+    });
+    const first = recorder('JudgeProvider', '{"score":0.8,"reasoning":"fine"}');
+    const firstHandler = (async (...args: Parameters<ProviderHandler>) => {
+      enter();
+      await gate;
+      return first.handler(...args);
+    }) as ProviderHandler;
+    firstHandler.providesFor = first.handler.providesFor;
+    const tone = recorder('ToneProvider', '{"score":0.6,"reasoning":"calm"}');
+    const pending = runShadow(task, [recorder('ShadowProvider', 'shadow answer').handler, firstHandler, tone.handler]);
+    await started;
+    await shutdown();
+    const client2 = await use(twoJudgeClient());
+    release();
+    const result = await pending;
+    expect(result.error).toBeUndefined();
+    expect(shadowKeys(client2)).toEqual([]);
+    expect(tone.calls).toHaveLength(0);
+    expect(client2.variation).not.toHaveBeenCalledWith(TONE_JUDGE_KEY, expect.anything(), expect.anything());
+  });
+
+  it('still tracks on its own client when nothing replaces it, and a later call tracks on the new client', async () => {
+    const client1 = makeClient(variationA());
+    await invoke(client1);
+    expect(shadowKeys(client1).map((e) => e[0])).toContain('$ld:ai-shadow:generation:success');
+
+    await shutdown();
+    const client2 = await use(makeClient(variationA()));
+    await config({
+      key: 'flag',
+      handler: [recorder('TestProvider').handler, recorder('ShadowProvider').handler],
+    }).invoke('again', CONTEXT);
+    await waitForShadowsForTesting();
+    expect(primaryEvents(client2).map((e) => e[0])).toContain('$ld:ai:generation:success');
+    expect(shadowKeys(client2).map((e) => e[0])).toContain('$ld:ai-shadow:generation:success');
+  });
+
+  it.each([
+    ['fails', true, 'gated shadow failed'],
+    ['succeeds', false, undefined],
+  ])('keeps its own result, and throws nothing, when shutdown() lands and no client follows (%s)', async (_n, fail, error) => {
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    process.on('unhandledRejection', onRejection);
+    try {
+      const client1 = makeClient(variationA());
+      const task = await deferredTask(client1);
+      const gated = gatedShadow({ fail });
+      const pending = runShadow(task, [gated.handler]);
+      await gated.started;
+      await shutdown();
+      gated.release();
+      const result = await pending;
+      await settle();
+      expect(result.error).toBe(error);
+      expect(shadowKeys(client1)).toEqual([]);
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onRejection);
+    }
+  });
+});
