@@ -387,6 +387,14 @@ const MAX_TURNS_POLL_MS = 2000;
  */
 const MAX_TURNS_SETTLE_MS = 250;
 
+/**
+ * How long a run waits after `Stop` for its final response to reach the transcript. Older CLIs
+ * (Claude Code 2.1.220, bundled with Agent SDK 0.3.220) write it only after the hook returns.
+ * Inside the core's 2-second bound on a fallback's cleanup, so a `shutdown()` during the wait still
+ * ends the run as a success.
+ */
+const STOP_POLL_MS = 1500;
+
 /** The text Claude Code writes to the transcript when the user interrupts a turn. */
 const INTERRUPT_MARKER = '[Request interrupted by user';
 
@@ -698,9 +706,30 @@ function withTrackingHooks(
             const entry = runs.get(input.session_id);
             if (!entry) return;
             runs.delete(input.session_id);
+            const finalMessage = input.last_assistant_message;
+            const end = (turns: Turn[]) => {
+              emitChatSpans(entry.run, turns, modelName(), captureContent);
+              entry.run.succeed(finalMessage ?? turns.at(-1)?.text ?? '');
+            };
             const turns = await readTurns(input.transcript_path, entry.transcriptOffset);
-            emitChatSpans(entry.run, turns, modelName(), captureContent);
-            entry.run.succeed(input.last_assistant_message ?? turns.at(-1)?.text ?? '');
+            if (finalResponseWritten(turns, finalMessage)) {
+              end(turns);
+              return;
+            }
+            // An older CLI writes the final response after this hook returns, so the hook returns
+            // now and the run ends once the response is in the transcript, or after a bounded wait
+            // with the turns it has.
+            const done = (async () => {
+              const deadline = Date.now() + STOP_POLL_MS;
+              let latest = turns;
+              while (!finalResponseWritten(latest, finalMessage) && Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 50));
+                latest = await readTurns(input.transcript_path, entry.transcriptOffset);
+              }
+              end(latest);
+            })();
+            entry.run.ending(done);
+            void done.catch(() => {});
           }),
         ],
       },
@@ -761,6 +790,19 @@ function withTrackingHooks(
     merged[event] = [...(codeHooks?.[event] ?? []), ...matchers];
   }
   return merged;
+}
+
+/**
+ * Whether the run's final response is in the transcript: its last response calls no tool and, when
+ * the `Stop` hook gave the final message, holds all of its text.
+ */
+function finalResponseWritten(turns: Turn[], finalMessage: string | undefined): boolean {
+  const last = turns.at(-1);
+  if (!last) return false;
+  if (last.content.some((block) => (block as { type?: unknown }).type === 'tool_use')) return false;
+  if (finalMessage === undefined) return true;
+  const squash = (text: string) => text.replace(/\s+/g, '');
+  return squash(last.text) === squash(finalMessage);
 }
 
 /** One model response, read from the session transcript. */

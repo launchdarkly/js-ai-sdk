@@ -545,6 +545,13 @@ describe('tracking a run', () => {
     await new Promise((r) => setTimeout(r, 400));
     expect(names(client)).not.toContain('$ld:ai:generation:error');
     await fire(copy, 'PostToolUse', { tool_name: 'Read', tool_input: {}, tool_response: 'ok', tool_use_id: 't-b' });
+    assistant(
+      'm2',
+      'claude-haiku-4-5',
+      { input_tokens: 4, output_tokens: 1 },
+      [{ type: 'text', text: 'Done.' }],
+      '2026-01-01T00:00:03.000Z',
+    );
     await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
     expect(names(client)).toContain('$ld:ai:generation:success');
   });
@@ -608,6 +615,13 @@ describe('tracking a run', () => {
     await fire(copy, 'UserPromptSubmit', { prompt: 'second' });
     expect(names(client)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
     expect(roots()[0].attributes['error.type']).toBe(type);
+    assistant(
+      'm-second',
+      'claude-haiku-4-5',
+      { input_tokens: 2, output_tokens: 1 },
+      [{ type: 'text', text: 'Second.' }],
+      '2026-01-01T00:00:03.000Z',
+    );
     await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Second.' });
     expect(names(client).filter((n) => n === '$ld:ai:generation:success')).toHaveLength(1);
   });
@@ -784,6 +798,81 @@ describe('tracking a run', () => {
     await waitForCodeRunsForTesting();
     expect(judgeCalls).toEqual([]);
     expect(tasks).toEqual([]);
+  });
+});
+
+describe('a final response the CLI writes after Stop', () => {
+  // Claude Code 2.1.220 (Agent SDK 0.3.220) fires Stop, then writes the final response.
+  const runToStop = async (copy: Options) => {
+    await fire(copy, 'UserPromptSubmit', { prompt: 'Use the tool, then say done.' });
+    line({ type: 'user', timestamp: '2026-01-01T00:00:00.000Z', message: { content: 'Use the tool, then say done.' } });
+    assistant(
+      'm1',
+      'claude-haiku-4-5',
+      { input_tokens: 10, output_tokens: 132 },
+      [{ type: 'tool_use', id: 't1', name: 'mcp__tools__lookup', input: { q: 'x' } }],
+      '2026-01-01T00:00:01.000Z',
+    );
+    await fire(copy, 'PreToolUse', { tool_name: 'mcp__tools__lookup', tool_input: { q: 'x' }, tool_use_id: 't1' });
+    await fire(copy, 'PostToolUse', {
+      tool_name: 'mcp__tools__lookup',
+      tool_input: { q: 'x' },
+      tool_response: 'found',
+      tool_use_id: 't1',
+    });
+    await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+  };
+  const writeFinal = () =>
+    assistant(
+      'm2',
+      'claude-haiku-4-5',
+      { input_tokens: 8, output_tokens: 32 },
+      [{ type: 'text', text: 'Done.' }],
+      '2026-01-01T00:00:03.000Z',
+    );
+
+  it('counts the final turn when Claude Code writes it to the transcript after the Stop hook returns', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await runToStop(copy);
+    // The hook has returned, and the run waits for the final response.
+    expect(names(client)).not.toContain('$ld:ai:generation:success');
+    writeFinal();
+    await vi.waitFor(() => expect(names(client)).toContain('$ld:ai:generation:success'));
+    await waitForCodeRunsForTesting();
+
+    // Both responses are counted: 10 + 8 input and 132 + 32 output, not only the one written before Stop.
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:input')?.[2]).toBe(18);
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:output')?.[2]).toBe(164);
+    const [rootSpan] = roots();
+    const chats = spans().filter(
+      (s) => s.parentSpanContext?.spanId === rootSpan.spanContext().spanId && s.name.startsWith('chat '),
+    );
+    expect(chats).toHaveLength(2);
+  });
+
+  it('ends the run as a success with the turns it has when the final response never arrives', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await runToStop(copy);
+    await vi.waitFor(() => expect(names(client)).toContain('$ld:ai:generation:success'), { timeout: 3000 });
+    expect(names(client)).not.toContain('$ld:ai:generation:error');
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:input')?.[2]).toBe(10);
+  });
+
+  it('ends the run as a success, not unfinished, when shutdown() comes during the wait', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), { ...ARGS, runTimeoutSeconds: 600 });
+    await runToStop(copy);
+    setTimeout(writeFinal, 30);
+    let atFlush: string[] = [];
+    client.flush.mockImplementation(async () => {
+      atFlush = names(client);
+    });
+    await shutdown();
+    expect(atFlush).toContain('$ld:ai:generation:success');
+    expect(atFlush).not.toContain('$ld:ai:generation:error');
+    expect(events(client).find(([n]) => n === '$ld:ai:tokens:input')?.[2]).toBe(18);
   });
 });
 

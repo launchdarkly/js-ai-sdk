@@ -154,6 +154,7 @@ export async function resolvePrompt<P extends string | Message[]>(
     providerName: (config) => semconvProvider(config.provider?.name),
     codePrompt: typeof prompt === 'string' ? prompt : systemPromptText(prompt),
     codeModel: args.model,
+    codeProvider: args.provider,
   });
   if (resolution.source === 'fallback' || !resolution.config) return fallback();
 

@@ -245,8 +245,10 @@ export type CodeDefinedArgs = {
   ownHandler?: ProviderHandler;
   /** The code's prompt text, for the drift signal. `undefined` when it is dynamic (a callable). */
   codePrompt?: string;
-  /** The code's model name, for the drift signal. */
+  /** The code's model name, for the drift signal, and the model a linked run reports. */
   codeModel?: string;
+  /** The code's provider name, which a linked run reports. The config's when absent. */
+  codeProvider?: string;
 };
 
 /** How a run starts. Every field is optional: a framework may report its input later. */
@@ -301,6 +303,13 @@ export type CodeRun = {
   holdAfterSuccess(): void;
   /** Lets the held judges and shadows start: the framework's runner is returning to the app. */
   releaseAfterSuccess(): void;
+  /**
+   * Says the framework has seen the run end and is reading its last signals, such as a response
+   * the CLI writes after its `Stop` hook. A fallback that fires first (`shutdown()`, `beforeExit`)
+   * waits for `done`, for at most {@link UNFINISHED_CLEANUP_MS}, so a run that ended is not reported
+   * unfinished. It ends the run only if `done` did not.
+   */
+  ending(done: Promise<unknown>): void;
   /**
    * Ends the run as a failure, at once. `error.type` on the root is `type` when given, `cancelled`
    * with `cancelled: true`, and otherwise the error's class name (see `failureErrorType`).
@@ -603,7 +612,22 @@ function startRun(
   const { options } = args;
   const { key, context: userContext } = options;
   const captureContent = resolution.captureContent;
-  const trackData: TrackData = makeRunTrackData({ configKey: key, config: served.config, meta: served.meta });
+  // A linked run runs the code's model, so its events and root name that model, not the
+  // variation's. When the two differ, the variation's model stamps would credit the wrong model.
+  const linked = resolution.source === 'linked';
+  const codeModel = linked && args.codeModel ? args.codeModel : undefined;
+  const codeProvider = linked && args.codeProvider ? args.codeProvider : undefined;
+  const runConfig: AiConfigRep = {
+    ...served.config,
+    model: { ...served.config.model, ...(codeModel !== undefined && { name: codeModel }) },
+    ...(codeProvider !== undefined && { provider: { ...served.config.provider, name: codeProvider } }),
+  };
+  const modelName = runConfig.model.name;
+  const trackData: TrackData = makeRunTrackData({ configKey: key, config: runConfig, meta: served.meta });
+  if (modelName !== served.config.model.name) {
+    delete trackData.modelKey;
+    delete trackData.modelVersion;
+  }
   const parent = start.parentContext ?? otelContext.active();
   const span: Span = trace.getTracer(args.tracerName).startSpan('invoke_agent', undefined, parent);
   const rootContext = trace.setSpan(parent, span);
@@ -632,7 +656,7 @@ function startRun(
   safely('root span', () => {
     noteAiInvocation();
     span.setAttribute('gen_ai.operation.name', 'invoke_agent');
-    setModelIdentityAttributes(span, args.providerName(served.config), served.config.model.name);
+    setModelIdentityAttributes(span, args.providerName(runConfig), modelName);
     setLdSpanAttributes(span, {
       __ld: trackData,
       ldContext: userContext,
@@ -692,8 +716,26 @@ function startRun(
     });
   };
 
+  // Set by ending(): the framework is ending the run, and the fallback waits for it first.
+  let ending: Promise<unknown> | undefined;
+
   const state: RunState = {
     unfinished() {
+      if (ended) return Promise.resolve();
+      if (ending) {
+        const done = ending;
+        ending = undefined;
+        let bound: ReturnType<typeof setTimeout> | undefined;
+        return Promise.race([
+          done.catch(() => {}),
+          new Promise((resolve) => {
+            bound = setTimeout(resolve, UNFINISHED_CLEANUP_MS);
+          }),
+        ]).then(() => {
+          clearTimeout(bound);
+          return state.unfinished();
+        });
+      }
       if (!finish()) return Promise.resolve();
       const error = new Error('The run reported no end: it failed, or was abandoned.');
       const end = () => endFailed(error, 'run_unfinished', lastSignalAt - startedAt);
@@ -870,6 +912,9 @@ function startRun(
     releaseAfterSuccess() {
       afterRun?.release();
     },
+    ending(done) {
+      if (!ended) ending = done;
+    },
     succeed(output, { outputKnown = true } = {}) {
       if (!finish()) return;
       const text = outputText(output);
@@ -877,7 +922,7 @@ function startRun(
       track('$ld:ai:generation:success', 1);
       trackTokens();
       safely('root span', () => {
-        span.setAttribute('gen_ai.response.model', served.config.model.name);
+        span.setAttribute('gen_ai.response.model', modelName);
         setUsageSpanAttributes(span, usage);
         setOutputContentAttributes(span, captureContent, [
           { role: 'assistant', parts: [{ type: 'text', content: text }] },

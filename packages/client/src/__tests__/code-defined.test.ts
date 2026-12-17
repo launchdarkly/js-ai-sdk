@@ -422,6 +422,58 @@ describe('resolvePrompt: the drift signal', () => {
     await resolvePrompt('A newer code prompt.', ARGS);
     expect(codeLogs('info')).toHaveLength(1);
   });
+
+  it("names the model the code ran, not the linked variation's, on its events and root span", async () => {
+    // The variation says gpt-4o. The code runs gpt-4o-mini, so the run has drifted.
+    const client = makeClient({
+      'prompt-key': variation('code', { model: { name: 'gpt-4o' } }, { modelKey: 'gpt-4o-key', modelVersion: 2 }),
+    });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, { ...ARGS, model: 'gpt-4o-mini', provider: 'OpenAI' });
+    expect(resolved.source).toBe('linked');
+    await resolved.track(() => chatResponse(), { input: 'hi' });
+    await waitForCodeRunsForTesting();
+
+    const named = new Set(events(client).map(([, data]) => data.modelName));
+    expect([...named], "events name the variation's model, but the code ran gpt-4o-mini").toEqual(['gpt-4o-mini']);
+    // The variation's model-config stamps name a model that did not run, so they are dropped.
+    for (const [, data] of events(client)) {
+      expect(data.modelKey).toBeUndefined();
+      expect(data.modelVersion).toBeUndefined();
+    }
+    const rootSpan = exporter.getFinishedSpans().find((span) => span.name === 'invoke_agent');
+    expect(rootSpan?.attributes['gen_ai.request.model'], "the root span names the variation's model").toBe(
+      'gpt-4o-mini',
+    );
+    expect(rootSpan?.attributes['gen_ai.response.model']).toBe('gpt-4o-mini');
+  });
+
+  it("keeps the variation's model and stamps when the code runs the same model", async () => {
+    const meta = { modelKey: 'gpt-4o-key', modelVersion: 2 };
+    const client = makeClient({ 'prompt-key': variation('code', {}, meta) });
+    await initClient(client);
+    const same = await resolvePrompt(CODE_PROMPT, { ...ARGS, model: 'gpt-4o', provider: 'OpenAI' });
+    await same.track(() => chatResponse());
+    await waitForCodeRunsForTesting();
+    for (const [, data] of events(client)) {
+      expect(data.modelName).toBe('gpt-4o');
+      expect(data.modelKey).toBe('gpt-4o-key');
+      expect(data.modelVersion).toBe(2);
+    }
+  });
+
+  it("names the served variation's model when the variation is not the linked one", async () => {
+    const served = makeClient({
+      'prompt-key': variation('other', {}, { modelKey: 'gpt-4o-key', modelVersion: 2 }),
+    });
+    await initClient(served);
+    const other = await resolvePrompt(CODE_PROMPT, { ...ARGS, model: 'gpt-4o-mini', provider: 'OpenAI' });
+    expect(other.source).toBe('variation');
+    await other.track(() => chatResponse());
+    await waitForCodeRunsForTesting();
+    expect(new Set(events(served).map(([, data]) => data.modelName))).toEqual(new Set(['gpt-4o']));
+    expect(root().attributes['gen_ai.request.model']).toBe('gpt-4o');
+  });
 });
 
 const root = (): ReadableSpan => {
