@@ -1,6 +1,6 @@
 /**
  * Google ADK agents handler tests.
- * Reference: TESTING.md §1 and §2.x Google ADK, Appendix A.15.
+ * Google ADK agents handler tests.
  * The ADK runtime is mocked. These tests must not open a network connection.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -498,13 +498,13 @@ describe('run, tools, and telemetry', () => {
     expect(String(rootSpan.attributes['gen_ai.system_instructions'])).toContain('Be helpful.');
   });
 
-  it('fails an open tool span when the runner throws', async () => {
+  it('fails an open tool span with tool_error label when the runner throws', async () => {
     const toolSpan = recordingSpan();
     spans.startToolSpan.mockReturnValue(toolSpan);
     created.touchTool = true;
     created.explode = new Error('runner broke');
     await expect(createGoogleAdkAgentsHandler()(baseConfig, 'hello')).rejects.toThrow('runner broke');
-    expect(spans.failSpan).toHaveBeenCalledWith(toolSpan, expect.any(Error));
+    expect(toolSpan.attributes['error.type']).toBe('tool_error');
   });
 
   it('maps image history to inlineData', () => {
@@ -634,5 +634,82 @@ describe('streaming', () => {
     expect(rootSpan.attributes['launchdarkly.stream.abandoned']).toBe(true);
     expect(rootSpan.attributes['launchdarkly.run.cancelled']).toBe(true);
     expect(rootSpan.attributes['error.type']).toBe('cancelled');
+  });
+
+  it('throws when the stream yields an event with errorCode', async () => {
+    created.events = [
+      {
+        final: false,
+        partial: false,
+        errorCode: 'RESOURCE_EXHAUSTED',
+        errorMessage: 'Quota exceeded',
+        content: undefined,
+        usageMetadata: undefined,
+      },
+    ];
+    const handler = createGoogleAdkAgentsHandler();
+    await expect(async () => {
+      for await (const _event of handler.stream(baseConfig, 'hello')) {
+        // drain
+      }
+    }).rejects.toThrow(/RESOURCE_EXHAUSTED/);
+  });
+});
+
+describe('model error events', () => {
+  it('throws on an errorCode event in blocking collect', async () => {
+    created.events = [
+      {
+        final: false,
+        partial: false,
+        errorCode: 'INTERNAL',
+        errorMessage: 'Server error',
+        content: undefined,
+        usageMetadata: undefined,
+      },
+    ];
+    await expect(createGoogleAdkAgentsHandler()(baseConfig, 'hello')).rejects.toThrow(/INTERNAL.*Server error/);
+  });
+
+  it('writes finishRootSpan usage on a failed run', async () => {
+    created.events = [
+      finalEvent('partial', { promptTokenCount: 5, candidatesTokenCount: 3, totalTokenCount: 8 }),
+      {
+        final: false,
+        partial: false,
+        errorCode: 'INTERNAL',
+        errorMessage: 'fail',
+        content: undefined,
+        usageMetadata: undefined,
+      },
+    ];
+    const rootSpan = recordingSpan();
+    spans.startRootSpan.mockReturnValue(rootSpan);
+    await expect(createGoogleAdkAgentsHandler()(baseConfig, 'hello')).rejects.toThrow(/INTERNAL/);
+    expect(spans.finishRootSpan).toHaveBeenCalledWith(rootSpan, baseConfig, {
+      input: 5,
+      output: 3,
+      cacheRead: 0,
+      cacheCreation: 0,
+    });
+  });
+
+  it('marks tool spans as tool_error via onToolErrorCallback', async () => {
+    await createGoogleAdkAgentsHandler()(baseConfig, 'hello');
+    const plugin = created.runners[0]?.plugins[0] as {
+      beforeToolCallback: (args: unknown) => Promise<unknown>;
+      onToolErrorCallback: (args: unknown) => Promise<unknown>;
+    };
+    await plugin.beforeToolCallback({
+      tool: { name: 'lookup' },
+      toolContext: { functionCallId: 'call-1' },
+    });
+    await plugin.onToolErrorCallback({
+      tool: { name: 'lookup' },
+      toolContext: { functionCallId: 'call-1' },
+      error: new Error('tool broke'),
+    });
+    const toolSpan = spans.startToolSpan.mock.results.at(-1)?.value as { attributes: Record<string, unknown> };
+    expect(toolSpan.attributes['error.type']).toBe('tool_error');
   });
 });

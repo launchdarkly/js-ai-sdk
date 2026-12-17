@@ -97,7 +97,7 @@ export function finishReasonOf(llmResponse: { finishReason?: unknown } | undefin
 
 export function failSpan(span: Span | undefined, error: unknown, tracker?: Set<Span>): void {
   if (!span) return;
-  // error.type, http.response.status_code, and run.cancelled for a cancellation (§1.5, §3.10a).
+  // error.type, http.response.status_code, and run.cancelled for a cancellation.
   markSpanFailed(span, error);
   if (tracker) endSpanOnce(span, tracker);
   else span.end();

@@ -31,6 +31,7 @@ import { usageCounts } from './spans.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
 const TRACER = '@launchdarkly/ai-google-adk-agents';
+const warnedNativeKeys = new Set<string>();
 
 export interface AdkGraphNode {
   key: string;
@@ -177,12 +178,9 @@ export function toAdkAgents(
             );
             inFlight = undefined;
           }
-          getClient().track(
-            '$ld:ai:graph:invocation_failure',
-            ldContext as never,
-            makeGraphTrackData(def.key, runId),
-            1,
-          );
+          const graphData = makeGraphTrackData(def.key, runId);
+          getClient().track('$ld:ai:graph:duration:total', ldContext as never, graphData, Date.now() - started);
+          getClient().track('$ld:ai:graph:invocation_failure', ldContext as never, graphData, 1);
         }
         throw error;
       } finally {
@@ -307,7 +305,15 @@ function visit(
     const native = nativeOf(fn);
     if (native) {
       const builtin = (adk as unknown as Record<string, unknown>)[native.toolName];
-      if (builtin && builtin !== FunctionTool) tools.push(builtin as FunctionTool);
+      if (builtin && builtin !== FunctionTool) {
+        tools.push(builtin as FunctionTool);
+      } else if (!warnedNativeKeys.has(native.toolName)) {
+        warnedNativeKeys.add(native.toolName);
+        // biome-ignore lint/suspicious/noConsole: no logger abstraction; a missing export must be visible
+        console.warn(
+          `[LaunchDarkly] NativeTool "${native.toolName}" has no matching export in @google/adk; the real export name may differ (e.g. google_search → googleSearch).`,
+        );
+      }
       continue;
     }
     if (!isFunctionTool(toolName, fn)) continue;
@@ -394,6 +400,10 @@ async function runAgent(
     newMessage: { role: 'user', parts: [{ text: userInput ?? '' }] },
   })) {
     if (event.partial) continue;
+    const typed = event as { errorCode?: unknown; errorMessage?: unknown };
+    if (typed.errorCode) {
+      throw new Error(`ADK model error ${typed.errorCode}${typed.errorMessage ? `: ${typed.errorMessage}` : ''}`);
+    }
     const delta = usageCounts((event as { usageMetadata?: unknown }).usageMetadata);
     onUsage?.(delta);
     usage = {

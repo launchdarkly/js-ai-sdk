@@ -8,7 +8,7 @@ import {
 /**
  * Gemini `GenerateContentConfig` generation settings this package takes from
  * `config.model.parameters`, after camelizing. Credentials, endpoints, `httpOptions`,
- * `safetySettings`, `labels`, tools, and structured-output fields are never forwarded (§1.12).
+ * `safetySettings`, `labels`, tools, and structured-output fields are never forwarded.
  */
 export const FORWARDED_GENERATE_CONTENT_KEYS = [
   'frequencyPenalty',

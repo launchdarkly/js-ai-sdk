@@ -1,5 +1,5 @@
 /**
- * Graph convenience wrapper. Reference: TESTING.md §2.1 and §2.x.4.
+ * Graph convenience wrapper tests.
  */
 import { describe, expect, it, vi } from 'vitest';
 

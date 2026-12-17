@@ -1,5 +1,5 @@
 /**
- * TESTING.md §3.27 — `$ld:ai:sdk:usage` for google-adk-agents.
+ * `$ld:ai:sdk:usage` for google-adk-agents.
  */
 
 import type { LDClientInterface, LDContext } from '@launchdarkly/ai-server';
@@ -33,7 +33,7 @@ async function settle(value: unknown): Promise<void> {
   }
 }
 
-describe('§3.27 google-adk-agents helper usage', () => {
+describe('google-adk-agents helper usage', () => {
   let client: ReturnType<typeof fakeClient>;
 
   beforeEach(async () => {

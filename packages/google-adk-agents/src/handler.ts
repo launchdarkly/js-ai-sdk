@@ -27,10 +27,12 @@ import {
   isFunctionTool,
   type LDContext,
   type Message,
+  markSpanFailed,
   NATIVE_TOOL_KEY,
   NativeTool,
   type ProviderHandler,
   parseTemplate,
+  reportSpentUsage,
   reportUsage,
   type SpanUsage,
   setInputContentAttributes,
@@ -57,6 +59,7 @@ import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
 const GOOGLE_PROVIDERS = new Set(['google', 'gemini', 'vertex', 'google-genai', 'gcp.gemini']);
 const APP_NAME = 'launchdarkly';
+const warnedNativeKeys = new Set<string>();
 
 export type AdkPart = { text?: string; inlineData?: { mimeType: string; data: string } };
 export type AdkContent = { role: string; parts: AdkPart[] };
@@ -81,6 +84,11 @@ class LaunchDarklyTelemetryPlugin extends BasePlugin {
   private nativeStubs = new Map<string, () => unknown>();
   private instruction = '';
   private messages: Message[] = [];
+  /** Set by the handler when the run's signal aborts. */
+  runAborted = false;
+  /** The last model error captured by `onModelErrorCallback`, so a silent errorCode
+   *  event in the stream loop can re-throw the real provider error (which may be an AbortError). */
+  lastModelError: Error | undefined;
 
   constructor(
     private readonly ldConfig: AiConfigRep,
@@ -133,6 +141,7 @@ class LaunchDarklyTelemetryPlugin extends BasePlugin {
   }
 
   override async onModelErrorCallback({ error }: { error: Error }): Promise<undefined> {
+    this.lastModelError = error;
     const span = this.modelSpan;
     this.modelSpan = undefined;
     failSpan(span, error);
@@ -185,7 +194,8 @@ class LaunchDarklyTelemetryPlugin extends BasePlugin {
     const id = callId(toolContext, tool.name);
     const span = this.toolSpans.get(id) ?? startToolSpan(tool.name, id, this.parent);
     this.toolSpans.delete(id);
-    failSpan(span, error);
+    markSpanFailed(span, error, this.runAborted ? 'cancelled' : 'tool_error');
+    span.end();
     return { error: error.message };
   }
 
@@ -194,7 +204,10 @@ class LaunchDarklyTelemetryPlugin extends BasePlugin {
       failSpan(this.modelSpan, error);
       this.modelSpan = undefined;
     }
-    for (const span of this.toolSpans.values()) failSpan(span, error);
+    for (const span of this.toolSpans.values()) {
+      markSpanFailed(span, error, this.runAborted ? 'cancelled' : 'tool_error');
+      span.end();
+    }
     this.toolSpans.clear();
   }
 
@@ -245,6 +258,16 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
       const plugin = new LaunchDarklyTelemetryPlugin(ldConfig, parentOf(root), captureContent);
       const { instruction, turns } = rootInput(ldConfig, variables, history, userInput);
       let rootEnded = false;
+      let spentUsage: Usage | undefined;
+      const signal = reportSpentUsage(variables, () => (spentUsage ? toSpanUsage(spentUsage) : undefined));
+      if (signal)
+        signal.addEventListener(
+          'abort',
+          () => {
+            plugin.runAborted = true;
+          },
+          { once: true },
+        );
       try {
         if (captureContent) {
           setInputContentAttributes(root, true, {
@@ -262,17 +285,24 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
           options,
           vertex,
           ldConfig.outputFormat,
+          (u) => {
+            spentUsage = u;
+          },
         );
+        spentUsage = usage;
         if (captureContent) setOutputContentAttributes(root, true, [textMessage('assistant', output)]);
         finishRootSpan(root, ldConfig, toSpanUsage(usage));
         endSpan(root);
         rootEnded = true;
         return { output, usage };
       } catch (error) {
-        plugin.closeOpenSpans(error);
-        failSpan(root, error);
+        const failure = signal?.aborted ? signal.reason : error;
+        plugin.runAborted = plugin.runAborted || !!signal?.aborted;
+        plugin.closeOpenSpans(failure);
+        if (spentUsage) finishRootSpan(root, ldConfig, toSpanUsage(spentUsage));
+        failSpan(root, failure);
         rootEnded = true;
-        throw error;
+        throw failure;
       } finally {
         plugin.abandonOpenSpans();
         if (!rootEnded) endSpanOnce(root, new Set(), true);
@@ -291,6 +321,16 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
       const { instruction, turns } = rootInput(ldConfig, variables, history, userInput);
       let rootEnded = false;
       let completed = false;
+      let spentUsage: Usage | undefined;
+      const signal = reportSpentUsage(variables, () => (spentUsage ? toSpanUsage(spentUsage) : undefined));
+      if (signal)
+        signal.addEventListener(
+          'abort',
+          () => {
+            plugin.runAborted = true;
+          },
+          { once: true },
+        );
       try {
         if (captureContent) {
           setInputContentAttributes(root, true, {
@@ -298,7 +338,7 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
             messages: spanMessagesOf(turns),
           });
         }
-        // Streaming ignores outputFormat (§1.9).
+        // Streaming ignores outputFormat.
         const runner = await openRun(
           ldConfig,
           userInput,
@@ -310,7 +350,7 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
           vertex,
           undefined,
         );
-        // §1.8 / §2.x.2: done.output concatenates every streaming turn; blocking keeps last only.
+        // done.output concatenates every streaming turn; blocking keeps last only.
         let output = '';
         let turnHadPartials = false;
         let usage = zeroUsage();
@@ -330,7 +370,9 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
             }
             continue;
           }
+          throwOnErrorEvent(event as { errorCode?: unknown; errorMessage?: unknown }, plugin);
           usage = addUsage(usage, event.usageMetadata);
+          spentUsage = usage;
           // Final-only turns (e.g. post-tool) never streamed partials — emit and append once.
           if (isFinalResponse(event) && text && !turnHadPartials) {
             yield { type: 'chunk', text };
@@ -345,15 +387,19 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
         completed = true;
         yield { type: 'done', output, usage };
       } catch (error) {
-        plugin.closeOpenSpans(error);
-        failSpan(root, error);
+        const failure = signal?.aborted ? signal.reason : error;
+        plugin.runAborted = plugin.runAborted || !!signal?.aborted;
+        plugin.closeOpenSpans(failure);
+        if (spentUsage) finishRootSpan(root, ldConfig, toSpanUsage(spentUsage));
+        failSpan(root, failure);
         rootEnded = true;
-        throw error;
+        throw failure;
       } finally {
         plugin.abandonOpenSpans();
         if (!completed && !rootEnded) {
+          if (spentUsage) finishRootSpan(root, ldConfig, toSpanUsage(spentUsage));
           // A consumer that stopped reading before `done` abandoned the stream, which is a
-          // cancellation: ERROR, error.type cancelled, run.cancelled and stream.abandoned (§1.8, §3.10a).
+          // cancellation: ERROR, error.type cancelled, run.cancelled and stream.abandoned.
           endSpanOnce(root, new Set(), true);
         }
       }
@@ -436,6 +482,7 @@ async function collect(
   options: GoogleAdkAgentsOptions,
   vertex: Vertex | undefined,
   outputSchema: AiConfigRep['outputFormat'],
+  onUsage?: (usage: Usage) => void,
 ): Promise<{ output: string; usage: Usage }> {
   const runner = await openRun(
     ldConfig,
@@ -456,7 +503,9 @@ async function collect(
     newMessage: userMessage(userInput),
   })) {
     if (event.partial) continue;
+    throwOnErrorEvent(event as { errorCode?: unknown; errorMessage?: unknown }, plugin);
     usage = addUsage(usage, event.usageMetadata);
+    onUsage?.(usage);
     if (isFinalResponse(event)) output = eventText(event);
   }
   return { output, usage };
@@ -551,7 +600,15 @@ function toolsOf(ldConfig: AiConfigRep, handlers: Record<string, ToolFn> | undef
     const native = nativeOf(fn);
     if (native) {
       const exported = (adk as unknown as Record<string, unknown>)[native.toolName];
-      if (exported && exported !== FunctionTool) built.push(exported);
+      if (exported && exported !== FunctionTool) {
+        built.push(exported);
+      } else if (!warnedNativeKeys.has(native.toolName)) {
+        warnedNativeKeys.add(native.toolName);
+        // biome-ignore lint/suspicious/noConsole: no logger abstraction; a missing export must be visible
+        console.warn(
+          `[LaunchDarkly] NativeTool "${native.toolName}" has no matching export in @google/adk; the real export name may differ (e.g. google_search → googleSearch).`,
+        );
+      }
       continue;
     }
     if (!isFunctionTool(spec.name || key, fn)) continue;
@@ -646,7 +703,7 @@ export function geminiSchema(schema: Record<string, unknown>): Record<string, un
   if (properties && typeof properties === 'object') {
     const entries = Object.entries(properties as Record<string, Record<string, unknown>>);
     result.properties = Object.fromEntries(entries.map(([key, value]) => [key, geminiSchema(value)]));
-    // Every property is required; an authored partial list does not survive (Python normalize_output_schema / §1.9).
+    // Every property is required; an authored partial list does not survive (Python normalize_output_schema).
     result.required = entries.map(([key]) => key);
   }
 
@@ -719,6 +776,25 @@ function userMessage(userInput: string | undefined) {
 
 function eventText(event: { content?: { parts?: Array<{ text?: string }> } }): string {
   return (event.content?.parts ?? []).map((part) => part.text ?? '').join('');
+}
+
+/**
+ * @google/adk 2.1 yields events with `errorCode` / `errorMessage` without throwing when the
+ * model errors. Left uncaught, the run would silently succeed with partial output. Prefer the
+ * `Error` from `onModelErrorCallback` (which fires first) so an `AbortError` stays a
+ * cancellation; fall back to a synthesised error from the event fields.
+ */
+function throwOnErrorEvent(
+  event: { errorCode?: unknown; errorMessage?: unknown },
+  plugin: LaunchDarklyTelemetryPlugin,
+): void {
+  if (!event.errorCode) return;
+  const saved = plugin.lastModelError;
+  if (saved) {
+    plugin.lastModelError = undefined;
+    throw saved;
+  }
+  throw new Error(`ADK model error ${event.errorCode}${event.errorMessage ? `: ${event.errorMessage}` : ''}`);
 }
 
 function zeroUsage(): Usage {

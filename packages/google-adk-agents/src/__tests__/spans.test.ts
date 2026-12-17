@@ -1,5 +1,5 @@
 /**
- * Span helpers. Reference: TESTING.md §2.x.3.
+ * Span helpers tests.
  */
 import { trace } from '@opentelemetry/api';
 import { describe, expect, it, vi } from 'vitest';

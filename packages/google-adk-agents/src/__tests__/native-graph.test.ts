@@ -1,5 +1,5 @@
 /**
- * Native ADK workflow adapter. Reference: TESTING.md §2.2 and §2.x.4.
+ * Native ADK graph adapter tests.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -219,7 +219,7 @@ describe('toAdkAgents', () => {
     expect(new Set(success.map(([, , data]) => (data as { runId: string }).runId)).size).toBe(2);
   });
 
-  it('tracks invocation failure and ends the span when the runner throws', async () => {
+  it('tracks invocation failure with duration before the failure event', async () => {
     const { trace } = await import('@opentelemetry/api');
     const span = {
       setAttribute: vi.fn(),
@@ -233,12 +233,22 @@ describe('toAdkAgents', () => {
     await expect(
       toAdkAgents(graphDef() as never).call('hi', { context: { kind: 'user', key: 'user-1' } }),
     ).rejects.toThrow('runner broke');
-    expect(track).toHaveBeenCalledWith('$ld:ai:graph:invocation_failure', expect.anything(), expect.anything(), 1);
-    expect(track.mock.calls.map((call) => call[0])).toContain('$ld:ai:generation:error');
-    expect(track.mock.calls.at(-1)?.[0]).toBe('$ld:ai:graph:invocation_failure');
+    const events = track.mock.calls.map((call) => call[0]);
+    expect(events).toContain('$ld:ai:graph:invocation_failure');
+    expect(events).toContain('$ld:ai:graph:duration:total');
+    expect(events).toContain('$ld:ai:generation:error');
+    // duration:total must come before invocation_failure
+    const durationIdx = events.indexOf('$ld:ai:graph:duration:total');
+    const failIdx = events.indexOf('$ld:ai:graph:invocation_failure');
+    expect(durationIdx).toBeLessThan(failIdx);
     expect(span.setAttribute).toHaveBeenCalledWith('error.type', expect.any(String));
     expect(span.end).toHaveBeenCalled();
     spy.mockRestore();
+  });
+
+  it('throws when the runner throws an ADK model error', async () => {
+    created.explode = new Error('ADK model error INTERNAL: fail');
+    await expect(toAdkAgents(graphDef() as never).call('hi')).rejects.toThrow(/ADK model error/);
   });
 
   it('writes gen_ai.usage attributes on the graph span', async () => {
