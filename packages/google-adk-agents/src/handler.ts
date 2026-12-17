@@ -552,11 +552,7 @@ async function openRun(
     model: resolveModel(ldConfig, options, vertex) as string,
     instruction: instructionOf(ldConfig, variables),
     tools: tools as never,
-    // Gemini does not reliably combine structured output with tools; match the graph
-    // behaviour and skip outputSchema when any tools are present.
-    ...(outputSchema && tools.length === 0
-      ? { outputSchema: geminiSchema(outputSchema as Record<string, unknown>) as never }
-      : {}),
+    ...(outputSchema ? { outputSchema: geminiSchema(outputSchema as Record<string, unknown>) as never } : {}),
     ...(generateContentConfig ? { generateContentConfig: generateContentConfig as never } : {}),
   });
   const runner = new InMemoryRunner({ agent, appName: APP_NAME, plugins: [plugin] });
