@@ -13,6 +13,7 @@ const created = vi.hoisted(() => ({
   runs: 0,
   followTransfer: false,
   explode: null as Error | null,
+  errorEvent: null as { errorCode: string; errorMessage?: string } | null,
 }));
 
 const track = vi.hoisted(() => vi.fn());
@@ -57,6 +58,10 @@ vi.mock('@google/adk', () => {
     async *runAsync() {
       created.runs += 1;
       if (created.explode) throw created.explode;
+      if (created.errorEvent) {
+        yield { final: true, partial: false, ...created.errorEvent };
+        return;
+      }
       if (created.followTransfer && created.runs === 1) {
         const transfer = created.tools.find((tool) => tool.name === 'transfer_to_leaf');
         await Promise.resolve(transfer?.execute());
@@ -122,6 +127,7 @@ beforeEach(() => {
   created.runs = 0;
   created.followTransfer = false;
   created.explode = null;
+  created.errorEvent = null;
   track.mockClear();
 });
 
@@ -300,7 +306,40 @@ describe('toAdkAgents', () => {
     spy.mockRestore();
   });
 
-  it('passes outputFormat as a Gemini schema to the agent', async () => {
+  it('treats a CANCELLED errorCode event as cancellation', async () => {
+    const { trace } = await import('@opentelemetry/api');
+    const span = {
+      setAttribute: vi.fn(),
+      setStatus: vi.fn(),
+      end: vi.fn(),
+      recordException: vi.fn(),
+      addEvent: vi.fn(),
+    };
+    const spy = vi.spyOn(trace, 'getTracer').mockReturnValue({ startSpan: () => span } as never);
+    created.errorEvent = { errorCode: 'CANCELLED', errorMessage: 'aborted' };
+    await expect(
+      toAdkAgents(graphDef() as never).call('hi', { context: { kind: 'user', key: 'u1' } }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(span.setAttribute).toHaveBeenCalledWith('error.type', 'cancelled');
+    expect(span.setAttribute).toHaveBeenCalledWith('launchdarkly.run.cancelled', true);
+    spy.mockRestore();
+  });
+
+  it('passes outputFormat as a Gemini schema on a terminal node', async () => {
+    const def = graphDef();
+    const leaf = def.getNode('leaf') as { config: Record<string, unknown> };
+    leaf.config.outputFormat = {
+      type: 'object',
+      properties: { ok: { type: 'boolean' } },
+    };
+    await toAdkAgents(def as never).call('hi');
+    const leafAgent = created.agents.find((a) => (a.config as { name?: string }).name === 'leaf');
+    const outputSchema = leafAgent?.config.outputSchema as { type?: string; required?: string[] };
+    expect(outputSchema?.type).toBe('OBJECT');
+    expect(outputSchema?.required).toEqual(['ok']);
+  });
+
+  it('skips outputSchema on nodes that still have transfer tools', async () => {
     const def = graphDef();
     def.root!.config.outputFormat = {
       type: 'object',
@@ -308,9 +347,7 @@ describe('toAdkAgents', () => {
     };
     await toAdkAgents(def as never).call('hi');
     const rootAgent = created.agents.find((a) => (a.config as { name?: string }).name === 'root');
-    const outputSchema = rootAgent?.config.outputSchema as { type?: string; required?: string[] };
-    expect(outputSchema?.type).toBe('OBJECT');
-    expect(outputSchema?.required).toEqual(['ok']);
+    expect(rootAgent?.config.outputSchema).toBeUndefined();
   });
 
   it('omits outputSchema when outputFormat is absent', async () => {

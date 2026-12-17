@@ -358,9 +358,12 @@ function visit(
   }
   const config = (node.config ?? {}) as never;
   const generateContentConfig = buildGenerateContentConfig(node.config?.model?.parameters);
-  const outputSchema = node.config?.outputFormat
-    ? geminiSchema(node.config.outputFormat as Record<string, unknown>)
-    : undefined;
+  // Gemini does not reliably combine structured output with tool calling; skip
+  // outputSchema on nodes that still have transfer (or other) tools.
+  const outputSchema =
+    tools.length === 0 && node.config?.outputFormat
+      ? geminiSchema(node.config.outputFormat as Record<string, unknown>)
+      : undefined;
   agents.set(
     node.key,
     new LlmAgent({
@@ -418,6 +421,19 @@ async function runAgent(
     if (event.partial) continue;
     const typed = event as { errorCode?: unknown; errorMessage?: unknown };
     if (typed.errorCode) {
+      const code = String(typed.errorCode);
+      // Model abort often arrives as an errorCode event, not AbortError.
+      if (
+        abortSignal?.aborted ||
+        code === 'CANCELLED' ||
+        code === 'canceled' ||
+        /abort/i.test(String(typed.errorMessage ?? ''))
+      ) {
+        const err =
+          abortSignal?.reason instanceof Error ? abortSignal.reason : new Error(String(typed.errorMessage ?? code));
+        err.name = 'AbortError';
+        throw err;
+      }
       throw new Error(`ADK model error ${typed.errorCode}${typed.errorMessage ? `: ${typed.errorMessage}` : ''}`);
     }
     const delta = usageCounts((event as { usageMetadata?: unknown }).usageMetadata);
