@@ -943,6 +943,125 @@ describe('a final response the CLI writes after Stop', () => {
     expect(spans().filter((s) => s.name.startsWith('chat '))).toHaveLength(3);
   });
 
+  const inputTokens = () =>
+    events(client)
+      .filter(([n]) => n === '$ld:ai:tokens:input')
+      .map(([, d, v]) => [d.runId, v as number] as const);
+  const successes = () => names(client).filter((n) => n === '$ld:ai:generation:success').length;
+
+  it('lets a run waiting after Stop take its late final response before the next run counts it', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await runToStop(copy);
+    await fire(copy, 'UserPromptSubmit', { prompt: 'And again.' });
+    writeFinal();
+    assistant(
+      'm3',
+      'claude-haiku-4-5',
+      { input_tokens: 100, output_tokens: 50 },
+      [{ type: 'text', text: 'Again.' }],
+      '2026-01-01T00:00:05.000Z',
+    );
+    // The next run's Stop comes before the waiting run has read the transcript again.
+    await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Again.' });
+    await vi.waitFor(() => expect(successes()).toBe(2));
+    await waitForCodeRunsForTesting();
+    const [first, second] = inputTokens();
+    expect([first[1], second[1]]).toEqual([18, 100]);
+  });
+
+  it("never takes the next run's answer as its final response, even with the same text", async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await runToStop(copy);
+    await fire(copy, 'UserPromptSubmit', { prompt: 'Say it again.' });
+    // The next run says "Done." too, written after its prompt.
+    const later = new Date(Date.now() + 60_000).toISOString();
+    assistant(
+      'm3',
+      'claude-haiku-4-5',
+      { input_tokens: 100, output_tokens: 50 },
+      [{ type: 'text', text: 'Done.' }],
+      later,
+    );
+    await vi.waitFor(() => expect(successes()).toBe(1));
+    await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+    await vi.waitFor(() => expect(successes()).toBe(2));
+    await waitForCodeRunsForTesting();
+    expect(inputTokens().map(([, v]) => v)).toEqual([10, 100]);
+  });
+
+  it('only takes the first response after the cut as its final, so a later match stays with the next run', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await runToStop(copy);
+    await fire(copy, 'UserPromptSubmit', { prompt: 'Look it up, then say done.' });
+    assistant(
+      'm3',
+      'claude-haiku-4-5',
+      { input_tokens: 100, output_tokens: 50 },
+      [{ type: 'tool_use', id: 't2', name: 'mcp__tools__lookup', input: { q: 'y' } }],
+      '2026-01-01T00:00:05.000Z',
+    );
+    assistant(
+      'm4',
+      'claude-haiku-4-5',
+      { input_tokens: 7, output_tokens: 3 },
+      [{ type: 'text', text: 'Done.' }],
+      '2026-01-01T00:00:06.000Z',
+    );
+    await vi.waitFor(() => expect(successes()).toBe(1));
+    await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+    await vi.waitFor(() => expect(successes()).toBe(2));
+    await waitForCodeRunsForTesting();
+    expect(inputTokens().map(([, v]) => v)).toEqual([10, 107]);
+  });
+
+  it('leaves no run open when the next prompt races the Stop hook, and each run ends once', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await fire(copy, 'UserPromptSubmit', { prompt: 'One.' });
+    assistant(
+      'r1',
+      'claude-haiku-4-5',
+      { input_tokens: 5, output_tokens: 1 },
+      [{ type: 'text', text: 'One.' }],
+      '2026-01-01T00:00:01.000Z',
+    );
+    // The next prompt lands while the first run's Stop hook is still reading.
+    const stop = fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'One.' });
+    const prompt = fire(copy, 'UserPromptSubmit', { prompt: 'Two.' });
+    await Promise.all([stop, prompt]);
+    assistant(
+      'r2',
+      'claude-haiku-4-5',
+      { input_tokens: 9, output_tokens: 2 },
+      [{ type: 'text', text: 'Two.' }],
+      '2026-01-01T00:00:02.000Z',
+    );
+    await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'Two.' });
+    await vi.waitFor(() => expect(successes()).toBe(2));
+    await waitForCodeRunsForTesting();
+    await shutdown();
+    expect(names(client)).not.toContain('$ld:ai:generation:error');
+    expect(successes()).toBe(2);
+    expect(inputTokens().map(([, v]) => v)).toEqual([5, 9]);
+  });
+
+  it('keeps the cut at the first next prompt, so a later prompt never moves it', async () => {
+    await serve(variation('code'));
+    const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+    await runToStop(copy);
+    await fire(copy, 'UserPromptSubmit', { prompt: 'First.' });
+    const later = new Date(Date.now() + 60_000).toISOString();
+    assistant('mA', 'claude-haiku-4-5', { input_tokens: 40, output_tokens: 4 }, [{ type: 'text', text: 'A.' }], later);
+    // Another prompt before the waiting run reads again: its response stays out of the first run.
+    await fire(copy, 'UserPromptSubmit', { prompt: 'Second.' });
+    await vi.waitFor(() => expect(successes()).toBe(1));
+    await waitForCodeRunsForTesting();
+    expect(inputTokens()[0][1]).toBe(10);
+  });
+
   it('ends the run as a success with the turns it has when shutdown() comes and the final response never arrives', async () => {
     await serve(variation('code'));
     const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);

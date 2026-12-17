@@ -521,10 +521,17 @@ function withTrackingHooks(
 ): NonNullable<Options['hooks']> {
   const runs = new Map<string, RunEntry>();
   /**
-   * Runs past their `Stop` whose final response is still being read, by session. A new prompt on
-   * the session cuts the read at the new run's offset, so its turns are never counted on this run.
+   * Runs past their `Stop` whose final response is still being read, by session. The session's next
+   * prompt cuts each read at the new run's offset, so the new run's turns are never counted on it,
+   * and `settle` makes it take its own final response and end, before the new run counts any turn.
    */
-  const stopping = new Map<string, { cut(offset: number): void }>();
+  type Stopping = { cut(offset: number, at: number): void; settle(): Promise<void> };
+  const stopping = new Map<string, Set<Stopping>>();
+  /** Ends every earlier run of the session still waiting after `Stop`, so it takes its final first. */
+  const settleEarlier = async (sessionId: string, own?: Stopping) => {
+    const waiting = [...(stopping.get(sessionId) ?? [])].filter((pending) => pending !== own);
+    await Promise.allSettled(waiting.map((pending) => pending.settle()));
+  };
   /**
    * The responses already counted on a run, by session, so a response is counted once even when two
    * runs' transcript reads overlap (a final response the CLI writes after the next prompt).
@@ -549,6 +556,7 @@ function withTrackingHooks(
   const failRun = async (sessionId: string, entry: RunEntry, error: Error, type: string) => {
     if (runs.get(sessionId) !== entry) return;
     runs.delete(sessionId);
+    await settleEarlier(sessionId);
     const turns = await readTurns(entry.transcriptPath, entry.transcriptOffset);
     countTurns(sessionId, entry.run, turns);
     const cancelled = type === 'cancelled';
@@ -655,9 +663,10 @@ function withTrackingHooks(
               (s) => s.size,
               () => 0,
             );
-            // The last run's final response is in the transcript before this prompt, so a read
-            // still waiting for it ends at this run's offset.
-            stopping.get(input.session_id)?.cut(transcriptOffset);
+            // A run still waiting after Stop ends its read at this run's offset, except for its own
+            // final response if the CLI writes that after this prompt.
+            const promptAt = Date.now();
+            for (const pending of stopping.get(input.session_id) ?? []) pending.cut(transcriptOffset, promptAt);
             const run = resolution.startRun({
               userInput: input.prompt,
               systemInstructions: typeof copy.systemPrompt === 'string' ? copy.systemPrompt : undefined,
@@ -680,6 +689,7 @@ function withTrackingHooks(
                 settle({ error });
               }
               entry.toolSpans.clear();
+              await settleEarlier(input.session_id);
               const turns = await readTurns(entry.transcriptPath, entry.transcriptOffset);
               countTurns(input.session_id, entry.run, turns);
             });
@@ -759,55 +769,79 @@ function withTrackingHooks(
             if (!entry) return;
             runs.delete(input.session_id);
             const finalMessage = input.last_assistant_message;
+            const sessionId = input.session_id;
+            const path = input.transcript_path;
             let latest: Turn[] = [];
             let finished = false;
-            // Ends the run once, as a success, with the turns read so far.
+            // Set once, by the session's next prompt: the offset this run's entries end at, and when.
+            let cutAt: { offset: number; at: number } | undefined;
+            const pending: Stopping = {
+              cut(offset, at) {
+                cutAt ??= { offset, at };
+              },
+              async settle() {
+                if (finished) return;
+                const read = await readOwn();
+                if (!finished) latest = read.turns;
+                end();
+              },
+            };
+            // Ends the run once, as a success, with the turns read so far. Removes only its own entry.
             const end = () => {
               if (finished) return;
               finished = true;
-              if (stopping.get(input.session_id) === pending) stopping.delete(input.session_id);
-              countTurns(input.session_id, entry.run, latest);
+              const waiting = stopping.get(sessionId);
+              waiting?.delete(pending);
+              if (waiting?.size === 0) stopping.delete(sessionId);
+              countTurns(sessionId, entry.run, latest);
               entry.run.succeed(finalMessage ?? latest.at(-1)?.text ?? '');
             };
-            // Set by the session's next prompt: the transcript offset this run's entries end at.
-            let endOffset: number | undefined;
-            const pending = {
-              cut(offset: number) {
-                endOffset = offset;
-              },
+            /**
+             * This run's turns, and whether they are complete. Before the cut, every turn after the
+             * run's offset. After it, the turns before the cut, plus the first response after the
+             * cut when it is this run's final response: the text of `last_assistant_message`, with a
+             * timestamp no later than the next prompt. Any other first response is the next run's,
+             * so this run's final response will not come.
+             */
+            const readOwn = async (): Promise<{ turns: Turn[]; complete: boolean }> => {
+              const cut = cutAt;
+              if (!cut) {
+                const turns = await readTurns(path, entry.transcriptOffset);
+                return { turns, complete: finalResponseWritten(turns, finalMessage) };
+              }
+              const before = await readTurns(path, entry.transcriptOffset, cut.offset);
+              if (finalMessage === undefined || finalResponseWritten(before, finalMessage)) {
+                return { turns: before, complete: true };
+              }
+              const [first] = await readTurns(path, cut.offset);
+              if (!first) return { turns: before, complete: false };
+              const ours =
+                finalResponseWritten([first], finalMessage) && (first.endedAt === undefined || first.endedAt <= cut.at);
+              return { turns: ours ? [...before, first] : before, complete: true };
             };
-            stopping.set(input.session_id, pending);
-            latest = await readTurns(input.transcript_path, entry.transcriptOffset);
-            if (finalResponseWritten(latest, finalMessage)) {
+            const waiting = stopping.get(sessionId) ?? new Set<Stopping>();
+            waiting.add(pending);
+            stopping.set(sessionId, waiting);
+            // An earlier run still waiting takes its own final response before this run counts any turn.
+            await settleEarlier(sessionId, pending);
+            const first = await readOwn();
+            latest = first.turns;
+            if (first.complete) {
               end();
               return;
             }
             // An older CLI writes the final response after this hook returns, so the hook returns
             // now and the run ends once the response is in the transcript, or after a bounded wait,
-            // with the turns it has. A fallback that fires during the wait ends it the same way. Once
-            // the session's next prompt arrives, this run's turns are the ones before its offset, plus
-            // its final response if the CLI writes that after the prompt: the response matching
-            // `last_assistant_message` is taken from the next run's entries, and counted once.
+            // with the turns it has. A fallback that fires during the wait ends it the same way.
             const done = (async () => {
               const deadline = Date.now() + STOP_POLL_MS;
-              while (!finished && !finalResponseWritten(latest, finalMessage) && Date.now() < deadline) {
+              while (!finished && Date.now() < deadline) {
                 await new Promise((resolve) => setTimeout(resolve, 50));
                 if (finished) break;
-                if (endOffset === undefined) {
-                  latest = await readTurns(input.transcript_path, entry.transcriptOffset);
-                  continue;
-                }
-                const before = await readTurns(input.transcript_path, entry.transcriptOffset, endOffset);
+                const read = await readOwn();
                 if (finished) break;
-                latest = before;
-                if (finalResponseWritten(before, finalMessage) || finalMessage === undefined) break;
-                const after = await readTurns(input.transcript_path, endOffset);
-                const final = after.find((turn) => finalResponseWritten([turn], finalMessage));
-                if (finished) break;
-                if (final) {
-                  latest = [...before, final];
-                  break;
-                }
+                latest = read.turns;
+                if (read.complete) break;
               }
               end();
             })();
@@ -825,6 +859,7 @@ function withTrackingHooks(
             const entry = runs.get(input.session_id);
             if (!entry) return;
             runs.delete(input.session_id);
+            await settleEarlier(input.session_id);
             const turns = await readTurns(input.transcript_path, entry.transcriptOffset);
             countTurns(input.session_id, entry.run, turns);
             for (const { span } of entry.toolSpans.values()) {
