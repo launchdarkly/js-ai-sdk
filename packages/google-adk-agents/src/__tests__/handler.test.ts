@@ -327,6 +327,41 @@ describe('run, tools, and telemetry', () => {
     expect(tracked).toEqual(['google_search']);
   });
 
+  it('skips outputSchema when tools are present', async () => {
+    const lookup = vi.fn(() => 'ok');
+    const schema = { type: 'object', properties: { ok: { type: 'boolean' } } };
+    await createGoogleAdkAgentsHandler()(
+      {
+        ...baseConfig,
+        outputFormat: schema,
+        tools: { lookup: { name: 'lookup', description: 'find', parameters: { type: 'object' } } },
+      },
+      'hello',
+      { lookup },
+    );
+    expect(created.agents[0]?.config.outputSchema).toBeUndefined();
+  });
+
+  it('warns when a NativeTool has no matching ADK export', async () => {
+    const { NATIVE_TOOL_KEY, NativeTool } = await import('@launchdarkly/ai-server');
+    const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const stub = () => {};
+    (stub as unknown as Record<symbol, unknown>)[NATIVE_TOOL_KEY] = new NativeTool(
+      Symbol('missing'),
+      'unknown_handler_tool',
+    );
+    await createGoogleAdkAgentsHandler()(
+      {
+        ...baseConfig,
+        tools: { missing: { name: 'unknown_handler_tool', description: 'missing' } },
+      },
+      'hello',
+      { unknown_handler_tool: stub },
+    );
+    expect(spy).toHaveBeenCalledWith(expect.stringContaining('unknown_handler_tool'));
+    spy.mockRestore();
+  });
+
   it('converts outputFormat into a Gemini schema', async () => {
     const schema = { type: 'object', properties: { ok: { type: 'boolean' } } };
     await createGoogleAdkAgentsHandler()({ ...baseConfig, outputFormat: schema }, 'hello');
@@ -819,6 +854,58 @@ describe('abort signal', () => {
       }
     }).rejects.toThrow('shadow timed out');
     expect(spans.failSpan).toHaveBeenCalledWith(rootSpan, cancelError);
+  });
+
+  it('throws cancelled when ADK ends quietly after signal aborts (blocking)', async () => {
+    const controller = new AbortController();
+    const cancelError = new Error('shadow timed out');
+    cancelError.name = 'AbortError';
+    // Signal is already aborted but the runner does NOT throw — simulates real ADK
+    // ending the generator quietly with empty output.
+    controller.abort(cancelError);
+    created.events = [finalEvent('partial', { promptTokenCount: 3, candidatesTokenCount: 2, totalTokenCount: 5 })];
+    const rootSpan = recordingSpan();
+    spans.startRootSpan.mockReturnValue(rootSpan);
+    await expect(
+      createGoogleAdkAgentsHandler()(baseConfig, 'hello', {}, variablesWithSignal(controller)),
+    ).rejects.toThrow('shadow timed out');
+    expect(spans.failSpan).toHaveBeenCalledWith(rootSpan, cancelError);
+  });
+
+  it('throws cancelled when ADK ends quietly after signal aborts (streaming)', async () => {
+    const controller = new AbortController();
+    const cancelError = new Error('shadow timed out');
+    cancelError.name = 'AbortError';
+    controller.abort(cancelError);
+    created.events = [{ final: false, partial: true, content: { parts: [{ text: 'hel' }] }, usageMetadata: undefined }];
+    const rootSpan = recordingSpan();
+    spans.startRootSpan.mockReturnValue(rootSpan);
+    const handler = createGoogleAdkAgentsHandler();
+    await expect(async () => {
+      for await (const _event of handler.stream(baseConfig, 'hello', {}, variablesWithSignal(controller))) {
+        // drain
+      }
+    }).rejects.toThrow('shadow timed out');
+    expect(spans.failSpan).toHaveBeenCalledWith(rootSpan, cancelError);
+  });
+
+  it('reports spent usage when ADK ends quietly after signal aborts', async () => {
+    const controller = new AbortController();
+    const cancelError = new Error('timed out');
+    cancelError.name = 'AbortError';
+    controller.abort(cancelError);
+    created.events = [finalEvent('partial', { promptTokenCount: 4, candidatesTokenCount: 3, totalTokenCount: 7 })];
+    const rootSpan = recordingSpan();
+    spans.startRootSpan.mockReturnValue(rootSpan);
+    await expect(
+      createGoogleAdkAgentsHandler()(baseConfig, 'hello', {}, variablesWithSignal(controller)),
+    ).rejects.toThrow('timed out');
+    expect(spans.finishRootSpan).toHaveBeenCalledWith(rootSpan, baseConfig, {
+      input: 4,
+      output: 3,
+      cacheRead: 0,
+      cacheCreation: 0,
+    });
   });
 
   it('reports spent usage on a cancelled run via finishRootSpan', async () => {

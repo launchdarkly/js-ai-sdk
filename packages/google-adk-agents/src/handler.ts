@@ -61,6 +61,16 @@ const GOOGLE_PROVIDERS = new Set(['google', 'gemini', 'vertex', 'google-genai', 
 const APP_NAME = 'launchdarkly';
 const warnedNativeKeys = new Set<string>();
 
+/** Safely look up an export on the ADK namespace. Some bundlers/test frameworks
+ *  throw when accessing a member that does not exist on an ESM namespace object. */
+function adkExport(name: string): unknown {
+  try {
+    return (adk as unknown as Record<string, unknown>)[name];
+  } catch {
+    return undefined;
+  }
+}
+
 export type AdkPart = { text?: string; inlineData?: { mimeType: string; data: string } };
 export type AdkContent = { role: string; parts: AdkPart[] };
 
@@ -370,6 +380,7 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
               output += text;
               turnHadPartials = true;
             }
+            if (signal?.aborted) throw signal.reason;
             continue;
           }
           throwOnErrorEvent(event as { errorCode?: unknown; errorMessage?: unknown }, plugin);
@@ -381,7 +392,10 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
             output += text;
           }
           turnHadPartials = false;
+          if (signal?.aborted) throw signal.reason;
         }
+        // Post-loop: catch quiet exits where ADK stopped yielding after signal aborted.
+        if (signal?.aborted) throw signal.reason;
         if (captureContent) setOutputContentAttributes(root, true, [textMessage('assistant', output)]);
         finishRootSpan(root, ldConfig, toSpanUsage(usage));
         endSpan(root);
@@ -511,7 +525,12 @@ async function collect(
     usage = addUsage(usage, event.usageMetadata);
     onUsage?.(usage);
     if (isFinalResponse(event)) output = eventText(event);
+    // Real ADK ends an aborted run quietly (empty output, no throw).
+    // Check after each event so the run ends as cancelled, not success.
+    if (signal?.aborted) throw signal.reason;
   }
+  // Post-loop: catch quiet exits where ADK stopped yielding after signal aborted.
+  if (signal?.aborted) throw signal.reason;
   return { output, usage };
 }
 
@@ -527,12 +546,17 @@ async function openRun(
   outputSchema: AiConfigRep['outputFormat'] | undefined,
 ) {
   const generateContentConfig = buildGenerateContentConfig(ldConfig.model?.parameters);
+  const tools = toolsOf(ldConfig, toolHandlers);
   const agent = new LlmAgent({
     name: 'agent',
     model: resolveModel(ldConfig, options, vertex) as string,
     instruction: instructionOf(ldConfig, variables),
-    tools: toolsOf(ldConfig, toolHandlers) as never,
-    ...(outputSchema ? { outputSchema: geminiSchema(outputSchema as Record<string, unknown>) as never } : {}),
+    tools: tools as never,
+    // Gemini does not reliably combine structured output with tools; match the graph
+    // behaviour and skip outputSchema when any tools are present.
+    ...(outputSchema && tools.length === 0
+      ? { outputSchema: geminiSchema(outputSchema as Record<string, unknown>) as never }
+      : {}),
     ...(generateContentConfig ? { generateContentConfig: generateContentConfig as never } : {}),
   });
   const runner = new InMemoryRunner({ agent, appName: APP_NAME, plugins: [plugin] });
@@ -603,7 +627,7 @@ function toolsOf(ldConfig: AiConfigRep, handlers: Record<string, ToolFn> | undef
     if (!fn) continue;
     const native = nativeOf(fn);
     if (native) {
-      const exported = (adk as unknown as Record<string, unknown>)[native.toolName];
+      const exported = adkExport(native.toolName);
       if (exported && exported !== FunctionTool) {
         built.push(exported);
       } else if (!warnedNativeKeys.has(native.toolName)) {

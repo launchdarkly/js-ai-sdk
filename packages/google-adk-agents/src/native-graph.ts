@@ -33,6 +33,16 @@ import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 const TRACER = '@launchdarkly/ai-google-adk-agents';
 const warnedNativeKeys = new Set<string>();
 
+/** Safely look up an export on the ADK namespace. Some bundlers/test frameworks
+ *  throw when accessing a member that does not exist on an ESM namespace object. */
+function adkExport(name: string): unknown {
+  try {
+    return (adk as unknown as Record<string, unknown>)[name];
+  } catch {
+    return undefined;
+  }
+}
+
 export interface AdkGraphNode {
   key: string;
   config?: {
@@ -173,9 +183,10 @@ export function toAdkAgents(
         if (ldContext) trackSuccess(def.key, runId, ldContext, usage, started);
         return { response, usage };
       } catch (error) {
-        // A cancelled run is a failed run, the same as for config(); error.type and
-        // launchdarkly.run.cancelled come from markSpanFailed.
-        markSpanFailed(span, error);
+        // Use signal.reason when the signal was aborted so a quiet-exit AbortError
+        // correctly resolves to error.type 'cancelled' via markSpanFailed.
+        const failure = abortSignal?.aborted ? (abortSignal.reason ?? error) : error;
+        markSpanFailed(span, failure);
         if (ldContext) {
           if (inFlight) {
             trackNodeFailure(
@@ -192,7 +203,7 @@ export function toAdkAgents(
           getClient().track('$ld:ai:graph:duration:total', ldContext as never, graphData, Date.now() - started);
           getClient().track('$ld:ai:graph:invocation_failure', ldContext as never, graphData, 1);
         }
-        throw error;
+        throw failure;
       } finally {
         span.end();
       }
@@ -314,7 +325,7 @@ function visit(
     if (!fn) continue;
     const native = nativeOf(fn);
     if (native) {
-      const builtin = (adk as unknown as Record<string, unknown>)[native.toolName];
+      const builtin = adkExport(native.toolName);
       if (builtin && builtin !== FunctionTool) {
         tools.push(builtin as FunctionTool);
       } else if (!warnedNativeKeys.has(native.toolName)) {
@@ -444,10 +455,15 @@ async function runAgent(
       output: usage.output + delta.output,
       total: usage.total + delta.total,
     };
+    // Real ADK ends an aborted run quietly (empty output, no throw).
+    // Check after each event so the run ends as cancelled, not success.
+    if (abortSignal?.aborted) throw abortSignal.reason;
     if (!isFinalResponse(event)) continue;
     response = ((event as { content?: { parts?: Array<{ text?: string }> } }).content?.parts ?? [])
       .map((part) => part.text ?? '')
       .join('');
   }
+  // Post-loop: catch quiet exits where ADK stopped yielding after signal aborted.
+  if (abortSignal?.aborted) throw abortSignal.reason;
   return { response, usage };
 }

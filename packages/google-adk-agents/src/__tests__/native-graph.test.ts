@@ -325,6 +325,49 @@ describe('toAdkAgents', () => {
     spy.mockRestore();
   });
 
+  it('throws cancelled when ADK ends quietly after abortSignal aborts', async () => {
+    const { trace } = await import('@opentelemetry/api');
+    const span = {
+      setAttribute: vi.fn(),
+      setStatus: vi.fn(),
+      end: vi.fn(),
+      recordException: vi.fn(),
+      addEvent: vi.fn(),
+    };
+    const spy = vi.spyOn(trace, 'getTracer').mockReturnValue({ startSpan: () => span } as never);
+    const controller = new AbortController();
+    const cancelError = new Error('timed out');
+    cancelError.name = 'AbortError';
+    controller.abort(cancelError);
+    // The mock runner yields events normally (no throw) — simulates quiet ADK abort.
+    await expect(
+      toAdkAgents(graphDef() as never).call('hi', {
+        abortSignal: controller.signal,
+        context: { kind: 'user', key: 'u1' },
+      }),
+    ).rejects.toThrow('timed out');
+    expect(span.setAttribute).toHaveBeenCalledWith('error.type', 'cancelled');
+    expect(span.setAttribute).toHaveBeenCalledWith('launchdarkly.run.cancelled', true);
+    spy.mockRestore();
+  });
+
+  it('warns when a NativeTool has no matching ADK export', async () => {
+    const { NATIVE_TOOL_KEY, NativeTool } = await import('@launchdarkly/ai-server');
+    const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const stub = () => {};
+    (stub as unknown as Record<symbol, unknown>)[NATIVE_TOOL_KEY] = new NativeTool(
+      Symbol('missing'),
+      'unknown_graph_tool',
+    );
+    const def = graphDef();
+    (def.root as { config: Record<string, unknown> }).config.tools = {
+      search: { name: 'unknown_graph_tool', description: 'web' },
+    };
+    await toAdkAgents(def as never, { toolHandlers: { unknown_graph_tool: stub } }).call('hi');
+    expect(spy).toHaveBeenCalledWith(expect.stringContaining('unknown_graph_tool'));
+    spy.mockRestore();
+  });
+
   it('passes outputFormat as a Gemini schema on a terminal node', async () => {
     const def = graphDef();
     const leaf = def.getNode('leaf') as { config: Record<string, unknown> };
