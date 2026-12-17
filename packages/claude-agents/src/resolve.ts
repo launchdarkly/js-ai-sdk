@@ -632,27 +632,34 @@ function withTrackingHooks(
     const cutters = finishing.get(sessionId) ?? new Set();
     cutters.add(cutter);
     finishing.set(sessionId, cutters);
-    const finalize = () => {
+    const finalize = (byFallback: boolean) => {
       if (finished) return;
       finished = true;
       cutters.delete(cutter);
       if (cutters.size === 0 && finishing.get(sessionId) === cutters) finishing.delete(sessionId);
       // A fallback can end this run before an earlier waiting run: that one ends first, with what
-      // its wait has read, so it claims its own final response.
-      for (const pending of earlier) pending.endNow();
+      // its wait has read, so it claims its own final response. Otherwise each ends on its own.
+      if (byFallback) for (const pending of earlier) pending.endNow();
       countTurns(sessionId, entry.run, latest);
       finish();
     };
+    // This run's turns: up to the next prompt, plus its own responses the CLI writes past it.
+    const read = async (): Promise<Turn[]> => {
+      const cut = cutAt;
+      if (cut === undefined) return readTurns(entry.transcriptPath, entry.transcriptOffset);
+      const { before, after } = await readAroundCut(entry.transcriptPath, entry.transcriptOffset, cut);
+      return [...before, ...after.filter((candidate) => candidate.own).map((candidate) => candidate.turn)];
+    };
     const done = background(async () => {
-      latest = await readTurns(entry.transcriptPath, entry.transcriptOffset, cutAt);
+      latest = await read();
       await idle(settleEarlier(earlier));
       if (finished) return;
-      const read = await readTurns(entry.transcriptPath, entry.transcriptOffset, cutAt);
-      if (!finished) latest = read;
-      finalize();
+      const turns = await read();
+      if (!finished) latest = turns;
+      finalize(false);
     });
-    entry.run.ending(done, finalize);
-    void done.catch(() => finalize());
+    entry.run.ending(done, () => finalize(true));
+    void done.catch(() => finalize(false));
   };
 
   /**
@@ -925,29 +932,11 @@ function withTrackingHooks(
                 const turns = await readTurns(path, entry.transcriptOffset);
                 return { turns, complete: finalResponseWritten(turns, finalMessage) };
               }
-              const before = await readTurns(path, entry.transcriptOffset, cut);
-              const later = await readTurns(path, cut);
-              // A response the cut splits (the CLI writes one line per content block) is one turn:
-              // the lines past the cut join the turn they belong to.
-              const byId = new Map(before.map((turn) => [turn.id, turn]));
-              const after: Turn[] = [];
-              for (const turn of later) {
-                const split = byId.get(turn.id);
-                if (!split) after.push(turn);
-                else {
-                  split.content.push(...turn.content);
-                  split.text += turn.text;
-                }
-              }
+              const { before, after, linked } = await readAroundCut(path, entry.transcriptOffset, cut);
               if (finalMessage === undefined || finalResponseWritten(before, finalMessage)) {
                 return { turns: before, complete: true };
               }
               if (after.length === 0) return { turns: before, complete: false };
-              const own = await readEntryLinks(path, entry.transcriptOffset, cut);
-              const next = await readEntryLinks(path, cut);
-              // Unlinked only when nothing after the cut carries a link: one unlinked turn does not
-              // hide a final whose own chain reaches this run.
-              const linked = own.size > 0 && after.some((turn) => turn.parentUuid !== undefined);
               if (!linked) {
                 // biome-ignore lint/suspicious/noConsole: a debug note, so an uncounted final turn can be traced
                 console.debug(
@@ -955,7 +944,7 @@ function withTrackingHooks(
                 );
                 return { turns: before, complete: true };
               }
-              const final = after.find((turn) => linksTo(turn.parentUuid, own, next));
+              const final = after.find((candidate) => candidate.own)?.turn;
               if (final) return { turns: [...before, final], complete: finalResponseWritten([final], finalMessage) };
               // Not written yet, or not at all: the bounded wait decides.
               return { turns: before, complete: false };
@@ -1122,6 +1111,41 @@ export async function readEntryLinks(path: string, offset: number, end?: number)
     }
   }
   return links;
+}
+
+/**
+ * A run's turns when the session's next prompt cut its read at `cut`: the turns between `offset` and
+ * the cut, with the lines of a response the cut splits joined back to it (the CLI writes one line per
+ * content block), and the other responses past the cut, each with whether its chain of links
+ * reaches this run's entries. `linked` is false when nothing past the cut carries a link.
+ */
+async function readAroundCut(
+  path: string,
+  offset: number,
+  cut: number,
+): Promise<{ before: Turn[]; after: Array<{ turn: Turn; own: boolean }>; linked: boolean }> {
+  const before = await readTurns(path, offset, cut);
+  const byId = new Map(before.map((turn) => [turn.id, turn]));
+  const rest: Turn[] = [];
+  for (const turn of await readTurns(path, cut)) {
+    const split = byId.get(turn.id);
+    if (!split) rest.push(turn);
+    else {
+      split.content.push(...turn.content);
+      split.text += turn.text;
+    }
+  }
+  if (rest.length === 0) return { before, after: [], linked: false };
+  const own = await readEntryLinks(path, offset, cut);
+  const next = await readEntryLinks(path, cut);
+  // Unlinked only when nothing after the cut carries a link: one unlinked turn does not hide a
+  // response whose own chain reaches this run.
+  const linked = own.size > 0 && rest.some((turn) => turn.parentUuid !== undefined);
+  return {
+    before,
+    after: rest.map((turn) => ({ turn, own: linked && linksTo(turn.parentUuid, own, next) })),
+    linked,
+  };
 }
 
 /**

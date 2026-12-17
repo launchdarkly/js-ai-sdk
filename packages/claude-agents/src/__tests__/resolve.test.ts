@@ -1264,6 +1264,51 @@ describe('a final response the CLI writes after Stop', () => {
       expect(names(client)).toContain('$ld:ai:generation:error');
     });
 
+    it("recovers a failed run's own response the next prompt splits, and counts it once on that run", async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      linkedAssistant('aB', 'u2', 'mB', { input_tokens: 40, output_tokens: 4 }, [{ type: 'thinking', thinking: 'hm' }]);
+      await fire(copy, 'StopFailure', { error: 'rate_limit' });
+      await fire(copy, 'UserPromptSubmit', { prompt: 'Third.' });
+      line({ type: 'user', uuid: 'u3', parentUuid: 'aB', message: { content: 'Third.' } });
+      // The rest of run 2's response, and a late turn of run 2, land after the third prompt.
+      linkedAssistant('aB2', 'aB', 'mB', { input_tokens: 40, output_tokens: 4 }, [{ type: 'text', text: 'B.' }]);
+      linkedAssistant('aD', 'aB2', 'mD', { input_tokens: 6, output_tokens: 1 }, [{ type: 'text', text: 'D.' }]);
+      linkedAssistant('aC', 'u3', 'mC', { input_tokens: 300, output_tokens: 3 }, [{ type: 'text', text: 'C.' }]);
+      await vi.waitFor(() => expect(names(client)).toContain('$ld:ai:generation:error'), { timeout: 4000 });
+      const [failed] = events(client).filter(([n]) => n === '$ld:ai:generation:error');
+      expect(new Map(inputTokens()).get(failed[1].runId)).toBe(46);
+      await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'C.' });
+      await vi.waitFor(() => expect(successes()).toBe(2));
+      await waitForCodeRunsForTesting();
+      expect(
+        inputTokens()
+          .map(([, v]) => v)
+          .sort((a, b) => a - b),
+      ).toEqual([10, 46, 300]);
+      expect(spans().filter((s) => s.name.startsWith('chat '))).toHaveLength(4);
+    });
+
+    it("leaves an earlier run's wait alone when a failed run finishes on its own after its bound", async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      // The earlier run waits up to 3 s; the failed run gives up on it after 0.7 s.
+      setStopPollMsForTesting(3000);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      setStopPollMsForTesting(200);
+      await fire(copy, 'StopFailure', { error: 'rate_limit' });
+      await vi.waitFor(() => expect(names(client)).toContain('$ld:ai:generation:error'), { timeout: 2000 });
+      expect(successes()).toBe(0);
+      // The earlier run's final lands later, and it is still waiting for it.
+      linkedAssistant('a2', 'r1', 'm2', { input_tokens: 8, output_tokens: 32 }, [{ type: 'text', text: 'Done.' }]);
+      await vi.waitFor(() => expect(successes()).toBe(1), { timeout: 3000 });
+      const [first] = events(client).filter(([n]) => n === '$ld:ai:generation:success');
+      expect(new Map(inputTokens()).get(first[1].runId)).toBe(18);
+    });
+
     it('waits for a final response that is only partly written, then counts it whole', async () => {
       await serve(variation('code'));
       const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
