@@ -1222,6 +1222,48 @@ describe('a final response the CLI writes after Stop', () => {
       expect(spans().filter((s) => s.name.startsWith('chat '))).toHaveLength(2);
     });
 
+    it("never counts the next run's turns on a failed run still counting in the background", async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      linkedAssistant('aB', 'u2', 'mB', { input_tokens: 40, output_tokens: 4 }, [{ type: 'text', text: 'B.' }]);
+      // Run 2 fails while run 1 still waits, so run 2 counts in the background.
+      await fire(copy, 'StopFailure', { error: 'rate_limit' });
+      // A third prompt and its response arrive before run 2 reads again.
+      await fire(copy, 'UserPromptSubmit', { prompt: 'Third.' });
+      line({ type: 'user', uuid: 'u3', parentUuid: 'aB', message: { content: 'Third.' } });
+      linkedAssistant('aC', 'u3', 'mC', { input_tokens: 300, output_tokens: 3 }, [{ type: 'text', text: 'C.' }]);
+      // Run 2 reports once run 1's wait is over; run 3 is still open, so only run 2 reads mC.
+      await vi.waitFor(() => expect(names(client)).toContain('$ld:ai:generation:error'), { timeout: 4000 });
+      const [failed] = events(client).filter(([n]) => n === '$ld:ai:generation:error');
+      expect(new Map(inputTokens()).get(failed[1].runId)).toBe(40);
+      await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'C.' });
+      await vi.waitFor(() => expect(successes()).toBe(2));
+      await waitForCodeRunsForTesting();
+      expect(
+        inputTokens()
+          .map(([, v]) => v)
+          .sort((a, b) => a - b),
+      ).toEqual([10, 40, 300]);
+    });
+
+    it("lets an earlier run claim its final first when shutdown() ends a later failed run's count", async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      // The earlier run's final is only partly written, so it keeps waiting with it read.
+      linkedAssistant('a2', 'r1', 'm2', { input_tokens: 8, output_tokens: 32 }, [{ type: 'thinking', thinking: 'hm' }]);
+      await new Promise((r) => setTimeout(r, 120));
+      await fire(copy, 'StopFailure', { error: 'rate_limit' });
+      await shutdown();
+      const [first] = events(client).filter(([n]) => n === '$ld:ai:generation:success');
+      expect(new Map(inputTokens()).get(first[1].runId)).toBe(18);
+      expect(inputTokens()).toHaveLength(1);
+      expect(names(client)).toContain('$ld:ai:generation:error');
+    });
+
     it('waits for a final response that is only partly written, then counts it whole', async () => {
       await serve(variation('code'));
       const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);

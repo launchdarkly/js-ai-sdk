@@ -570,8 +570,12 @@ function withTrackingHooks(
     settle(): Promise<void>;
     /** Reads the transcript once more and ends the run now, for a fallback that is ending everything. */
     finishNow(): Promise<void>;
+    /** Ends the run now with the turns its wait has read, for a later run's fallback end. */
+    endNow(): void;
   };
   const stopping = new Map<string, Set<Stopping>>();
+  /** Failed runs still counting their turns in the background, by session, for the next prompt to cut. */
+  const finishing = new Map<string, Set<{ cut(offset: number): void }>>();
   /**
    * The runs of the session waiting after `Stop` when this is called, other than `own`. Taken when
    * the hook fires, before any await, so a run only ever waits for runs that stopped before it.
@@ -618,17 +622,32 @@ function withTrackingHooks(
     const earlier = earlierOf(sessionId);
     let latest: Turn[] = [];
     let finished = false;
+    // The session's next prompt bounds every read, so the next run's turns are never counted here.
+    let cutAt = end;
+    const cutter = {
+      cut(offset: number) {
+        cutAt ??= offset;
+      },
+    };
+    const cutters = finishing.get(sessionId) ?? new Set();
+    cutters.add(cutter);
+    finishing.set(sessionId, cutters);
     const finalize = () => {
       if (finished) return;
       finished = true;
+      cutters.delete(cutter);
+      if (cutters.size === 0 && finishing.get(sessionId) === cutters) finishing.delete(sessionId);
+      // A fallback can end this run before an earlier waiting run: that one ends first, with what
+      // its wait has read, so it claims its own final response.
+      for (const pending of earlier) pending.endNow();
       countTurns(sessionId, entry.run, latest);
       finish();
     };
     const done = background(async () => {
-      latest = await readTurns(entry.transcriptPath, entry.transcriptOffset, end);
+      latest = await readTurns(entry.transcriptPath, entry.transcriptOffset, cutAt);
       await idle(settleEarlier(earlier));
       if (finished) return;
-      const read = await readTurns(entry.transcriptPath, entry.transcriptOffset, end);
+      const read = await readTurns(entry.transcriptPath, entry.transcriptOffset, cutAt);
       if (!finished) latest = read;
       finalize();
     });
@@ -749,6 +768,7 @@ function withTrackingHooks(
             // A run still waiting after Stop ends its read at this run's offset, except for its own
             // final response if the CLI writes that after this prompt.
             for (const pending of stopping.get(input.session_id) ?? []) pending.cut(transcriptOffset);
+            for (const pending of finishing.get(input.session_id) ?? []) pending.cut(transcriptOffset);
             const run = resolution.startRun({
               userInput: input.prompt,
               systemInstructions: typeof copy.systemPrompt === 'string' ? copy.systemPrompt : undefined,
@@ -876,6 +896,7 @@ function withTrackingHooks(
                 if (!finished) latest = read.turns;
                 end();
               },
+              endNow: () => end(),
             };
             // Ends the run once, as a success, with the turns read so far. Removes only its own entry.
             const end = () => {
