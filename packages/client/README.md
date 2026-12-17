@@ -756,7 +756,7 @@ const handler = createHandler(['OpenAI', 'messages'], async (_config, input) => 
 }));
 ```
 
-A handler is called once per row as `handler(config, input, toolHandlers, variables)` and is never retried, because a retry could repeat tool side effects. A handler that throws, or returns something other than an object, marks its row `ERROR`; the other rows still run. Rows run `concurrency` at a time (default 10).
+A handler is called once per row as `handler(config, input, toolHandlers, variables)` and is never retried, because a retry could repeat tool side effects. To ride out rate limits, raise `maxRetries` on a messages handler factory instead (for example `createOpenAIMessagesHandler({ maxRetries: 5 })`): it retries the model request inside the provider client. A handler that throws, or returns something other than an object, marks its row `ERROR`; the other rows still run. Rows run `concurrency` at a time (default 10).
 
 #### Starting from an AI Config
 
