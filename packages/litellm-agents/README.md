@@ -33,6 +33,8 @@ const result = await config({
 }).invoke('Research this', { kind: 'user', key: 'user-123' });
 ```
 
+Like `config()`, `litellmAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It brings only this package's handler, which serves any provider in agent mode, so a shadow in messages mode runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
+
 The package exports `litellmAgents`, `litellmGraph`, and `toLiteLLMAgents`
 convenience adapters. The handler advertises `['*', 'agent']`. `baseURL` (or
 `LITELLM_BASE_URL`) is mandatory unless `client` or `clientFactory` is supplied,
@@ -43,11 +45,8 @@ proxy needs no key. Internally, unauthenticated proxies receive a non-secret
 placeholder rather than an unrelated provider credential. Explicit `baseURL`
 and `apiKey` options override the environment.
 
-For a Bedrock variation (a `bedrock/` model name, or a bare name with provider
-Bedrock), `model.region` (for example `us` or `global`) is prepended once to the
-Bedrock model id, so `anthropic.claude-…` is sent as the cross-region inference
-profile `us.anthropic.claude-…`. An id that already has a cross-region prefix, and
-an ARN, are sent unchanged. This needs 1.0.1 or later.
+For a Bedrock model, the variation's `model.region` (`us`, `global`, ...) is added once as a
+prefix on the Bedrock model id; an id that already has a known prefix, and an ARN, are sent unchanged.
 
 Because this is a wildcard agent handler, do not register it together with
 another `['*', 'agent']` handler such as LangChain in the same registry.

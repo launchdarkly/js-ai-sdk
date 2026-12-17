@@ -14,11 +14,13 @@ import {
   isFunctionTool,
   type LDContext,
   type Message,
+  markSpanFailed,
   type NativeTool,
   normalizeModelParameters,
   type ProviderHandler,
   parseTemplate,
   pickForwardedModelParameters,
+  reportSpentUsage,
   reportUsage,
   type SpanMessage,
   type SpanMessagePart,
@@ -32,6 +34,7 @@ import {
   type Tool,
   type ToolDefinitionInput,
   type ToolHandlerFn,
+  toHandlerUsage,
   toolResultString,
   validateMaxRetries,
 } from '@launchdarkly/ai-server';
@@ -111,13 +114,21 @@ function startToolSpan(toolName: string, callId: string, parentContext: Context)
 }
 
 /**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+/**
  * `endedSpans` is passed only from the streaming path, where a `finally` may race this to the
  * same span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
 function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -538,12 +549,15 @@ function createOpenAIMessagesHandlerInternal({
         // the run had already spent. Each turn is added by `runModelTurn` at the moment the provider
         // reports it, which is also the only place that can count a turn twice or forget one.
         const runUsage = createRunUsage();
+        // Aborts when the caller cancels the run (a shadow's timeout): the turn fails as `cancelled`.
+        const signal = reportSpentUsage(variables, runUsage);
 
         // Runs one provider turn under its own `chat` child span.
         const runModelTurn = async (
           params: OpenAI.Responses.ResponseCreateParamsNonStreaming,
           toolDefinitions: ToolDefinitionInput[],
         ): Promise<OpenAI.Responses.Response> => {
+          signal?.throwIfAborted();
           const modelSpan = startModelSpan(config, parentContext);
           // Written before the call, so an in-flight or failed turn still shows what it was asked.
           if (captureContent) {
@@ -554,7 +568,9 @@ function createOpenAIMessagesHandlerInternal({
           }
           let response: OpenAI.Responses.Response;
           try {
-            response = (await openai.responses.create(params)) as OpenAI.Responses.Response;
+            response = (await (signal
+              ? openai.responses.create(params, { signal })
+              : openai.responses.create(params))) as OpenAI.Responses.Response;
           } catch (err) {
             failSpan(modelSpan, err);
             throw err;
@@ -625,7 +641,7 @@ function createOpenAIMessagesHandlerInternal({
                     output: toolResultString(result),
                   };
                 } catch (err) {
-                  failSpan(toolSpan, err);
+                  failToolSpan(toolSpan, err, signal?.aborted);
                   throw err;
                 }
               }),
@@ -653,7 +669,7 @@ function createOpenAIMessagesHandlerInternal({
           span.end();
           // Cache keys are deliberately omitted: OpenAI's input already includes them, and
           // `parseUsage` would otherwise fold them in a second time.
-          return { output, usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output } };
+          return { output, usage: toHandlerUsage(runUsage.total) };
         } catch (err) {
           // Report what the turns that did complete already cost; those tokens were billed and the
           // root is the only span a config-scoped cost query can find them on. Nothing is written
@@ -687,6 +703,8 @@ function createOpenAIMessagesHandlerInternal({
       // Outside the `try` for the same reason as the non-streaming path: the failure path has to be
       // able to report the tokens the completed turns already spent, and the model that answered.
       const runUsage = createRunUsage();
+      // Aborts when the caller cancels the run (a shadow's timeout): a tool failing after it is `cancelled`.
+      const signal = reportSpentUsage(variables, runUsage);
       let lastResponseModel = config.model.name;
 
       try {
@@ -787,7 +805,7 @@ function createOpenAIMessagesHandlerInternal({
                 toolSpan.end();
                 return { type: 'function_call_output' as const, call_id: tc.call_id, output: toolResultString(result) };
               } catch (err) {
-                failSpan(toolSpan, err);
+                failToolSpan(toolSpan, err, signal?.aborted);
                 throw err;
               }
             }),
@@ -804,7 +822,7 @@ function createOpenAIMessagesHandlerInternal({
         yield {
           type: 'done' as const,
           output: fullOutput,
-          usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output },
+          usage: toHandlerUsage(runUsage.total),
         };
       } catch (err) {
         if (openModelSpan) failSpan(openModelSpan, err, endedSpans);

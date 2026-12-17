@@ -11,10 +11,13 @@ import {
   type LDContext,
   type Message,
   type MessageContent,
+  markSpanFailed,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  reportSpentUsage,
   reportUsage,
+  type SpanUsage,
   setInputContentAttributes,
   setLdSpanAttributes,
   setModelIdentityAttributes,
@@ -24,6 +27,7 @@ import {
   type Tool,
   type ToolHandlerFn,
   textMessage,
+  toHandlerUsage,
   validateMaxRetries,
 } from '@launchdarkly/ai-server';
 import { type Context, context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
@@ -36,6 +40,8 @@ const MAX_STEPS = 10;
 type TokenUsage = {
   prompt_tokens?: number;
   completion_tokens?: number;
+  prompt_tokens_details?: { cached_tokens?: number };
+  cache_creation_input_tokens?: number;
 };
 
 type ToolCallDelta = {
@@ -65,7 +71,10 @@ type ChatStream = AsyncIterable<ChatCompletion> & {
 type CompatibleClient = {
   chat: {
     completions: {
-      create: (request: Record<string, unknown>) => Promise<ChatCompletion | ChatStream>;
+      create: (
+        request: Record<string, unknown>,
+        options?: { signal?: AbortSignal },
+      ) => Promise<ChatCompletion | ChatStream>;
     };
   };
 };
@@ -88,15 +97,21 @@ export interface LiteLLMMessagesOptions extends ContentCaptureOptions {
 
 const proxyApiKey = (apiKey?: string) => (apiKey ?? process.env.LITELLM_API_KEY) || 'not-needed';
 
-const toUsage = (usage: TokenUsage | undefined) => ({
-  input_tokens: Number(usage?.prompt_tokens ?? 0),
-  output_tokens: Number(usage?.completion_tokens ?? 0),
+const toUsage = (usage: TokenUsage | undefined): SpanUsage => ({
+  input: Number(usage?.prompt_tokens ?? 0),
+  output: Number(usage?.completion_tokens ?? 0),
+  cacheRead: Number(usage?.prompt_tokens_details?.cached_tokens ?? 0),
+  cacheCreation: Number(usage?.cache_creation_input_tokens ?? 0),
 });
 
-const addUsage = (total: { input_tokens: number; output_tokens: number }, usage: TokenUsage | undefined) => {
+const emptyUsage = (): SpanUsage => ({ input: 0, output: 0, cacheRead: 0, cacheCreation: 0 });
+
+const addUsage = (total: SpanUsage, usage: TokenUsage | undefined) => {
   const next = toUsage(usage);
-  total.input_tokens += next.input_tokens;
-  total.output_tokens += next.output_tokens;
+  total.input += next.input;
+  total.output += next.output;
+  total.cacheRead += next.cacheRead;
+  total.cacheCreation += next.cacheCreation;
 };
 
 function parseToolArguments(name: string, value: string): Record<string, unknown> {
@@ -107,14 +122,33 @@ function parseToolArguments(name: string, value: string): Record<string, unknown
   }
 }
 
-function failSpan(span: Span, error: unknown): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+/**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
   span.end();
 }
 
-const servingProvider = (configRep: AiConfigRep) => (configRep.provider?.name || 'litellm').toLowerCase();
+function failSpan(span: Span, error: unknown): void {
+  markSpanFailed(span, error);
+  span.end();
+}
+
+/** The configured provider, lower-cased, with Bedrock and Gemini as their semconv values `aws.bedrock` and `gcp.gemini`. */
+const servingProvider = (configRep: AiConfigRep) => {
+  const provider = (configRep.provider?.name || 'litellm').toLowerCase();
+  switch (provider) {
+    case 'bedrock':
+      return 'aws.bedrock';
+    case 'gemini':
+      return 'gcp.gemini';
+    default:
+      return provider;
+  }
+};
 
 // https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html
 const CROSS_REGION_PREFIXES = ['global.', 'us.', 'us-gov.', 'eu.', 'apac.', 'au.', 'jp.', 'ca.', 'in.'];
@@ -366,31 +400,33 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
         const { tools, executableTools } = configRep.tools
           ? buildTools(configRep.tools, toolHandlers)
           : { tools: [], executableTools: new Map<string, ExecutableTool>() };
-        const usage = { input_tokens: 0, output_tokens: 0 };
+        const usage = emptyUsage();
+        // Whether any turn reported usage, so a run that fails later still sends what it spent.
+        let usageReported = false;
+        // Aborts when the caller cancels the run (a shadow's timeout): the turn fails as `cancelled`.
+        const signal = reportSpentUsage(variables, () => (usageReported ? usage : undefined));
 
         try {
           const client = resolveClient(resolvedOptions, configRep);
           let output = '';
           for (let step = 0; step <= MAX_STEPS; step++) {
+            signal?.throwIfAborted();
             const chatSpan = startModelSpan(configRep, parentContext);
             setInputContentAttributes(chatSpan, captureContent, { messages: spanMessages(messages) });
             let response: ChatCompletion;
             try {
-              response = (await client.chat.completions.create(
-                ownedRequest(configRep, messages, tools, false),
-              )) as ChatCompletion;
+              const request = ownedRequest(configRep, messages, tools, false);
+              response = (await (signal
+                ? client.chat.completions.create(request, { signal })
+                : client.chat.completions.create(request))) as ChatCompletion;
             } catch (error) {
               failSpan(chatSpan, error);
               throw error;
             }
             addUsage(usage, response.usage);
+            if (response.usage) usageReported = true;
             chatSpan.setAttribute('gen_ai.response.model', response.model ?? requestModel(configRep));
-            setUsageSpanAttributes(chatSpan, {
-              input: toUsage(response.usage).input_tokens,
-              output: toUsage(response.usage).output_tokens,
-              cacheRead: 0,
-              cacheCreation: 0,
-            });
+            setUsageSpanAttributes(chatSpan, toUsage(response.usage));
             const choice = response.choices?.[0]?.message ?? {};
             setOutputContentAttributes(chatSpan, captureContent, [textMessage('assistant', choice.content ?? '')]);
             chatSpan.setStatus({ code: SpanStatusCode.OK });
@@ -421,7 +457,7 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
                     content: typeof result === 'string' ? result : JSON.stringify(result),
                   };
                 } catch (error) {
-                  failSpan(toolSpan, error);
+                  failToolSpan(toolSpan, error, signal?.aborted);
                   throw error;
                 }
               }),
@@ -431,16 +467,13 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
 
           setOutputContentAttributes(span, captureContent, [textMessage('assistant', output)]);
           span.setAttribute('gen_ai.response.model', requestModel(configRep));
-          setUsageSpanAttributes(span, {
-            input: usage.input_tokens,
-            output: usage.output_tokens,
-            cacheRead: 0,
-            cacheCreation: 0,
-          });
+          setUsageSpanAttributes(span, usage);
           span.setStatus({ code: SpanStatusCode.OK });
           span.end();
-          return { output, usage };
+          return { output, usage: toHandlerUsage(usage) };
         } catch (error) {
+          // The turns that completed were billed; the root is where a config-scoped cost query looks.
+          if (usageReported) setUsageSpanAttributes(span, usage);
           failSpan(span, error);
           throw error;
         }
@@ -463,7 +496,10 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
       const { tools, executableTools } = configRep.tools
         ? buildTools(configRep.tools, toolHandlers)
         : { tools: [], executableTools: new Map<string, ExecutableTool>() };
-      const usage = { input_tokens: 0, output_tokens: 0 };
+      const usage = emptyUsage();
+      let usageReported = false;
+      // Aborts when the caller cancels the run (a shadow's timeout): a tool failing after it is `cancelled`.
+      const signal = reportSpentUsage(variables, () => (usageReported ? usage : undefined));
       let client: CompatibleClient;
       let activeStream: ChatStream | undefined;
       let output = '';
@@ -481,11 +517,12 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
             ownedRequest(configRep, messages, tools, true),
           )) as ChatStream;
           const calls = new Map<number, { id: string; name: string; arguments: string }>();
-          const turnUsage = { input_tokens: 0, output_tokens: 0 };
+          const turnUsage = emptyUsage();
           let turnContent = '';
           for await (const event of activeStream) {
             addUsage(usage, event.usage);
             addUsage(turnUsage, event.usage);
+            if (event.usage) usageReported = true;
             const delta = event.choices?.[0]?.delta;
             if (typeof delta?.content === 'string') {
               turnContent += delta.content;
@@ -503,12 +540,7 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
 
           activeModelSpan.setAttribute('gen_ai.response.model', requestModel(configRep));
           setOutputContentAttributes(activeModelSpan, captureContent, [textMessage('assistant', turnContent)]);
-          setUsageSpanAttributes(activeModelSpan, {
-            input: turnUsage.input_tokens,
-            output: turnUsage.output_tokens,
-            cacheRead: 0,
-            cacheCreation: 0,
-          });
+          setUsageSpanAttributes(activeModelSpan, turnUsage);
           activeModelSpan.setStatus({ code: SpanStatusCode.OK });
           endSpanOnce(activeModelSpan, endedSpans);
           activeModelSpan = undefined;
@@ -538,7 +570,7 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
                   content: typeof result === 'string' ? result : JSON.stringify(result),
                 };
               } catch (error) {
-                failSpan(toolSpan, error);
+                failToolSpan(toolSpan, error, signal?.aborted);
                 throw error;
               }
             }),
@@ -549,23 +581,17 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
         completed = true;
         setOutputContentAttributes(span, captureContent, [textMessage('assistant', output)]);
         span.setAttribute('gen_ai.response.model', requestModel(configRep));
-        setUsageSpanAttributes(span, {
-          input: usage.input_tokens,
-          output: usage.output_tokens,
-          cacheRead: 0,
-          cacheCreation: 0,
-        });
+        setUsageSpanAttributes(span, usage);
         span.setStatus({ code: SpanStatusCode.OK });
         span.end();
         ended = true;
-        yield { type: 'done' as const, output, usage };
+        yield { type: 'done' as const, output, usage: toHandlerUsage(usage) };
       } catch (error) {
         if (activeModelSpan && !endedSpans.has(activeModelSpan)) {
-          const exception = error instanceof Error ? error : new Error(String(error));
-          activeModelSpan.recordException(exception);
-          activeModelSpan.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+          markSpanFailed(activeModelSpan, error);
           endSpanOnce(activeModelSpan, endedSpans);
         }
+        if (usageReported) setUsageSpanAttributes(span, usage);
         failSpan(span, error);
         ended = true;
         completed = true;
@@ -573,9 +599,12 @@ export function createLiteLLMMessagesHandlerInternal(options: LiteLLMMessagesOpt
       } finally {
         if (!completed) {
           activeStream?.controller?.abort?.();
-          span.setAttribute('launchdarkly.stream.abandoned', true);
           if (activeModelSpan) endSpanOnce(activeModelSpan, endedSpans, true);
-          if (!ended) span.end();
+          if (!ended) {
+            // The turns that completed before the stop were billed.
+            if (usageReported) setUsageSpanAttributes(span, usage);
+            endSpanOnce(span, new Set(), true);
+          }
         }
       }
     },

@@ -5,16 +5,21 @@ import {
   configInternal,
   contentToText,
   createHandlerInternal,
+  createRunUsage,
   endSpanOnce,
   imageBlockToUrl,
   isFunctionTool,
   type LDContext,
   type Message,
   type MessageContent,
+  markSpanFailed,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  type RunUsage,
+  reportSpentUsage,
   reportUsage,
+  type SpanUsage,
   setInputContentAttributes,
   setLdSpanAttributes,
   setModelIdentityAttributes,
@@ -24,6 +29,7 @@ import {
   type Tool,
   type ToolHandlerFn,
   textMessage,
+  toHandlerUsage,
 } from '@launchdarkly/ai-server';
 import type { JsonSchemaDefinition, ModelRequest, ModelResponse, StreamEvent } from '@openai/agents';
 import { Agent, type Model, OpenAIChatCompletionsModel, Runner, tool } from '@openai/agents';
@@ -107,17 +113,38 @@ function modelFor(client: CompatibleClient, configRep: AiConfigRep): Model {
   return new OpenAIChatCompletionsModel(client, requestModel(configRep));
 }
 
-const servingProvider = (configRep: AiConfigRep) => (configRep.provider?.name || 'litellm').toLowerCase();
+/** The configured provider, lower-cased, with Bedrock and Gemini as their semconv values `aws.bedrock` and `gcp.gemini`. */
+const servingProvider = (configRep: AiConfigRep) => {
+  const provider = (configRep.provider?.name || 'litellm').toLowerCase();
+  switch (provider) {
+    case 'bedrock':
+      return 'aws.bedrock';
+    case 'gemini':
+      return 'gcp.gemini';
+    default:
+      return provider;
+  }
+};
 
 function setIdentity(span: Span, configRep: AiConfigRep): void {
   setModelIdentityAttributes(span, servingProvider(configRep), requestModel(configRep), 'litellm');
 }
 
-function spanUsage(usage: Record<string, unknown> | undefined) {
+function cachedTokens(details: unknown): number {
+  const entries = Array.isArray(details) ? details : [details];
+  return entries.reduce(
+    (sum: number, entry) =>
+      sum +
+      (typeof entry === 'object' && entry !== null && 'cached_tokens' in entry ? Number(entry.cached_tokens) || 0 : 0),
+    0,
+  );
+}
+
+function spanUsage(usage: Record<string, unknown> | undefined): SpanUsage {
   return {
     input: Number(usage?.inputTokens ?? 0),
     output: Number(usage?.outputTokens ?? 0),
-    cacheRead: 0,
+    cacheRead: cachedTokens(usage?.inputTokensDetails),
     cacheCreation: 0,
   };
 }
@@ -135,6 +162,8 @@ class SpanningModel implements Model {
     private readonly configRep: AiConfigRep,
     private readonly parentContext: Context,
     private readonly captureContent: boolean,
+    /** Sums each turn as it completes, so a run that fails or is cancelled later still knows what it spent. */
+    readonly runUsage: RunUsage = createRunUsage(),
   ) {}
 
   async getResponse(request: ModelRequest): Promise<ModelResponse> {
@@ -160,6 +189,7 @@ class SpanningModel implements Model {
       }
       span.setAttribute('gen_ai.response.model', requestModel(this.configRep));
       setUsageSpanAttributes(span, spanUsage(response.usage as unknown as Record<string, unknown>));
+      if (response.usage) this.runUsage.add(spanUsage(response.usage as unknown as Record<string, unknown>));
       span.setStatus({ code: SpanStatusCode.OK });
       span.end();
       return response;
@@ -170,7 +200,7 @@ class SpanningModel implements Model {
   }
 
   getStreamedResponse(request: ModelRequest): AsyncIterable<StreamEvent> {
-    const { captureContent, configRep, inner, parentContext } = this;
+    const { captureContent, configRep, inner, parentContext, runUsage } = this;
     return (async function* () {
       const span = startModelSpan(configRep, parentContext);
       if (captureContent) {
@@ -192,15 +222,16 @@ class SpanningModel implements Model {
         }
         span.setAttribute('gen_ai.response.model', requestModel(configRep));
         setUsageSpanAttributes(span, spanUsage(usage));
+        if (usage) runUsage.add(spanUsage(usage));
         span.setStatus({ code: SpanStatusCode.OK });
         endSpanOnce(span, ended);
       } catch (error) {
-        const exception = error instanceof Error ? error : new Error(String(error));
-        span.recordException(exception);
-        span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+        markSpanFailed(span, error);
         endSpanOnce(span, ended);
         throw error;
       } finally {
+        // `response_done` arrived before the stop, so the turn was billed.
+        if (!ended.has(span) && usage) runUsage.add(spanUsage(usage));
         endSpanOnce(span, ended, true);
       }
     })();
@@ -224,7 +255,7 @@ type NamedTool = { name?: string };
 
 type AgentRunUsage = {
   finalOutput?: unknown;
-  state?: { usage?: { inputTokens?: number; outputTokens?: number } };
+  state?: { usage?: { inputTokens?: number; outputTokens?: number; inputTokensDetails?: unknown } };
 };
 
 type StreamedAgentRun = AgentRunUsage &
@@ -236,11 +267,22 @@ type AgentEventSink = {
   on: (event: 'agent_tool_start' | 'agent_tool_end', listener: (...args: unknown[]) => void) => unknown;
 };
 
-function attachToolSpans(agent: AgentEventSink, parentContext: Context, captureContent: boolean) {
+/**
+ * The error each failed tool call threw, keyed by the SDK's tool-call object. The Agents SDK emits
+ * `agent_tool_end` with `String(error)` as the output before it rethrows, so without this the end
+ * listener would end a failed call's span OK with the error text as its result. `execute` receives
+ * the same object as `details.toolCall` that the listener receives.
+ */
+const toolCallErrors = new WeakMap<object, unknown>();
+
+function attachToolSpans(agent: AgentEventSink, parentContext: Context, captureContent: boolean, signal?: AbortSignal) {
   const spans = new Map<string, Span>();
+  // Set by close/abandon: a tool event that arrives after the run is closed must not reopen it.
+  let closed = false;
   const callId = (details: ToolCallDetails | undefined) =>
     details?.toolCall?.callId ?? details?.toolCall?.id ?? details?.toolCall?.name ?? 'tool';
   agent.on('agent_tool_start', (...args: unknown[]) => {
+    if (closed) return;
     const sdkTool = args[1] as NamedTool;
     const details = args[2] as ToolCallDetails;
     const id = callId(details);
@@ -259,13 +301,27 @@ function attachToolSpans(agent: AgentEventSink, parentContext: Context, captureC
     const span = spans.get(id);
     if (!span) return;
     spans.delete(id);
+    if (details?.toolCall && toolCallErrors.has(details.toolCall)) {
+      const error = toolCallErrors.get(details.toolCall);
+      failToolSpan(span, error, signal?.aborted);
+      return;
+    }
     setToolCallContentAttributes(span, captureContent, { result });
     span.setStatus({ code: SpanStatusCode.OK });
     span.end();
   });
   return {
     close(error: unknown) {
-      for (const span of spans.values()) failSpan(span, error);
+      closed = true;
+      for (const span of spans.values()) {
+        failToolSpan(span, error, signal?.aborted);
+      }
+      spans.clear();
+    },
+    // Abandoning the stream cancels the call: open tool spans end ERROR `cancelled`, marked abandoned.
+    abandon() {
+      closed = true;
+      for (const span of spans.values()) endSpanOnce(span, new Set(), true);
       spans.clear();
     },
   };
@@ -286,9 +342,14 @@ function buildTools(configTools: Record<string, Tool>, handlers: Record<string, 
         parameters: definition.parameters,
         // null, not undefined: the SDK default feeds a tool error back to the model, but it must propagate.
         errorFunction: null,
-        execute: async (args: unknown) => {
+        execute: async (args: unknown, _context: unknown, details?: ToolCallDetails) => {
           const handler = handlers[name] as unknown as (args: unknown) => unknown;
-          return handler(args);
+          try {
+            return await handler(args);
+          } catch (error) {
+            if (details?.toolCall) toolCallErrors.set(details.toolCall, error);
+            throw error;
+          }
         },
       } as unknown as Parameters<typeof tool>[0]),
     );
@@ -386,6 +447,9 @@ function buildAgent(
   const tools = configRep.tools ? buildTools(configRep.tools, handlers) : [];
   const instructions = instructionsFor(configRep, variables);
   const model = new SpanningModel(modelFor(client, configRep), configRep, parentContext, captureContent);
+  // A run that fails or is cancelled later still sends what its completed turns spent. The signal
+  // aborts when the caller cancels the run (a shadow's timeout), so the run fails as `cancelled`.
+  const signal = reportSpentUsage(variables, model.runUsage);
   const settings = runSettings(configRep);
   const agent = new Agent({
     name: 'assistant',
@@ -397,20 +461,34 @@ function buildAgent(
     ...(tools.length ? { tools } : {}),
     ...(includeOutput && configRep.outputFormat ? { outputType: outputType(configRep) } : {}),
   });
-  return { agent, model, instructions, runOptions: settings.runOptions };
+  return { agent, model, instructions, signal, runOptions: { ...settings.runOptions, ...(signal && { signal }) } };
 }
 
-function usageOf(result: AgentRunUsage) {
-  return {
-    input_tokens: Number(result?.state?.usage?.inputTokens ?? 0),
-    output_tokens: Number(result?.state?.usage?.outputTokens ?? 0),
-  };
+function usageOf(result: AgentRunUsage): SpanUsage {
+  return spanUsage(result?.state?.usage);
+}
+
+/**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, toolFailure(error), runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+/**
+ * The error a tool threw. The Agents SDK rejects with a `ToolCallError` that carries it on `.error`,
+ * which the shared cancellation check (it follows `cause`) does not look through.
+ */
+function toolFailure(error: unknown): unknown {
+  const e = error as { name?: unknown; error?: unknown } | null | undefined;
+  return e?.name === 'ToolCallError' && e.error ? e.error : error;
 }
 
 function failSpan(span: Span, error: unknown): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   span.end();
 }
 
@@ -450,7 +528,7 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
         setLdSpanAttributes(span, variables);
         const parentContext = trace.setSpan(context.active(), span);
         const client = resolveLiteLLMClient(resolvedOptions, configRep);
-        const { agent, model, instructions, runOptions } = buildAgent(
+        const { agent, model, instructions, runOptions, signal } = buildAgent(
           configRep,
           client,
           toolHandlers,
@@ -461,7 +539,7 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
         const input = runnerInput(configRep, userInput, variables, history);
         setCapturedInput(span, captureContent, input, instructions);
         const runner = new Runner({ modelProvider: fixedProvider(model), tracingDisabled: true });
-        const toolSpans = attachToolSpans(agent as unknown as AgentEventSink, parentContext, captureContent);
+        const toolSpans = attachToolSpans(agent as unknown as AgentEventSink, parentContext, captureContent, signal);
 
         try {
           const result =
@@ -472,17 +550,14 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
           const usage = usageOf(result);
           setOutputContentAttributes(span, captureContent, [textMessage('assistant', String(finalOutput))]);
           span.setAttribute('gen_ai.response.model', requestModel(configRep));
-          setUsageSpanAttributes(span, {
-            input: usage.input_tokens,
-            output: usage.output_tokens,
-            cacheRead: 0,
-            cacheCreation: 0,
-          });
+          setUsageSpanAttributes(span, usage);
           span.setStatus({ code: SpanStatusCode.OK });
           span.end();
-          return { output: configRep.outputFormat ? finalOutput : String(finalOutput), usage };
+          return { output: configRep.outputFormat ? finalOutput : String(finalOutput), usage: toHandlerUsage(usage) };
         } catch (error) {
           toolSpans.close(error);
+          // The turns that completed were billed; the root is where a config-scoped cost query looks.
+          if (model.runUsage.reported) setUsageSpanAttributes(span, model.runUsage.total);
           failSpan(span, error);
           throw error;
         }
@@ -501,7 +576,7 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
       setLdSpanAttributes(span, variables);
       const parentContext = trace.setSpan(context.active(), span);
       const client = resolveLiteLLMClient(resolvedOptions, configRep);
-      const { agent, model, instructions, runOptions } = buildAgent(
+      const { agent, model, instructions, runOptions, signal } = buildAgent(
         configRep,
         client,
         toolHandlers,
@@ -513,7 +588,7 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
       const input = runnerInput(configRep, userInput, variables, history);
       setCapturedInput(span, captureContent, input, instructions);
       const runner = new Runner({ modelProvider: fixedProvider(model), tracingDisabled: true });
-      const toolSpans = attachToolSpans(agent as unknown as AgentEventSink, parentContext, captureContent);
+      const toolSpans = attachToolSpans(agent as unknown as AgentEventSink, parentContext, captureContent, signal);
       let run: StreamedAgentRun | undefined;
       let completed = false;
 
@@ -540,27 +615,28 @@ export function createLiteLLMAgentsHandlerInternal(options: LiteLLMAgentsOptions
         const usage = usageOf(run);
         setOutputContentAttributes(span, captureContent, [textMessage('assistant', output)]);
         span.setAttribute('gen_ai.response.model', requestModel(configRep));
-        setUsageSpanAttributes(span, {
-          input: usage.input_tokens,
-          output: usage.output_tokens,
-          cacheRead: 0,
-          cacheCreation: 0,
-        });
+        setUsageSpanAttributes(span, usage);
         span.setStatus({ code: SpanStatusCode.OK });
         span.end();
         completed = true;
-        yield { type: 'done' as const, output, usage };
+        yield { type: 'done' as const, output, usage: toHandlerUsage(usage) };
       } catch (error) {
         toolSpans.close(error);
+        if (model.runUsage.reported) setUsageSpanAttributes(span, model.runUsage.total);
         failSpan(span, error);
         completed = true;
         throw error;
       } finally {
         if (!completed) {
-          await run?.cancel?.();
-          toolSpans.close(new Error('stream abandoned before completion'));
-          span.setAttribute('launchdarkly.stream.abandoned', true);
-          span.end();
+          // Abandon before awaiting the cancel: a tool that rejects while the run winds down is
+          // still part of the abandonment, not a tool failure.
+          toolSpans.abandon();
+          try {
+            await run?.cancel?.();
+          } finally {
+            if (model.runUsage.reported) setUsageSpanAttributes(span, model.runUsage.total);
+            endSpanOnce(span, new Set(), true);
+          }
         }
       }
     },

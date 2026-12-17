@@ -154,10 +154,10 @@ function setOpenLLMetryMessages(span: Span, prefix: string, messages: SpanMessag
 /**
  * Every provider spelling this SDK actually serves, mapped onto semconv's finish-reason vocabulary.
  *
- * The vocabulary is `stop`, `length`, `content_filter`, `tool_calls` and `error`. Anthropic and
- * OpenAI are the only two vendors behind these six handlers, so they are the only two rows here —
- * a spelling from a vendor nothing in this SDK talks to is a guess, and the passthrough below is
- * already the right answer for one.
+ * The vocabulary is `stop`, `length`, `content_filter`, `tool_calls` and `error`. Anthropic,
+ * AWS Bedrock, OpenAI and Gemini (through the LangChain handlers) are the vendors behind these
+ * handlers, so they are the only rows here. A spelling from a vendor nothing in this SDK talks to
+ * is a guess, and the passthrough below is already the right answer for one.
  *
  * Keys are compared lower-cased. Not for any vendor's sake: it costs one `toLowerCase()` and means
  * a provider that shouts its enum is mapped rather than passed through as a stray value.
@@ -173,12 +173,24 @@ const SEMCONV_FINISH_REASONS: Record<string, string> = {
   max_tokens: 'length',
   tool_use: 'tool_calls',
   refusal: 'content_filter',
+  // Bedrock stop reasons as camelCased by Strands, for the `bedrock-agents` handler
+  endturn: 'stop',
+  stopsequence: 'stop',
+  maxtokens: 'length',
+  tooluse: 'tool_calls',
   // OpenAI Chat Completions `finish_reason` — mostly already the vocabulary
   stop: 'stop',
   length: 'length',
   tool_calls: 'tool_calls',
   content_filter: 'content_filter',
   function_call: 'tool_calls',
+  // Gemini `finishReason`. `STOP` and `MAX_TOKENS` already match the rows above once lower-cased.
+  safety: 'content_filter',
+  recitation: 'content_filter',
+  blocklist: 'content_filter',
+  prohibited_content: 'content_filter',
+  spii: 'content_filter',
+  image_safety: 'content_filter',
 };
 
 /**
@@ -209,8 +221,9 @@ export function toSemconvFinishReason(raw: string | null | undefined): string | 
  * `AIMessage` that `invoke()` returned.
  *
  * LangChain does not normalise the field, so it is read from every place providers put it:
- * `generationInfo.finish_reason` (OpenAI) and `response_metadata.finish_reason` or
- * `.stop_reason` (Anthropic), then mapped onto the semconv vocabulary by
+ * `generationInfo.finish_reason` (OpenAI), `response_metadata.finish_reason` or
+ * `.stop_reason` (Anthropic), and `generationInfo.finishReason` or `response_metadata.finishReason`
+ * (Gemini, through `@langchain/google-genai`), then mapped onto the semconv vocabulary by
  * `toSemconvFinishReason` — LangChain is the one place where the same handler can serve either
  * vendor, so it is where an untranslated passthrough is least defensible.
  *
@@ -238,7 +251,8 @@ function finishReasonOf(candidate: unknown): string | undefined {
   const info = (record.generationInfo ?? {}) as Record<string, unknown>;
   const message = (record.message ?? record) as Record<string, unknown>;
   const metadata = (message.response_metadata ?? {}) as Record<string, unknown>;
-  const reason = info.finish_reason ?? metadata.finish_reason ?? metadata.stop_reason;
+  const reason =
+    info.finish_reason ?? info.finishReason ?? metadata.finish_reason ?? metadata.stop_reason ?? metadata.finishReason;
   return typeof reason === 'string' && reason ? reason : undefined;
 }
 
@@ -404,7 +418,9 @@ export function setToolDefinitionAttributes(
  * Records one tool call's arguments and result on its `execute_tool` span.
  *
  * Both are stringified rather than written as native attribute values: an argument bag is an object,
- * and OTel attributes hold only primitives and arrays of primitives.
+ * and OTel attributes hold only primitives and arrays of primitives. A value that encodes to nothing
+ * (`null`, `undefined`, or an object whose `toJSON()` returns `null`) writes no attribute; anything
+ * else is rendered as {@link toolResultString} renders it.
  */
 export function setToolCallContentAttributes(
   span: Span,
@@ -412,31 +428,45 @@ export function setToolCallContentAttributes(
   io: { arguments?: unknown; result?: unknown },
 ): void {
   if (!capture) return;
-  if (io.arguments !== undefined) {
-    span.setAttribute('gen_ai.tool.call.arguments', stringifyToolValue(io.arguments));
-  }
-  if (io.result !== undefined) {
-    span.setAttribute('gen_ai.tool.call.result', stringifyToolValue(io.result));
-  }
+  const args = encodeToolValue(io.arguments);
+  if (args !== undefined) span.setAttribute('gen_ai.tool.call.arguments', args);
+  const result = encodeToolValue(io.result);
+  if (result !== undefined) span.setAttribute('gen_ai.tool.call.result', result);
 }
 
 /**
  * Renders a tool handler's return value as the text sent back to the provider.
  *
- * A string passes through unchanged, `null`/`undefined` becomes `''`, and anything else becomes JSON.
- * A value JSON cannot encode (a cycle, a BigInt, a function) falls back to `String(value)`.
+ * A string passes through unchanged, and a value that encodes to nothing (`null`, `undefined`, or
+ * JSON `null` from `toJSON()`) becomes `''`. A non-finite number becomes `String(value)` (`NaN`,
+ * `Infinity`), and anything else becomes JSON. A value JSON cannot encode (a cycle, a BigInt, a
+ * function) falls back to `String(value)`, and a value `String()` also rejects (a null-prototype
+ * object, an array holding a Symbol) falls back to `Object.prototype.toString`, so rendering never
+ * throws.
  */
 export function toolResultString(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (value === null || value === undefined) return '';
-  try {
-    return JSON.stringify(value) ?? String(value);
-  } catch {
-    return String(value);
-  }
+  return encodeToolValue(value) ?? '';
 }
 
-/** A string passes through unchanged; anything else becomes JSON. */
-function stringifyToolValue(value: unknown): string {
-  return typeof value === 'string' ? value : JSON.stringify(value ?? null);
+/** The shared tool-value encoding; `undefined` means the value encodes to nothing. */
+function encodeToolValue(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return undefined;
+  let encoded: string | undefined;
+  // JSON.stringify writes a non-finite number as `null`, which would hide a real return value.
+  if (typeof value !== 'number' || Number.isFinite(value)) {
+    try {
+      encoded = JSON.stringify(value);
+    } catch {
+      encoded = undefined;
+    }
+  }
+  if (encoded === 'null') return undefined;
+  if (encoded !== undefined) return encoded;
+  try {
+    return String(value);
+  } catch {
+    // Handlers render inside the tool's try block: a throw here would fail a tool call that succeeded.
+    return Object.prototype.toString.call(value);
+  }
 }

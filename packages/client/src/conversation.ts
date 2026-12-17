@@ -88,8 +88,10 @@ let warnedAboutContextManager = false;
  * manager is OTel's `NoopContextManager`, whose `with()` discards the context entirely. A
  * conversation id bound before that point is silently lost, and every span goes out unstamped.
  * Probing a round-trip is cheaper and more honest than reaching into OTel internals.
+ *
+ * Not part of the public API.
  */
-const contextManagerStoresValues = (): boolean =>
+export const contextManagerStoresValues = (): boolean =>
   context.with(context.active().setValue(CONTEXT_PROBE_KEY, true), () =>
     context.active().getValue(CONTEXT_PROBE_KEY),
   ) === true;

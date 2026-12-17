@@ -49,7 +49,9 @@ No other `@launchdarkly/ai-*` package may define or duplicate these. They import
 | `src/trajectory.ts` | Tool-call trajectory capture and rendering — `TrajectoryRecorder` (one per online invocation in `tracking.ts`, one per evaluation row offline), `exposedToolKeys`, and `renderTrajectory`, the text a judge reads in `message_history`. `HANDOFF_TOOL_PREFIX` is defined here once and used by `tracking.ts` and `graph.ts` |
 | `src/safe-fs.ts` | Symlink-refusing filesystem primitives. Knows nothing about skills; owns the single interceptable rename and unlink call sites |
 | `src/index.ts` | Public barrel — the package root, and the only surface handler packages import from |
-| `src/experimental.ts` | Experimental barrel — `@launchdarkly/ai-server/experimental`. Exports shadow requests, the one experimental feature now |
+| `src/shadow-requests.ts` | Shadow requests — `runShadow`, the evaluation that keeps `shadowConfiguration`, the `$ld:ai-shadow:*` key mapping, sampling, timeouts, and judges on the shadow. `config()` (`client.ts`) runs them |
+| `src/shadow-requests-deprecated.ts` | The deprecated experimental `shadowConfig` and `runShadow`, which delegate to `config()` and the core `runShadow` |
+| `src/experimental.ts` | Experimental barrel — `@launchdarkly/ai-server/experimental`. Exports only the deprecated shadow request names (`shadowConfig`, `runShadow`) |
 
 The Agent Skills module dependencies run **one way only**:
 
@@ -342,8 +344,9 @@ export {
 
 Published as `@launchdarkly/ai-server/experimental` (a subpath in `package.json` `exports`, built
 alongside the root by `tsup.config.ts`). Names here may change in a minor release and are **absent
-from the package root**. Shadow requests is the one experimental feature now. Agent Skills and Evaluations from Code
-were promoted to core and are exported from the root only.
+from the package root**. No feature is experimental now. Agent Skills, Evaluations from Code and
+shadow requests were promoted to core. The experimental shadow request names are deprecated and
+kept until the next major release.
 `@launchdarkly/ai-node/experimental` re-exports this entry point. Generated from
 `src/experimental.ts` the same way as the block above.
 
@@ -354,8 +357,27 @@ export {
   type ShadowResult,
   type ShadowTask,
   shadowConfig,
-} from './shadow-requests.js';
+} from './shadow-requests-deprecated.js';
 ```
+
+### Shadow requests (`src/shadow-requests.ts`)
+
+`config()` evaluates the served variation with its reason and keeps its `shadowConfiguration` apart.
+After the served variation succeeds, it runs each sampled shadow variation of the matched rule or
+fallthrough in the background on the same input, or, with `skipShadows: true`, returns them as
+`shadowTasks` (on the `done` event for `stream()`). `shadowTimeoutSeconds` (default 30) and a
+task's `timeoutSeconds` are in seconds; they become milliseconds only at the `setTimeout` in
+`withDeadline`. The deprecated `shadowConfig` keeps `shadowTimeoutMs` and divides it by 1000.
+A timeout is a cancellation: `withDeadline` aborts the `signal` on the run report, which each
+handler gets back from `reportSpentUsage` and passes to its provider calls, then, when the handler
+called `reportSpentUsage`, waits up to two seconds for it to settle before it rejects with
+`timeout`, so the shadow's spans end `cancelled` and its spent tokens are known. A handler package
+must pass that signal on.
+A shadow's events use the `$ld:ai-shadow:*` keys instead of `$ld:ai:*` (a key already under
+`$ld:ai-shadow:` is unchanged), and they carry `isShadow: true` plus the served call's `runId`. The
+shadow variation's judges score the shadow's answer, and their scores and judge model calls are also
+sent under `$ld:ai-shadow:*`. `runShadow()` (package root) runs a `ShadowTask` on a worker. User docs:
+[Shadow requests](README.md#shadow-requests).
 
 The stage rules, which every change here must keep:
 
@@ -365,8 +387,9 @@ The stage rules, which every change here must keep:
 - **Core reaches feature state only through an internal hook**, and a failure there is caught and
   logged, never thrown into the core call. `lifecycle.ts` never imports a feature module: the module
   registers its cleanup with `registerShutdownHook` (`src/shutdown-hooks.ts`) when it loads, and
-  `shutdown()` runs whatever is registered. Today the one hook is Agent Skills', registered by
-  `skills-core.ts` under the name `Agent Skills`; the root loads it, and a test asserts so.
+  `shutdown()` runs whatever is registered. Agent Skills registers one from `skills-core.ts` under the
+  name `Agent Skills` (the root loads it, and a test asserts so), and shadow requests register
+  `Shadow requests` from `shadow-requests.ts`, which the root loads too.
 - **Both entry points are in the API report.** `etc/ai-server.api.md` (root) and
   `etc/ai-server-experimental.api.md` are checked in; CI runs
   `yarn api:check` for every package. After an intended surface change run
@@ -374,7 +397,7 @@ The stage rules, which every change here must keep:
   commit both reports.
 - **Promotion to core** (done for Agent Skills and Evaluations from Code, before 1.0) moves the feature's names from
   `src/experimental.ts` to `src/index.ts` with the same spelling, and removes them from the
-  experimental entry point; this is a breaking change to the experimental entry point. Before 1.0 it took `!` in the PR title; at 1.x follow the root `AGENTS.md` rule for breaking experimental changes (no `!`). Also remove the
+  experimental entry point; this is a breaking change (`!` in the PR title). Also remove the
   feature's rows from `changelog-sections` in `release-please-config.json`, and update both API
   reports. A test asserts the skills and evaluations names are in the root report and not in the
   experimental one.
@@ -438,7 +461,10 @@ Handlers may return any of these — the client normalizes them before emitting 
       - Records wall-clock duration, emits `$ld:ai:duration:total`
       - Calls `handler(config, userInput, toolHandlers, variables, history)`
       - On success: emits `$ld:ai:generation:success` + token tracks
-      - On error: emits `$ld:ai:generation:error` then re-throws
+      - On error, a cancellation (an abort the handler raised) included: emits `$ld:ai:generation:error`, then the token tracks for what the handler spent before it failed (read from the `RunReport` the handler fills through `reportSpentUsage(variables, runUsage)`; none when nothing was reported), then re-throws. `trackSpentOnFailure` turns this on; judges leave it off.
+   d. On `.stream()`, `executeAndStream(..., { reportCancellation: true })` does the same for a stream that throws, and treats a stream the app stops reading before `done` as a cancelled call: one `$ld:ai:duration:total`, one `$ld:ai:generation:error`, and the token tracks for what it spent. The handler ends its abandoned spans with `endSpanOnce(span, tracker, true)`, which marks them ERROR with `error.type` `cancelled`, `launchdarkly.run.cancelled` and `launchdarkly.stream.abandoned`. That holds for a handler called directly too, which sends no events.
+   f. `graph()` runs each node through `executeAndStream` with `reportCancellation`, so a node follows the same rules under its own run id. The graph run sends `$ld:ai:graph:duration:total` then `$ld:ai:graph:invocation_failure` once for a failure and for a stream the app stops reading before `done`, and `launchdarkly.graph` ends ERROR through `markSpanFailed` (`cancelled` and `launchdarkly.run.cancelled` for a cancellation). The native graph runners (`toOpenAIAgents`, `toLiteLLMAgents`, `toClaudeAgents`, `toLangGraph`, `toVercelAgents`) report a failed node the same way and send the same graph events.
+   e. Every handler fails its spans with `markSpanFailed`: `error.type` is `failureErrorType(err)` (the class name, or `cancelled` for `AbortError` / `APIUserAbortError`), plus `http.response.status_code` when the error carries one.
 3. If `judgeConfiguration.judges` is present, runs each judge handler (its `message_history` carries the invocation's rendered tool-call trajectory, recorded inside the `$ld:ai:tool_call` wrapper) (sampled by `samplingRate`) against the primary response, tracks `evaluationMetricKey`, and emits a `gen_ai.evaluation.result` span event on the judge's `invoke_agent` span (`gen_ai.evaluation.name` / `.score.value` / `.explanation`).
 4. Returns `ProviderResponse`: `{ response: string, usage: { input, output, total }, trackData: TrackData, judgeResults?: Record<string, JudgeCallResult>, judgeTasks?: JudgeTask[] }`. `judgeResults` is populated when `skipJudges` is `false` (default) and judges ran; `judgeTasks` is populated when `skipJudges: true`.
 
@@ -488,7 +514,7 @@ This is an OTel context value, not W3C baggage, so the id does not leak onto out
 
 The core client owns all OTel initialization. `initClient()` sets up a `NodeTracerProvider` with `ConversationIdSpanProcessor` and a `BatchSpanProcessor` plus an OTLP HTTP exporter when the optional OTel peer deps are installed.
 
-It registers the provider, an `AsyncLocalStorageContextManager` and the W3C propagators as OTel's process globals, and records which of the three it actually took: each global is one-shot, so one another library registered first stays theirs (a refused tracer provider logs a `console.warn`, since the telemetry options then have no effect). `shutdownTelemetry()` — and so `shutdown()` — releases only the globals it took, which lets a later `initClient()` register afresh without tearing down a host application's own provider. An init that fails after building its provider tears it down, so the retry builds its own with the retry's options.
+It registers the provider, an `AsyncLocalStorageContextManager` and the W3C propagators as OTel's process globals, and records which of the three it actually took: each global is one-shot, so one another library registered first stays theirs (a refused tracer provider logs a `console.warn`, since the telemetry options then have no effect). When the globals were registered by a copy of `@opentelemetry/api` this SDK's copy cannot use, every span is a no-op, and `initClient()` warns about that instead, naming the registering version and `npm ls @opentelemetry/api`. A copy reads the globals only when they were registered by the same minor version or newer, and registers into them only when the versions match exactly, patch included. Each config evaluation checks again until it has warned, so a library that registers its tracing after `initClient()` is reported too. `shutdownTelemetry()` — and so `shutdown()` — releases only the globals it took, which lets a later `initClient()` register afresh without tearing down a host application's own provider. An init that fails after building its provider tears it down, so the retry builds its own with the retry's options.
 
 **Required packages (via `@launchdarkly/ai-otel` or installed manually):**
 
@@ -510,7 +536,7 @@ npm install @opentelemetry/sdk-trace-node @opentelemetry/sdk-trace-base \
 - `LD_ENVIRONMENT` / `options.environment` — sets `deployment.environment` resource attribute
 - Not configurable: the `launchdarkly.project_id` resource attribute is always set to the resolved SDK key, not the project's ID
 
-**Graceful degradation:** if any OTel package cannot be imported, telemetry is silently skipped and a `console.warn` is emitted with the install command. The LD client still initializes and all AI API calls work normally.
+**Graceful degradation:** if any OTel package cannot be imported, telemetry is silently skipped and a `console.warn` is emitted with the install command. The LD client still initializes and all AI API calls work normally. The exception is OTel globals this SDK's copy of the API cannot use: installing the packages would not help (under API 1.10 they cannot install, since OTel SDK 2.x peers on `@opentelemetry/api <1.10.0`), so the version warning is emitted in place of the install command.
 
 **Handler spans:** handler packages (e.g. `@launchdarkly/ai-claude-agents`) create spans using `@opentelemetry/api`. Those spans are picked up by the tracer provider registered here — no additional setup is required in the handler packages themselves.
 
@@ -571,13 +597,13 @@ When `enabled` is `false`, `config` is always `null`. When `enabled` is `true` b
 
 ## Dependencies
 
-Tier 0, so the runtime surface is deliberately tiny: one hard dependency, and everything else either optional or dev-only. Nothing here may grow without a reason recorded in this table.
+Tier 0, so the runtime surface is deliberately tiny: no hard dependencies, one required peer, and everything else either optional or dev-only. Nothing here may grow without a reason recorded in this table.
 
-### Runtime (`dependencies`)
+### Required peer (`peerDependencies`)
 
 | Package | Why |
 |---|---|
-| `@opentelemetry/api` | The tracer/span API used on every instrumented path (`tracking.ts`, `graph.ts`, `content.ts`, `utils.ts`). API-only — the *SDK* half is an optional peer, so a consumer that never configures OTel still gets no-op spans rather than a crash. |
+| `@opentelemetry/api` | The tracer/span API used on every instrumented path (`tracking.ts`, `graph.ts`, `content.ts`, `utils.ts`). API-only — the *SDK* half is an optional peer, so a consumer that never configures OTel still gets no-op spans rather than a crash. A peer, never a `dependency`, in every package that imports it, so the application's copy is the only one: a copy reads the OTel globals only when the copy that registered them is the same minor version or newer, and otherwise every span is silently a no-op. `scripts/check-packaging.test.mjs` enforces this, and `initClient()` warns when it finds the globals unreadable anyway (`src/__tests__/otel-api-version-skew.test.ts`). |
 
 There is deliberately no `dotenv` here: `lifecycle.ts` reads `process.env` directly, so loading a `.env` file is the application's job rather than the SDK's. Do not add `import 'dotenv/config'` to any module under `src/`; `src/__tests__/no-dotenv.test.ts` fails if either package entry pulls it in. `dotenv` stays a root devDependency for `main.ts` and `examples/` only.
 
@@ -620,6 +646,10 @@ It is in **seconds**, defaulting to `10`. The signature is a cross-language cont
 ### 4a. Passing `debounceMs` and `timeout` in the same unit
 
 `WatchSkillsOptions` is `WriteSkillsOptions` plus two fields, so one options bag carries `debounceMs` in **milliseconds** (the TypeScript convention) beside `timeout` in **seconds** (the cross-language contract from pitfall 4). `{ debounceMs: 500, timeout: 10 }` is the sane pair; `{ debounceMs: 0.5, timeout: 10_000 }` is a 1 ms coalescing window and a nearly three-hour reconcile budget. Both are guarded for sign and finiteness, not for plausibility.
+
+### 4a2. Assuming `shadowTimeoutSeconds` is in milliseconds
+
+It is in **seconds**, defaulting to `30`, and so is `ShadowTask.timeoutSeconds`. This is the cross-language name, so `shadowTimeoutSeconds: 30000` is more than eight hours, not 30 seconds. Convert to milliseconds only at the timer. Only the deprecated experimental `shadowConfig` takes `shadowTimeoutMs`.
 
 ### 4b. Reading "no `removed` action" as "nothing is stale"
 

@@ -7,7 +7,7 @@ Anthropic Claude handler for `@launchdarkly/ai-server` using the **Claude Agent 
 ## Installation
 
 ```bash
-yarn add @launchdarkly/ai-server @launchdarkly/ai-claude-agents dotenv
+yarn add @launchdarkly/ai-server @launchdarkly/ai-claude-agents @opentelemetry/api dotenv
 ```
 
 Set `ANTHROPIC_API_KEY` in your environment (the Anthropic SDK reads it automatically).
@@ -70,6 +70,8 @@ claudeAgents('my-ai-config-flag', input, context, { settingSources: ['user'] });
 claudeGraph('support-graph', { settingSources: ['user'] });
 toClaudeAgents(resolveGraph('support-graph', { context }), { context, settingSources: ['user'] });
 ```
+
+Like `config()`, `claudeAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It brings only this package's Anthropic agent handler, so a shadow on another provider or in messages mode runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
 
 ### Output limit and thinking
 
@@ -146,8 +148,8 @@ A `Skill` call shows up in traces as an `execute_tool Skill` span.
 - Uses the system prompt and conversation history defined in your LaunchDarkly flag config.
 - Template placeholders (`{{variable}}`) in the prompt are substituted using `variables` before the call.
 - If tools are defined in the flag config, the Claude Agent SDK handles all tool dispatch and the agentic loop automatically — no extra wiring needed.
-- For a Bedrock variation, `model.region` (for example `us`) is prepended to an `anthropic.*` model id, so Claude Code calls the cross-region inference profile `us.anthropic.…` (1.0.1 or later). Other names are sent as configured: an id that already has a prefix, an ARN, or an Anthropic-format id or alias such as `claude-sonnet-4-5` or `sonnet`, which Claude Code maps to a profile itself.
 - Emits an OTel span and LaunchDarkly telemetry for every call.
+- For a Bedrock variation with a bare `anthropic.*` model id, the variation's `model.region` (`us`, `global`, ...) is added as a prefix, because Claude Code sends that id unchanged. Prefixed ids, ARNs and Anthropic-format names are sent as configured. The handler routes the `Anthropic` provider, so to serve a Bedrock variation wrap it: `createHandler(['Bedrock', 'agent'], createClaudeAgentsHandler())`.
 
 ## Environment Variables
 

@@ -93,17 +93,60 @@ Review these conversions in test assertions — `handler.stream?.(args)` returns
 
 Biome organises imports alphabetically within each group. Vitest's `vi.mock` calls are **hoisted to the top of the file** regardless of source order. If mock setup depends on import order, rely on `vi.hoisted()` rather than declaration order.
 
+## Language idioms
+
+The public contract is shared with the Python and Go SDKs. Everything else is written the way a TypeScript developer expects: see the [TypeScript Handbook](https://www.typescriptlang.org/docs/handbook/intro.html). `biome.json` and `tsconfig.json` are the enforced subset. Emitted JavaScript should read as if it were written by hand. Do not port another SDK's shape into TypeScript. If the contract and an idiom conflict, the contract wins: raise the conflict.
+
+### What never varies
+
+Public behaviour, defaults, telemetry (span names, attributes, events), wire payloads, usage IDs and error *conditions* (what fails, and before or after which I/O). A name is the contract's camelCase name.
+
+### Errors
+
+A feature whose callers need to tell its failures apart exports an `Error` subclass that sets `name` (`EvaluationsError`, `TypesafeQuestionError`). Other code throws `Error`, `TypeError` or `RangeError`. Pass `{ cause }` when wrapping a caught error. An async API rejects its promise and never throws synchronously. Catch an error only to handle it, to wrap it, to return a fallback the contract defines, or to keep an optional step (telemetry, usage reporting, cleanup) from failing the call.
+
+### Layout
+
+Public names are exported from the package's `index.ts`. Experimental names are exported only from the `/experimental` subpath. Files are kebab-case, grouped by feature (`evaluations-tools.ts`). Shipped code never deep-imports another package; tests may import shared helpers from `client/src/__tests__`. API Extractor reports record the surface.
+
+### Naming
+
+camelCase values and functions, PascalCase types and classes. No TypeScript `enum`: use a union of string literals. Most public data shapes are `type` aliases, and new ones should be. Use `interface` for a shape that is extended or implemented (`ContentCaptureOptions`, `LDClientInterface`). `private` and `readonly` do not exist at runtime, so freeze objects that must not change (`Object.freeze`).
+
+### Concurrency
+
+`async`/`await` and `Promise`. Streams are async generators (`AsyncGenerator`) and release what they hold in `finally`. State that must survive the package loading twice (dual ESM/CJS or duplicate installs) lives on a `Symbol.for(...)` slot on `globalThis` (the client singleton in `lifecycle.ts`, the hooks in `shutdown-hooks.ts`). Other module state is a plain module-level value (`globalRegistry`).
+
+### Options
+
+A public function takes its required inputs positionally and its optional settings in one options object, the last parameter. A function whose inputs are all one config or init shape takes that single object instead (`config(args)`, `createSkill(init)`). A duration uses the contract's unit and names it in a suffix, `Ms` or `Seconds` (`debounceMs`, `timeoutSeconds`). `writeSkills`' `timeout` (seconds) is a contract name without a suffix, not a pattern to copy. Optional fields are `?:`, not `| undefined`.
+
+### Testing
+
+Vitest, under `src/__tests__/`. No test touches the external network or a LaunchDarkly endpoint. A fake server binds to loopback on an ephemeral port and is closed in teardown (`skills-fdv2.test.ts`). Write `it('does …')` so the test reads as a sentence. `describe` groups the tests for one function or behaviour. Mocks called with `new` use class syntax (see Biome Pitfalls).
+
+### Docs
+
+TSDoc on every public export, `@deprecated` on deprecated ones. Some older exports have none: add it when you change one. Reuse the other SDKs' wording for the same concept.
+
+### Dependencies
+
+Avoid them: weigh size, maintenance, security, platform support and conflicts with the application's own dependencies. A provider SDK is a dependency only of the handler packages that call it (`openai` for the OpenAI and LiteLLM handlers), never of `@launchdarkly/ai-server`.
+
+### References
+
+`make code-check` (Biome), `make lint-packages` (Sherif), `make typecheck`, `make test`, `yarn api:check`.
+
 
 ## PR Titles and the Changelog
 
 PRs are squash-merged with the PR title as the commit message, and release-please builds each package's changelog from those messages.
 
-- **A change to an experimental feature uses that feature's scope.** `feat`, `fix` and `perf` commits with that scope are listed under **Experimental** (`changelog-sections` in `release-please-config.json`). Shadow requests (scope `shadow-requests`, exported from `@launchdarkly/ai-server/experimental`) is the one experimental feature now. Any other scope, such as `client`, `skills` (Agent Skills) or `evaluations` (Evaluations from Code), lists the change as a core feature or fix.
+- **A change to an experimental feature uses that feature's scope.** `feat`, `fix` and `perf` commits with that scope are listed under **Experimental** once the feature has a row in `changelog-sections` (`release-please-config.json`). No feature is experimental now: there are no rows, and the `/experimental` subpath holds only the deprecated shadow wrappers, which delegate to core. Any other scope, such as `client`, `skills` (Agent Skills) or `evaluations` (Evaluations from Code), lists the change as a core feature or fix.
 - **Use exactly one scope.** `feat(beta,client):` matches no Experimental row, so it lands under Features.
 - **A PR that changes both core and experimental behaviour** should be split. If it can't be, add a `BEGIN_COMMIT_OVERRIDE` block to its description with one conventional-commit line per change. An override also corrects a merged PR's title, as long as the release PR hasn't merged yet.
-- **A breaking experimental change** ships in a minor release. Every package is 1.x, so `!` (or a `BREAKING CHANGE:` footer) forces a major release. Use `feat(shadow-requests):` without `!` instead, and say the change is breaking in the title. The API compatibility check skips experimental reports, so it does not ask for `!`.
+- **A breaking experimental change** uses `!` while the package is 0.x: `feat(beta)!:` bumps the minor version, which is what an experimental break is allowed. After 1.0, `!` would force a major release. Use `feat(beta):` without `!` instead, and say the change is breaking in the title.
 - **When a feature is promoted to core,** remove its rows from `changelog-sections`.
-- **Docs match the release before the release PR merges.** The root README, every package README and `agents.md` (or `AGENTS.md`), this file, the examples, install lines and maturity banners (such as "experimental" labels) must match the versions the release PR ships. Grep for the old version numbers and the labels the release changes, fix every hit, and paste the grep commands and their output into the release PR description. This repo is public, so a stale version or label reaches users.
 
 ## Public API Reports
 
@@ -162,7 +205,7 @@ graph TD
 
 - **Tier 0 — Core** (`@launchdarkly/ai-server`): The foundation. Owns all LaunchDarkly integration, telemetry orchestration, shared data types, and the primary entry points (`config()`, `graph()`, `resolveGraph()`). Has no dependency on any other `@launchdarkly/ai-server` package.
 - **Tier 0 — Convenience wrapper** (`@launchdarkly/ai-node`): A pure barrel that re-exports everything from `@launchdarkly/ai-server` and carries `@launchdarkly/node-server-sdk` as a hard dependency. No new logic — intended as the default install for Node.js applications so consumers do not need to manage the `node-server-sdk` peer dependency themselves.
-- **Tier 1 — Handler packages** (`@launchdarkly/ai-claude-*`, `@launchdarkly/ai-openai-*`, `@launchdarkly/ai-langchain-*`, `@launchdarkly/ai-vercel-*`, `@launchdarkly/ai-litellm-*`, …): Each wraps a specific AI provider SDK. Depends on `@launchdarkly/ai-server` for shared types and utilities. Must not depend on other Tier 1 packages.
+- **Tier 1 — Handler packages** (`@launchdarkly/ai-claude-*`, `@launchdarkly/ai-openai-*`, `@launchdarkly/ai-langchain-*`, `@launchdarkly/ai-vercel-*`, `@launchdarkly/ai-litellm-*`, `@launchdarkly/ai-bedrock-*`, …): Each wraps a specific AI provider SDK. Depends on `@launchdarkly/ai-server` for shared types and utilities. Must not depend on other Tier 1 packages.
 - **Tier 2 — Consumer applications** (e.g. `main.ts`, downstream projects): Imports from one or more handler packages and either `@launchdarkly/ai-node` (standard Node.js) or `@launchdarkly/ai-server` (edge/custom runtime). Owns tool implementations and orchestration logic. No `@launchdarkly/ai` package should ever depend on Tier 2 code.
 
 ### Rules
@@ -425,7 +468,7 @@ Returns:
 1. Fetches and validates the `AiConfigRep` variation from LaunchDarkly using `args.key` and the supplied `context`. Throws if the variation is disabled or invalid.
 2. Selects the handler by matching on `[config.provider.name, normalized mode]`. Selection priority: (a) exact provider match, ignoring any `providers` list; (b) a wildcard `['*', mode]` whose `providers` list contains the name, shortest list first and earlier registration on a tie; (c) an unscoped wildcard `['*', mode]`. Throws if no matching handler is found.
 3. Invokes the selected handler with the config, user input, tool handlers, variables, and history. The `context` passed to `.invoke()` is automatically merged into `variables` under the key `ldContext`, so templates can reference `{{ldContext.key}}`, `{{ldContext.email}}`, etc. Any caller-supplied `ldContext` variable is silently overwritten. If `history` is provided, it is passed to the handler as the 5th positional argument — messages-mode handlers splice it into the messages array; agent-mode handlers append it to the system prompt.
-4. Emits LaunchDarkly telemetry events: duration (`$ld:ai:duration:total`), outcome (`$ld:ai:generation:success` / `$ld:ai:generation:error`), and token counts (`$ld:ai:tokens:*`).
+4. Emits LaunchDarkly telemetry events: duration (`$ld:ai:duration:total`), outcome (`$ld:ai:generation:success` / `$ld:ai:generation:error`), and token counts (`$ld:ai:tokens:*`). A cancelled call (an abort the handler raises, or a `.stream()` the app stops reading before `done`) is a failure: one error, one duration, and the handler's root span ends ERROR with `error.type` `cancelled` and `launchdarkly.run.cancelled: true`. A failed or cancelled call also sends the token events, once, for what it spent before it ended; a failure before any usage sends none. Every failed root span carries `error.type` (the error's class name) and `http.response.status_code` when the error has one. Graph nodes, in `graph()` and in the native runners, follow the same rules under their own run ids; a failed or cancelled graph run sends `$ld:ai:graph:duration:total` and `$ld:ai:graph:invocation_failure` once and its `launchdarkly.graph` span carries `error.type`.
 5. If `judgeConfiguration` is present:
    - **Default (`skipJudges: false`):** runs each configured judge inline at its `samplingRate`. Results are returned in `ProviderResponse.judgeResults`.
    - **`skipJudges: true`:** builds serialisable `JudgeTask` objects for each judge (no AI calls). Returns them in `ProviderResponse.judgeTasks`. Pass each task to a worker thread calling `runJudge(task, handlers)` for background evaluation.
@@ -601,8 +644,8 @@ be.
 **One prefix for everything LaunchDarkly owns: `launchdarkly.`** Anything that is
 not an OTel semantic convention goes under it — `launchdarkly.config.key`,
 `launchdarkly.variation.key`, `launchdarkly.run.id`, `launchdarkly.graph.key`,
-`launchdarkly.graph.path`, `launchdarkly.operation.type`,
-`launchdarkly.stream.abandoned` — and so do span names this SDK invents, such as
+`launchdarkly.environment.id`, `launchdarkly.graph.path`, `launchdarkly.operation.type`,
+`launchdarkly.stream.abandoned`, `launchdarkly.run.cancelled` — and so do span names this SDK invents, such as
 `launchdarkly.graph`.
 
 `ld.ai.` is a different namespace with a different job: LaunchDarkly **metric and
@@ -612,6 +655,15 @@ ended up with `ld.ai.graph.key` while the root carried `launchdarkly.graph.key` 
 two names for one concept. Don't reintroduce it: a reader filtering on
 `launchdarkly.` should see everything this SDK owns and nothing should hide
 elsewhere.
+
+**Failed tool spans.** An `execute_tool` span that ends ERROR also carries
+`error.type` = `tool_error`, beside the recorded exception and never in place of it,
+and writes no `gen_ai.tool.call.result` even with content capture on. `tool_error` is
+for a tool that failed on its own. A tool call a cancellation stopped (an `AbortError`
+or `APIUserAbortError`, a run whose signal aborted, a sibling still open when the run
+aborted, or a stream the consumer abandoned) ends ERROR with `error.type` `cancelled`
+and `launchdarkly.run.cancelled`, plus `launchdarkly.stream.abandoned` on abandonment;
+it is never left UNSET. When a tool failed and the run was cancelled, cancellation wins.
 
 **Content attributes** — written unless capture is off for the run. Each handler
 resolves its effective `captureContent` when it runs: an explicit `true` or
@@ -626,7 +678,10 @@ by default and read `handler.captureContent` at the start of each run, so a
 - `gen_ai.tool.definitions` — the catalog as offered to the model, not as
   configured
 - `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result` — on `execute_tool`
-  spans
+  spans. A string is written as is and anything else as JSON. A value that
+  encodes to nothing (`null`, `undefined`, or an object whose `toJSON()` returns
+  `null`) writes no attribute, and a value JSON cannot encode (a circular
+  object, a `BigInt`, a non-finite number) is written with `String(value)`
 - `gen_ai.prompt.{i}.role|content` / `gen_ai.completion.{i}.role|content` — the
   older flat shape, written alongside the canonical one because LaunchDarkly's
   trace view parses only this pair today

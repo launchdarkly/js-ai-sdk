@@ -7,7 +7,7 @@ OpenAI handler for `@launchdarkly/ai-server` using the **OpenAI Agents SDK** (`@
 ## Installation
 
 ```bash
-yarn add @launchdarkly/ai-server @launchdarkly/ai-openai-agents dotenv
+yarn add @launchdarkly/ai-server @launchdarkly/ai-openai-agents @opentelemetry/api dotenv
 ```
 
 Set `OPENAI_API_KEY` in your environment (the OpenAI SDK reads it automatically).
@@ -44,6 +44,8 @@ const result = await openaiAgents(
   { key: 'my-ai-config-flag', variables: { topic: 'changelog' } },
 );
 ```
+
+Like `config()`, `openaiAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It brings only this package's OpenAI agent handler, so a shadow on another provider or in messages mode runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
 
 ## How It Works
 

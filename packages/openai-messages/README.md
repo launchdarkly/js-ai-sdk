@@ -7,7 +7,7 @@ OpenAI handler for `@launchdarkly/ai-server` using the **OpenAI Responses API** 
 ## Installation
 
 ```bash
-yarn add @launchdarkly/ai-server @launchdarkly/ai-openai-messages dotenv
+yarn add @launchdarkly/ai-server @launchdarkly/ai-openai-messages @opentelemetry/api dotenv
 ```
 
 Set `OPENAI_API_KEY` in your environment (the OpenAI SDK reads it automatically).
@@ -45,13 +45,15 @@ const result = await openaiMessages(
 );
 ```
 
+Like `config()`, `openaiMessages` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It brings only this package's OpenAI messages handler, so a shadow on another provider or in agent mode runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
+
 ## How It Works
 
 - Uses the system prompt defined in your LaunchDarkly flag config.
 - Template placeholders (`{{variable}}`) in the prompt are substituted using `variables` before the call.
 - If tools are defined in the flag config, executes them as the model requests and feeds results back until the model produces a final response.
 - Emits an OTel span and LaunchDarkly telemetry for every call.
-- `maxRetries` (1.1.0 or later) sets how many times the OpenAI client retries a rate limit, a timeout or a 5xx before the call fails. Omit it to keep the client's default of 2. `createOpenAIMessagesHandler({ maxRetries: 5 })` and the convenience wrapper both take it.
+- `maxRetries`, a factory option (`createOpenAIMessagesHandler({ maxRetries: 5 })`, not a `model.parameters` key), sets how many times the `OpenAI` client retries a failed request (a rate limit, a timeout, a 5xx); omit it to keep the client's default of 2.
 
 ## Environment Variables
 

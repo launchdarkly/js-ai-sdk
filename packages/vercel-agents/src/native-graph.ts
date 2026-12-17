@@ -9,6 +9,7 @@ import {
   type MessageContent,
   makeGraphTrackData,
   makeNodeTrackData,
+  markSpanFailed,
   type NativeTool,
   type ProviderGraphResponse,
   parseTemplate,
@@ -19,6 +20,7 @@ import {
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import { jsonSchema, type LanguageModel, type ModelMessage, stepCountIs, ToolLoopAgent, type ToolSet, tool } from 'ai';
 import type { VercelAgentsOptions } from './handler.js';
+import { gatewayRegionProviderOptions } from './inference-region.js';
 import { gatewayModelId } from './model-id.js';
 import { buildModelParameterOptions } from './model-parameters.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
@@ -97,6 +99,29 @@ function trackNodeUsage(
   client.track('$ld:ai:tokens:total', context, trackData, usage.total);
 }
 
+/**
+ * A node that failed or was cancelled: its duration, one `$ld:ai:generation:error`, and the
+ * tokens its completed steps spent (none when no step reported usage), under the node's run id.
+ */
+function trackNodeFailure(
+  node: GraphNode,
+  graphKey: string,
+  runId: string,
+  context: LDContext | undefined,
+  duration: number,
+  spent: Usage | undefined,
+): void {
+  if (!context) return;
+  const trackData = makeNodeTrackData(node, graphKey, runId);
+  const client = getClient();
+  client.track('$ld:ai:duration:total', context, trackData, duration);
+  client.track('$ld:ai:generation:error', context, trackData, 1);
+  if (!spent) return;
+  if (spent.total > 0) client.track('$ld:ai:tokens:total', context, trackData, spent.total);
+  if (spent.input > 0) client.track('$ld:ai:tokens:input', context, trackData, spent.input);
+  if (spent.output > 0) client.track('$ld:ai:tokens:output', context, trackData, spent.output);
+}
+
 export const toVercelAgents = (
   definition: Promise<GraphDefinition>,
   options: VercelNativeGraphOptions = {},
@@ -120,6 +145,8 @@ export const toVercelAgents = (
         const nodes = new Map<string, GraphNode>();
         const agents = new Map<string, ToolLoopAgent>();
         const path: string[] = [];
+        // The node running now, so a failure can report it under its own run id with what it spent.
+        let inFlight: { node: GraphNode; runId: string; startedAt: number; spent?: Usage } | undefined;
 
         try {
           setLdSpanAttributes(span, { __ld: makeGraphTrackData(def.key, runId), ldContext: context });
@@ -162,11 +189,14 @@ export const toVercelAgents = (
               });
             }
 
+            const model = await resolveModel(node, options);
+            const providerOptions = gatewayRegionProviderOptions(node.config, model);
             agents.set(
               node.key,
               new ToolLoopAgent({
                 ...buildModelParameterOptions(node.config.model.parameters),
-                model: await resolveModel(node, options),
+                model,
+                ...(providerOptions ? { providerOptions } : {}),
                 ...(nodeInstructions(node, variables) ? { instructions: nodeInstructions(node, variables) } : {}),
                 ...(Object.keys(tools).length > 0 ? { tools } : {}),
                 stopWhen: stepCountIs(MAX_STEPS),
@@ -186,14 +216,31 @@ export const toVercelAgents = (
             const agent = agents.get(current.key);
             if (!agent) throw new Error(`Vercel agent "${current.key}" was not built`);
             selectedTargets.delete(current.key);
+            // Each node is its own model call and is counted as its own run, under a fresh run id.
+            const nodeRunId = crypto.randomUUID();
             const nodeStartedAt = Date.now();
-            const result = await agent.generate({ messages });
+            const entry: NonNullable<typeof inFlight> = { node: current, runId: nodeRunId, startedAt: nodeStartedAt };
+            inFlight = entry;
+            const result = await agent.generate({
+              messages,
+              onStepEnd: (step: { usage?: unknown }) => {
+                if (step.usage == null) return;
+                const stepUsage = normalizeUsage(step.usage);
+                const spent = entry.spent ?? { input: 0, output: 0, total: 0 };
+                entry.spent = {
+                  input: spent.input + stepUsage.input,
+                  output: spent.output + stepUsage.output,
+                  total: spent.total + stepUsage.total,
+                };
+              },
+            });
+            inFlight = undefined;
             const usage = normalizeUsage(result.usage);
             total.input += usage.input;
             total.output += usage.output;
             total.total += usage.total;
             response = result.text;
-            trackNodeUsage(current, def.key, runId, context, Date.now() - nodeStartedAt, usage);
+            trackNodeUsage(current, def.key, nodeRunId, context, Date.now() - nodeStartedAt, usage);
 
             const target = selectedTargets.get(current.key);
             if (!target || visited.has(target)) break;
@@ -218,11 +265,15 @@ export const toVercelAgents = (
           span.setStatus({ code: SpanStatusCode.OK });
           return { response, usage: total };
         } catch (error) {
-          const exception = error instanceof Error ? error : new Error(String(error));
-          span.recordException(exception);
-          span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+          if (inFlight) {
+            const { node, runId: nodeRunId, startedAt, spent } = inFlight;
+            trackNodeFailure(node, def.key, nodeRunId, context, Date.now() - startedAt, spent);
+          }
+          markSpanFailed(span, error);
           if (context) {
-            getClient().track('$ld:ai:graph:invocation_failure', context, makeGraphTrackData(def.key, runId), 1);
+            const trackData = makeGraphTrackData(def.key, runId);
+            getClient().track('$ld:ai:graph:duration:total', context, trackData, Date.now() - startedAt);
+            getClient().track('$ld:ai:graph:invocation_failure', context, trackData, 1);
           }
           throw error;
         } finally {

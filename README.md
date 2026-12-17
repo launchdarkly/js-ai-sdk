@@ -26,7 +26,7 @@ That call is the whole integration. Everything it does is configured in LaunchDa
 - Run agents and multi-step graphs, where each step can use a different provider
 - Score output quality with judges, including scoring that stays off the request path
 - See cost, latency, token usage, errors, and full conversations with no instrumentation code
-- Keep the providers and frameworks you already run: OpenAI, Anthropic, LangChain, Vercel AI SDK, LiteLLM, or your own handler
+- Keep the providers and frameworks you already run: OpenAI, Anthropic, Amazon Bedrock, LangChain, Vercel AI SDK, LiteLLM, or your own handler
 
 - [What you get](#what-you-get)
 - [How It Works](#how-it-works)
@@ -88,6 +88,8 @@ Tier 0 — Core Client           (@launchdarkly/ai-server)
 | `[@launchdarkly/ai-openai-agents](packages/openai-agents/README.md)`           | OpenAI    | `agent`    | OpenAI Agents SDK — fully managed agentic loop        |
 | `[@launchdarkly/ai-claude-messages](packages/claude-messages/README.md)`       | Anthropic | `messages` | Anthropic Messages API with manual tool-use loop      |
 | `[@launchdarkly/ai-claude-agents](packages/claude-agents/README.md)`           | Anthropic | `agent`    | Claude Agent SDK — agentic loop with MCP tool support |
+| `[@launchdarkly/ai-bedrock-messages](packages/bedrock-messages/README.md)`     | Bedrock   | `messages` | Bedrock Converse API with manual tool-use loop        |
+| `[@launchdarkly/ai-bedrock-agents](packages/bedrock-agents/README.md)`         | Bedrock   | `agent`    | Strands Agents SDK on Amazon Bedrock                  |
 | `[@launchdarkly/ai-langchain-messages](packages/langchain-messages/README.md)` | `*` (any) | `messages` | Any `BaseChatModel` via LangChain `bindTools` loop    |
 | `[@launchdarkly/ai-langchain-agents](packages/langchain-agents/README.md)`     | `*` (any) | `agent`    | LangGraph `createReactAgent` — managed ReAct loop     |
 | `[@launchdarkly/ai-vercel-messages](packages/vercel-messages/README.md)`       | `*` (any) | `messages` | AI SDK 7 `generateText` / `streamText` / `experimental_evaluate` via AI Gateway |
@@ -98,17 +100,14 @@ Tier 0 — Core Client           (@launchdarkly/ai-server)
 
 ### Versioning
 
-Each package has its own version, and release-please releases a package when its own code changes. Its `node-workspace` plugin also releases every package that depends on a package being released and updates its range on it. So the packages are not all at the same version. They all share major version 1: each handler package and `@launchdarkly/ai-node` depend on `@launchdarkly/ai-server` within that major (`^1.1.0` today), and a breaking change is a new major for the package it changes. Names exported from `@launchdarkly/ai-server/experimental` are the exception: they may change in a minor release.
+Packages are versioned independently, so their version numbers can differ. Each package depends on `@launchdarkly/ai-server` within the same major (`^1.x`), and a breaking change in any package is a new major for all of them. Names exported from `@launchdarkly/ai-server/experimental` are the exception: they may change in a minor release.
 
 
 <!-- experimental-features:start (generated; do not edit by hand) -->
 ## Experimental features
 
-These features are experimental. Their names and behavior may change in a minor release, and every change is listed under **Experimental** in the changelog.
+No feature is experimental now. The `@launchdarkly/ai-server/experimental` subpath holds only the deprecated `shadowConfig()` and `runShadow()` wrappers, which delegate to the core shadow request support in `config()` and stay until the next major release. A feature added to that subpath later may change in a minor release, and the changelog lists its changes under **Experimental** once the feature has a row in `changelog-sections`.
 
-| Feature | What it does | Import from | Changelog scope |
-| --- | --- | --- | --- |
-| [Shadow requests](packages/client/README.md#shadow-requests-experimental) | Run another AI Config variation in the background on the same input and report it as its own metrics, without changing the response. | `@launchdarkly/ai-server/experimental` | `shadow-requests` |
 <!-- experimental-features:end -->
 
 ## Module format support
@@ -129,13 +128,15 @@ Optional dependencies stay behind a runtime `import()` in both formats. This cov
 
 ### 1. Install
 
-**Node.js** — single install, no peer dependency wiring:
+**Node.js** — single install:
 
 ```bash
 npm install @launchdarkly/ai-node @launchdarkly/ai-openai-messages dotenv
 ```
 
 `@launchdarkly/ai-node` is a thin barrel that re-exports all of `@launchdarkly/ai-server` and carries `@launchdarkly/node-server-sdk` as a hard dependency. `initClient()` auto-discovers it at runtime — no extra setup required.
+
+`@opentelemetry/api` is a required peer dependency of every package that emits spans. npm 7+ and pnpm 8+ install it for you; with Yarn or older package managers, add it yourself (`yarn add @opentelemetry/api`). See [Optional peer dependencies](#optional-peer-dependencies) for why it is a peer.
 
 **Edge / custom runtime** (Vercel, Cloudflare, etc.) — use the core package and pass your own client:
 
@@ -204,6 +205,8 @@ console.log(result.response);
 | `openaiAgents`      | `@launchdarkly/ai-openai-agents`      | `@openai/agents`                 | OpenAI Agents SDK            |
 | `claudeMessages`    | `@launchdarkly/ai-claude-messages`    | `@anthropic-ai/sdk`              | Anthropic Messages API       |
 | `claudeAgents`      | `@launchdarkly/ai-claude-agents`      | `@anthropic-ai/claude-agent-sdk` | Claude Agent SDK (MCP)       |
+| `bedrockMessages`   | `@launchdarkly/ai-bedrock-messages`   | `@aws-sdk/client-bedrock-runtime` | Bedrock Converse API        |
+| `bedrockAgents`     | `@launchdarkly/ai-bedrock-agents`     | `@strands-agents/sdk`            | Strands Agents SDK          |
 | `langchainMessages` | `@launchdarkly/ai-langchain-messages` | `@langchain/core`                | LangChain `bindTools` loop   |
 | `langchainAgents`   | `@launchdarkly/ai-langchain-agents`   | `@langchain/langgraph`           | LangGraph `createReactAgent` |
 | `vercelMessages`    | `@launchdarkly/ai-vercel-messages`    | `ai`                             | `generateText` / `streamText` / `experimental_evaluate` |
@@ -287,7 +290,7 @@ await shutdown();
 
 Orchestrates a multi-agent workflow defined in a LaunchDarkly agent graph flag (a root agent plus directed edges). The SDK uses a **model-driven router**: it starts at the root node, presents outgoing edges as handoff choices to the model, and follows whichever edge the model selects — threading both the original user request and the previous node's response into each subsequent node. The loop terminates when the model produces a final answer (no edge selected), a leaf node is reached, a cycle is detected, or the step cap is hit.
 
-Because each node runs through the same path as `config()`, every node emits its own telemetry and judges, tagged with the graph key. Graph-level `$ld:ai:graph:`* events wrap the full run.
+Because each node runs through the same path as `config()`, every node emits its own telemetry and judges, tagged with the graph key. Graph-level `$ld:ai:graph:`* events wrap the full run. Each node entry is its own run with its own run id, which its `$ld:ai:generation:*`, `$ld:ai:duration:total`, `$ld:ai:tokens:*` and `$ld:ai:tool_call` events carry, so a node reached twice counts as two runs. Only the `$ld:ai:graph:*` events and the `launchdarkly.graph` span carry the graph run's id. The native graph adapters (`toLangGraph`, `toOpenAIAgents`, `toLiteLLMAgents`, `toClaudeAgents`, `toVercelAgents`) work the same way. A failed or cancelled run sends `$ld:ai:graph:duration:total` and `$ld:ai:graph:invocation_failure` once.
 
 
 | Argument               | Type                                    | Required | Description                                                  |
@@ -416,6 +419,8 @@ const result = await toLangGraph(
   }
 ).invoke('I was double charged');
 ```
+
+Without a `modelFactory`, each node gets the model that `createLangChainAgentsHandler()` would build for its config, picked by `provider.name` with the same parameter mapping: `ChatAnthropic` for `anthropic`, `ChatBedrockConverse` for `bedrock`, `ChatGoogleGenerativeAI` for `gemini`, and `ChatOpenAI` for any other name, including an empty one.
 
 ##### `toClaudeAgents` — Claude Agent SDK
 
@@ -573,11 +578,13 @@ const result2 = await config({
 
 Every handler wraps its provider call in an OpenTelemetry span following [Gen AI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/). The core client also emits LaunchDarkly AI telemetry events (duration, token counts, generation success/failure) automatically on every `config().invoke()` call. No extra instrumentation code is required.
 
-When running inside `graph()`, every node's events carry the graph key, tool invocations emit `$ld:ai:tool_call`, and the graph run itself emits graph-level events (`$ld:ai:graph:invocation_success`/`invocation_failure`, `duration:total`, `total_tokens`, `path`, `handoff_success`/`handoff_failure`, `redirect`).
+When running inside `graph()`, every node's events carry the graph key, tool invocations emit `$ld:ai:tool_call`, and the graph run itself emits graph-level events (`$ld:ai:graph:invocation_success`/`invocation_failure` (a cancelled run, or a stream you stop reading before `done`, is a failure), `duration:total`, `total_tokens`, `path`, `handoff_success`/`handoff_failure`, `redirect`).
 
 ### Optional peer dependencies
 
 The OpenTelemetry SDK packages are **optional peer dependencies** of `@launchdarkly/ai-server`, detected at runtime via dynamic import. Install `@launchdarkly/ai-otel` to get all of them in one step. `@launchdarkly/node-server-sdk` is an optional peer dependency of `@launchdarkly/ai-server` but a **hard dependency** of `@launchdarkly/ai-node`.
+
+**`@opentelemetry/api`** is a **required** peer dependency of `@launchdarkly/ai-server` and every handler package, so the application's copy is the only one. A copy of the API uses the process's OTel globals only when they were registered by the same minor version or newer, so a second copy can silently drop every span this SDK emits. npm 7+ and pnpm 8+ install it automatically; with Yarn or older package managers, add it to your application. If another library has registered the globals through a copy this SDK cannot use, `initClient()` logs a `console.warn` naming that version; run `npm ls @opentelemetry/api` to find it.
 
 **`@launchdarkly/node-server-sdk`:**
 - **Via `@launchdarkly/ai-node`:** Always present — `initClient(options?)` auto-discovers it with no extra configuration.
@@ -690,6 +697,8 @@ js-ai-sdk/
 │   ├── ai-node/         # @launchdarkly/ai-node         — Node.js convenience wrapper (bundles node-server-sdk)
 │   ├── claude-agents/   # @launchdarkly/ai-claude-agents
 │   ├── claude-messages/ # @launchdarkly/ai-claude-messages
+│   ├── bedrock-agents/   # @launchdarkly/ai-bedrock-agents
+│   ├── bedrock-messages/ # @launchdarkly/ai-bedrock-messages
 │   ├── openai-agents/   # @launchdarkly/ai-openai-agents
 │   ├── openai-messages/ # @launchdarkly/ai-openai-messages
 │   ├── langchain-agents/   # @launchdarkly/ai-langchain-agents
