@@ -14,6 +14,7 @@
  * result rather than thrown.
  */
 
+import type { Span } from '@opentelemetry/api';
 import {
   assertStrictJson,
   DEFAULT_BASE_URI,
@@ -66,7 +67,7 @@ import {
   variationJudgeKeys,
   variationToolVersions,
 } from './evaluations-runner.js';
-import { CRITERION_EVENT_NAME, criterionPayload, resolveJudges, scoreRows } from './evaluations-scoring.js';
+import { CRITERION_EVENT_NAME, criterionPayload, resolveJudges, rowScorer } from './evaluations-scoring.js';
 import { endSpan, SPAN_FLUSH_BOUND } from './evaluations-spans.js';
 import {
   type EvalTool,
@@ -759,43 +760,45 @@ export class EvaluationsModule {
       }
     }
 
-    // ---- Generation phase. ----
+    // ---- Rows: each one is generated, emitted, judged and emitted as it finishes. ----
     const config = buildHandlerConfig(generation, runTools);
     const ids = { projectKey: this.projectKey, evaluation, run, dataset: datasetRef };
     const sink = new EventSink(client, this.flushBound, this.logEvents ? info : undefined);
     const context = eventContext(ids);
-    let results: RowResult[] = [];
-    try {
-      results = await generateRows(rows, handler, config, toolHandlerMap(runTools), concurrency, run.id);
-      for (const result of results) await sink.track(GENERATION_EVENT_NAME, context, generationPayload(ids, result));
-
-      // ---- Evaluation phase: after every row has generated, so phases never overlap. ----
-      if (runCriteria.length) {
-        await sink.flush();
-        const scored = await scoreRows(results, runCriteria, judges, concurrency, run.id);
-        for (const result of scored) {
+    const scoreRow = runCriteria.length ? rowScorer(runCriteria, judges, concurrency, run.id) : undefined;
+    const openSpans = new Set<Span>();
+    let finishedRows = 0;
+    const finishRow = async (result: RowResult): Promise<void> => {
+      if (result.span) openSpans.add(result.span);
+      await sink.track(GENERATION_EVENT_NAME, context, generationPayload(ids, result));
+      if (scoreRow) {
+        for (const scored of await scoreRow(result)) {
           // One event that fails to build or track must not cost the others.
           // It does cost its row, which LaunchDarkly cannot account for.
           try {
-            await sink.track(CRITERION_EVENT_NAME, context, criterionPayload(ids, result));
+            await sink.track(CRITERION_EVENT_NAME, context, criterionPayload(ids, scored));
           } catch (err) {
             warn(
-              `Failed to emit the criterion event for row ${result.rowIndex}, criterion ` +
-                `'${result.criterion instanceof Judge ? result.criterion.key : result.criterion.name}': ${errorMessage(err)}`,
+              `Failed to emit the criterion event for row ${scored.rowIndex}, criterion ` +
+                `'${scored.criterion instanceof Judge ? scored.criterion.key : scored.criterion.name}': ${errorMessage(err)}`,
             );
           }
         }
       }
+      if (result.span) {
+        endSpan(result.span);
+        openSpans.delete(result.span);
+      }
+      if (++finishedRows % SPAN_FLUSH_BOUND === 0) await flushTracerProvider();
+    };
+    try {
+      await generateRows(rows, handler, config, toolHandlerMap(runTools), concurrency, run.id, finishRow);
     } finally {
       // Events already queued must reach LaunchDarkly even when a later step fails.
       // Spans follow, on the provider initClient() registered. A span that fails
-      // to end must not skip the event flush. The roots end in bounded batches,
-      // each on a drained queue, so a large run cannot overflow the span processor.
+      // to end must not skip the event flush.
       try {
-        for (const [i, result] of results.entries()) {
-          if (i % SPAN_FLUSH_BOUND === 0) await flushTracerProvider();
-          if (result.span) endSpan(result.span);
-        }
+        for (const span of openSpans) endSpan(span);
       } finally {
         try {
           await sink.flush();

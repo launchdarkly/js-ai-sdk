@@ -743,6 +743,23 @@ export async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (
   return results;
 }
 
+/** A function that runs each call it is given once fewer than `limit` calls are in flight. */
+export function limiter(limit: number): <R>(fn: () => Promise<R>) => Promise<R> {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return async (fn) => {
+    if (active >= limit) await new Promise<void>((resolve) => waiting.push(resolve));
+    else active++;
+    try {
+      return await fn();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
 /**
  * Generate every row once with `handler`. A handler error becomes an `ERROR`
  * row instead of failing the run, and a handler is never retried: a retry
@@ -752,15 +769,16 @@ export async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (
  * runs, and the handler runs under it with the row bound. The caller ends each
  * row's `span` after the row's criteria.
  */
-export function generateRows(
+export async function generateRows(
   rows: readonly DatasetRow[],
   handler: ProviderHandler,
   config: AiConfigRep,
   tools: Record<string, ToolHandlerFn | NativeTool>,
   concurrency: number,
   evaluationRunId?: string,
+  onRow?: (result: RowResult) => Promise<void>,
 ): Promise<RowResult[]> {
-  return mapBounded(rows, concurrency, async (row) => {
+  const generate = async (row: DatasetRow): Promise<RowResult> => {
     // One recorder per row: rows share the tool map, so a shared recorder
     // would splice their calls together.
     const trajectory = new TrajectoryRecorder();
@@ -819,7 +837,18 @@ export function generateRows(
       }
       return failed;
     }
+  };
+  if (onRow === undefined) return mapBounded(rows, concurrency, generate);
+  const failures: unknown[] = [];
+  const continuations: Promise<void>[] = [];
+  const results = await mapBounded(rows, concurrency, async (row) => {
+    const result = await generate(row);
+    continuations.push(onRow(result).catch((err: unknown) => void failures.push(err)));
+    return result;
   });
+  await Promise.all(continuations);
+  if (failures.length > 0) throw failures[0];
+  return results;
 }
 
 // ---------------------------------------------------------------------------

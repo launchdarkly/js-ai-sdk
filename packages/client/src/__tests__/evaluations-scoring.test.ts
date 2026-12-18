@@ -774,33 +774,34 @@ describe('criterion events', () => {
 // ---------------------------------------------------------------------------
 
 describe('phase sequencing', () => {
-  it('queues every generation event before the first judge call, then flushes at the boundary and at the end', async () => {
+  it('judges and emits a row while another row is still generating, then flushes once at the end', async () => {
     const log: string[] = [];
     client = stubClient(log);
     lifecycle.client = client;
+    let firstCriterionTracked: () => void = () => {};
+    const firstCriterion = new Promise<void>((resolve) => {
+      firstCriterionTracked = resolve;
+    });
+    client.track.mockImplementation((name, context, data, metric) => {
+      log.push(`track ${name}`);
+      client.tracked.push({ name, context, data, metric });
+      if (name === CRITERION) firstCriterionTracked();
+    });
     const handler = stubHandler('OpenAI', 'messages', async (_config, input, _tools, variables) => {
       if (variables && 'response_to_evaluate' in variables) {
         log.push('judge');
         return judgeReply();
       }
-      log.push('generate');
+      if (input === 'question 1') await firstCriterion;
+      log.push(`generate ${input}`);
       return { output: `out:${input}` };
     });
     const api = routeHostedRun(new FakeApi(log), [datasetRow(0), datasetRow(1)]);
     await makeModule(api).run(run({ handler }));
     const events = log.filter((entry) => !entry.startsWith('GET') && !entry.startsWith('POST'));
-    expect(events).toEqual([
-      'generate',
-      'generate',
-      `track ${GENERATION}`,
-      `track ${GENERATION}`,
-      'flush',
-      'judge',
-      'judge',
-      `track ${CRITERION}`,
-      `track ${CRITERION}`,
-      'flush',
-    ]);
+    expect(events.indexOf(`track ${CRITERION}`)).toBeLessThan(events.indexOf('generate question 1'));
+    expect(events.filter((entry) => entry === 'flush')).toHaveLength(1);
+    expect(events.at(-1)).toBe('flush');
     expect(log.at(-1)).toBe(`GET ${SUMMARY_PATH}`);
   });
 
@@ -845,15 +846,15 @@ describe('phase sequencing', () => {
     await makeModule(api).run(run({ criteria: [new Scorer('bad', () => 1), new Scorer('good', () => 1)] }));
     expect(criterionEvents().map((e) => e.data.criterionType)).toEqual(['good']);
     expect(client.tracked.some((e) => e.name === GENERATION)).toBe(true);
-    expect(client.flush).toHaveBeenCalledTimes(2);
+    expect(client.flush).toHaveBeenCalledTimes(1);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("criterion 'bad': track exploded"));
     expect(api.sequence).toContain(`GET ${SUMMARY_PATH}`);
   });
 
-  it('still makes the final flush when the evaluation phase fails', async () => {
+  it('still makes the final flush when a flush at the bound fails', async () => {
     client.flush.mockRejectedValueOnce(new Error('boundary flush failed')).mockResolvedValue(undefined);
     const api = routeHostedRun(new FakeApi());
-    await expect(makeModule(api).run(run())).rejects.toThrow(/boundary flush failed/);
+    await expect(makeModule(api, { flushBound: 1 }).run(run())).rejects.toThrow(/boundary flush failed/);
     expect(client.flush).toHaveBeenCalledTimes(2);
     expect(client.tracked.some((e) => e.name === GENERATION)).toBe(true);
   });
