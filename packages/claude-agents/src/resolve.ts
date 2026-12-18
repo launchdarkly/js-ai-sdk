@@ -722,7 +722,7 @@ function withTrackingHooks(
     let metKey = '';
     // Stops when the run ends, a tool call starts, or a later check takes over.
     while (runs.get(sessionId) === entry && entry.toolSpans.size === 0 && entry.maxTurnsCheck === check) {
-      const turns = await readTurns(entry.transcriptPath, entry.transcriptOffset);
+      const turns = await readOwnTurns(entry.transcriptPath, entry.transcriptOffset);
       const toolIds = (turns.at(-1)?.content ?? [])
         .map((block) => block as { type?: unknown; id?: unknown })
         .filter((block) => block.type === 'tool_use' && typeof block.id === 'string')
@@ -1160,6 +1160,19 @@ async function readAroundCut(
     after: rest.map((turn) => ({ turn, own: linked && linksTo(turn.parentUuid, own, next) })),
     linked,
   };
+}
+
+/**
+ * The turns after `offset` that belong to the run that began there. The read has no end, so it also
+ * holds an earlier run's late responses, written after this run's prompt: a response whose chain of
+ * links does not reach this run's entries is that run's. Responses with no link are kept.
+ */
+async function readOwnTurns(path: string, offset: number): Promise<Turn[]> {
+  const turns = await readTurns(path, offset);
+  if (!turns.some((turn) => turn.parentUuid !== undefined)) return turns;
+  const own = await readEntryLinks(path, offset);
+  const all = await readEntryLinks(path, 0);
+  return turns.filter((turn) => turn.parentUuid === undefined || linksTo(turn.parentUuid, own, all));
 }
 
 /**
