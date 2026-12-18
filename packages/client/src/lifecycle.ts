@@ -379,6 +379,13 @@ interface Singleton {
    * the in-flight attempt installs a passed client rather than building one.
    */
   passedClientAttempt?: Promise<LDClientInterface> | null;
+  /** Counts every install and removal of `client`, so a run can tell that its client was replaced. */
+  clientEpoch?: number;
+}
+
+function setClient(singleton: Singleton, client: LDClientInterface | null): void {
+  singleton.client = client;
+  singleton.clientEpoch = (singleton.clientEpoch ?? 0) + 1;
 }
 
 function getSingleton(): Singleton {
@@ -617,7 +624,7 @@ function startInit(singleton: Singleton, options?: InitBaseClientOptions): Promi
       }
       throw new Error(ABANDONED);
     }
-    singleton.client = client;
+    setClient(singleton, client);
     return client;
   });
   singleton.initPromise = attempt;
@@ -651,7 +658,7 @@ function startPassedClient(
       // Only `shutdown()` replaces this attempt: every other call joins it.
       throw new Error(ABANDONED);
     }
-    singleton.client = client;
+    setClient(singleton, client);
     return client;
   });
   singleton.initPromise = attempt;
@@ -684,7 +691,7 @@ export async function shutdown(): Promise<void> {
   // Null the singleton before teardown so that any failure mid-flight still
   // leaves the process in a state where a second shutdown() call is a no-op.
   const client = singleton.client;
-  singleton.client = null;
+  setClient(singleton, null);
   if (client) {
     resetAiSdkInfo();
     resetSdkUsage();
@@ -787,6 +794,19 @@ export const extractVariation = async (
   const { shadowConfiguration, ...variation } = value as Record<string, unknown>;
   return { ...parseVariation(key, variation), shadowConfiguration, reason };
 };
+
+/**
+ * @internal Marks the client as it is now. The getter it returns gives the live client only until
+ * a client is installed or removed, and `undefined` from then on, so a run that outlives
+ * `shutdown()` can drop its events instead of sending them to a client started after it began.
+ */
+export function liveClientScope(): () => LDClientInterface | undefined {
+  const epoch = getSingleton().clientEpoch;
+  return () => {
+    const singleton = getSingleton();
+    return singleton.clientEpoch === epoch ? (singleton.client ?? undefined) : undefined;
+  };
+}
 
 /** @internal The live client, or `undefined` when none is set. Never starts one. */
 export function existingClient(): LDClientInterface | undefined {
