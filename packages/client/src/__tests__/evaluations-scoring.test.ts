@@ -860,11 +860,17 @@ describe('phase sequencing', () => {
   });
 
   it('fails the run when the flush at the bound fails on a criterion event', async () => {
+    const flushes: string[] = [];
     client.flush.mockImplementation(async () => {
-      if (client.tracked.some((e) => e.name === CRITERION)) throw new Error('criterion flush failed');
+      if (client.tracked.some((e) => e.name === CRITERION) && !flushes.includes('failed')) {
+        flushes.push('failed');
+        throw new Error('criterion flush failed');
+      }
+      flushes.push('ok');
     });
     const api = routeHostedRun(new FakeApi());
     await expect(makeModule(api, { flushBound: 2 }).run(run())).rejects.toThrow(/criterion flush failed/);
+    expect(flushes.slice(flushes.indexOf('failed') + 1)).not.toEqual([]);
   });
 
   it('never queues more than the flush bound while rows finish together', async () => {
