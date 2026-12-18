@@ -111,6 +111,26 @@ console.log(result.response);
 
 Without a `modelFactory`, each node's model is built from that node's own config, exactly as `createLangChainAgentsHandler()` builds one for a single-agent call. The model class follows the node's `provider.name`: `ChatAnthropic` for `anthropic`, `ChatBedrockConverse` for `bedrock` (with `model.region` prefixed onto the model id), `ChatGoogleGenerativeAI` for `gemini`, and `ChatOpenAI` for any other name, including an empty one. A graph can mix providers across nodes. Install the optional package a node needs, such as `@langchain/anthropic`, `@langchain/aws`, or `@langchain/google-genai`; a missing one fails the run with an error that names it.
 
+### Code-defined prompts — `resolveLangChainPrompt()`
+
+Keep your system prompt in code, link it to an AI Config variation with `ldcli sync prompts link`, and pass it through `resolveLangChainPrompt`. A compiled agent's prompt cannot change after `createAgent`, so it returns the pieces you build the agent with, plus callbacks to pass in each run.
+
+```ts
+import { createAgent } from 'langchain';
+import { resolveLangChainPrompt } from '@launchdarkly/ai-langchain-agents';
+
+const resolved = await resolveLangChainPrompt(SUPPORT_PROMPT, { key: 'support', context, linkedVariation: 'code', model });
+const agent = createAgent({ model: resolved.model ?? model, systemPrompt: resolved.prompt, tools });
+const result = await agent.invoke({ messages: [new HumanMessage(question)] }, { callbacks: resolved.callbacks });
+```
+
+- **The linked variation served, owned by code** (`_ldMeta.managedInCode` `true` or absent): your prompt and model, unchanged.
+- **The linked variation served, owned by LaunchDarkly** (`_ldMeta.managedInCode: false`): LaunchDarkly's content and a model built from it, exactly as for another variation below, tracked under the linked variation.
+- **Another variation served:** that variation's prompt, rendered, and a chat model built from its provider, model name and parameters, as the handler builds one (OpenAI, Anthropic, Bedrock or Gemini). Its tools are not applied: you bind your own.
+- **Off, missing or unreachable, or another provider:** your own values, with no callbacks. The condition is logged once.
+
+Each root run the callbacks see is tracked as `config().invoke()` tracks one, with the variation's judges and shadows in the background once it succeeds. A root run is a chain or agent, or a chat model you call directly with the callbacks (`model.invoke(messages, { callbacks })`). A run that throws is tracked as a failure, with the token events for the model calls it completed before it failed. The root run's end or error ends the run exactly, so `runTimeoutSeconds` is accepted and ignored: a model call that runs longer is never ended early.
+
 ## How It Works
 
 - Uses the system prompt and conversation history defined in your LaunchDarkly flag config.

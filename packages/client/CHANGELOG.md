@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.3.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-server-1.2.0...@launchdarkly/ai-server-1.3.0) (2026-12-17)
+
+
+### Features
+
+* add Bedrock messages and Strands agents handlers ([#269](https://github.com/launchdarkly/js-ai-sdk/issues/269)) ([5156f52](https://github.com/launchdarkly/js-ai-sdk/commit/5156f5286f087055c88f3d4fa83960e117f2dca3))
+* add launchdarkly.environment.id to every root span, shadows included ([#266](https://github.com/launchdarkly/js-ai-sdk/issues/266)) ([17c924d](https://github.com/launchdarkly/js-ai-sdk/commit/17c924d68000b4f8a7fbd3bade7f15854bc7ac71))
+* **client:** report cancelled calls and the tokens a failed call spent ([#280](https://github.com/launchdarkly/js-ai-sdk/issues/280)) ([18c1689](https://github.com/launchdarkly/js-ai-sdk/commit/18c1689011eb2d8ab7dfd1e811a039843070a665))
+* **evaluations:** support github sourced evaluation runs ([#268](https://github.com/launchdarkly/js-ai-sdk/issues/268)) ([1e294b7](https://github.com/launchdarkly/js-ai-sdk/commit/1e294b7eb79f8d6a1f41cd267d55d733d6513697))
+* **langchain:** route Gemini configs to ChatGoogleGenerativeAI ([#257](https://github.com/launchdarkly/js-ai-sdk/issues/257)) ([e0d2eb4](https://github.com/launchdarkly/js-ai-sdk/commit/e0d2eb4fc0993a78ca78514411f49cc4d20506aa))
+* report cache tokens in offline eval generation event usage ([#282](https://github.com/launchdarkly/js-ai-sdk/issues/282)) ([a43f4f4](https://github.com/launchdarkly/js-ai-sdk/commit/a43f4f44d9a6754ae84e34c7f776d9dec3705d05))
+* **shadow-requests:** run shadow requests from config() ([#275](https://github.com/launchdarkly/js-ai-sdk/issues/275)) ([99b3032](https://github.com/launchdarkly/js-ai-sdk/commit/99b3032b830fcfdd2368289dc2b01bbb5c486c76))
+
+
+### Bug Fixes
+
+* **client:** skip null tool span payloads and fall back on unencodable values ([#255](https://github.com/launchdarkly/js-ai-sdk/issues/255)) ([5d0e1cf](https://github.com/launchdarkly/js-ai-sdk/commit/5d0e1cfcec346589fb08d3e54cc25e9274adf603))
+* mark failed tool spans with error.type tool_error ([#256](https://github.com/launchdarkly/js-ai-sdk/issues/256)) ([8a0b5da](https://github.com/launchdarkly/js-ai-sdk/commit/8a0b5da69c74a10138047bbbf4eddbaf74bb5586))
+* warn when the OTel globals are unreadable and make @opentelemetry/api a peer dependency ([#260](https://github.com/launchdarkly/js-ai-sdk/issues/260)) ([4b472e3](https://github.com/launchdarkly/js-ai-sdk/commit/4b472e36a134a500c81d32d0226521693fd677f6))
+* with Yarn or npm 6, add @opentelemetry/api to your application, because it is a required peer dependency ([#260](https://github.com/launchdarkly/js-ai-sdk/issues/260)) ([4b472e3](https://github.com/launchdarkly/js-ai-sdk/commit/4b472e36a134a500c81d32d0226521693fd677f6))
+
 ## [1.2.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-server-1.1.0...@launchdarkly/ai-server-1.2.0) (2026-12-02)
 
 

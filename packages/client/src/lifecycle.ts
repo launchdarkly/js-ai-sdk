@@ -379,6 +379,13 @@ interface Singleton {
    * the in-flight attempt installs a passed client rather than building one.
    */
   passedClientAttempt?: Promise<LDClientInterface> | null;
+  /** Counts every install and removal of `client`, so a run can tell that its client was replaced. */
+  clientEpoch?: number;
+}
+
+function setClient(singleton: Singleton, client: LDClientInterface | null): void {
+  singleton.client = client;
+  singleton.clientEpoch = (singleton.clientEpoch ?? 0) + 1;
 }
 
 function getSingleton(): Singleton {
@@ -617,7 +624,7 @@ function startInit(singleton: Singleton, options?: InitBaseClientOptions): Promi
       }
       throw new Error(ABANDONED);
     }
-    singleton.client = client;
+    setClient(singleton, client);
     return client;
   });
   singleton.initPromise = attempt;
@@ -651,7 +658,7 @@ function startPassedClient(
       // Only `shutdown()` replaces this attempt: every other call joins it.
       throw new Error(ABANDONED);
     }
-    singleton.client = client;
+    setClient(singleton, client);
     return client;
   });
   singleton.initPromise = attempt;
@@ -675,7 +682,8 @@ export async function shutdown(): Promise<void> {
   // and an init can be in flight without one, so shutdown() always leaves the
   // next initClient() starting from scratch. Dropping the init promise abandons
   // that attempt: it closes its own client when it finishes (see `startInit`).
-  runShutdownHooks();
+  // Run synchronously, before any await; what a hook still has to send is awaited below.
+  const hooksDone = runShutdownHooks();
   singleton.initPromise = null;
   // With or without a client: `configure` does not need one, so its defaults and the invocation
   // lock are reset here, before any await, on the same path as the rest of the singleton state.
@@ -683,11 +691,14 @@ export async function shutdown(): Promise<void> {
   // Null the singleton before teardown so that any failure mid-flight still
   // leaves the process in a state where a second shutdown() call is a no-op.
   const client = singleton.client;
-  singleton.client = null;
+  setClient(singleton, null);
   if (client) {
     resetAiSdkInfo();
     resetSdkUsage();
   }
+  // A hook's pending work, such as code-defined runs ended by shutdown, sends its events and ends
+  // its spans before telemetry shuts down and the client is flushed.
+  await hooksDone;
   // With or without a client: an in-flight init has already built its
   // provider, and the next init would otherwise reuse it with the old options.
   await shutdownTelemetry();
@@ -784,6 +795,19 @@ export const extractVariation = async (
   return { ...parseVariation(key, variation), shadowConfiguration, reason };
 };
 
+/**
+ * @internal Marks the client as it is now. The getter it returns gives the live client only until
+ * a client is installed or removed, and `undefined` from then on, so a run that outlives
+ * `shutdown()` can drop its events instead of sending them to a client started after it began.
+ */
+export function liveClientScope(): () => LDClientInterface | undefined {
+  const epoch = getSingleton().clientEpoch;
+  return () => {
+    const singleton = getSingleton();
+    return singleton.clientEpoch === epoch ? (singleton.client ?? undefined) : undefined;
+  };
+}
+
 /** @internal The live client, or `undefined` when none is set. Never starts one. */
 export function existingClient(): LDClientInterface | undefined {
   return getSingleton().client ?? undefined;
@@ -805,7 +829,11 @@ type DetailClient = LDClientInterface & {
 export async function fetchVariation(
   key: string,
   userContext: LDContext,
-  { withReason = false, existingClientOnly = false }: { withReason?: boolean; existingClientOnly?: boolean } = {},
+  {
+    withReason = false,
+    existingClientOnly = false,
+    defaultValue = { enabled: false },
+  }: { withReason?: boolean; existingClientOnly?: boolean; defaultValue?: unknown } = {},
 ): Promise<{ value: unknown; reason?: unknown }> {
   if (existingClientOnly) {
     if (!existingClient()) throw new Error('No live LaunchDarkly client.');
@@ -824,9 +852,9 @@ export async function fetchVariation(
   }
   const client = getClient() as DetailClient;
   if (withReason && client.variationDetail) {
-    return client.variationDetail(key, userContext, { enabled: false });
+    return client.variationDetail(key, userContext, defaultValue);
   }
-  return { value: await client.variation(key, userContext, { enabled: false }) };
+  return { value: await client.variation(key, userContext, defaultValue) };
 }
 
 /** @internal Parses a raw variation value into its config and meta, and keeps the value. */

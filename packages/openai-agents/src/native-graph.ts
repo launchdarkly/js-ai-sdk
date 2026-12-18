@@ -23,6 +23,7 @@ import {
 } from '@launchdarkly/ai-server';
 import { Agent, handoff, Runner, tool } from '@openai/agents';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
+import { type AnyAgent, CannotRunError, mapVariationOntoAgent } from './agent-mapping.js';
 import { buildMaxTurns, buildModelSettings } from './model-parameters.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
@@ -89,6 +90,70 @@ const toUserContentParts = (content: MessageContent): OpenAIUserContentPart[] =>
   );
 };
 
+const warned = new Set<string>();
+
+/** Logs a warning once per process per `id`. */
+const warnOnce = (id: string, message: string) => {
+  if (warned.has(id)) return;
+  warned.add(id);
+  // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction; logged once
+  console.warn(`[LaunchDarkly] ${message}`);
+};
+
+/**
+ * A node's agent built from the code's agent for that node: its own content when the node's linked
+ * variation is served, the served variation mapped onto a copy otherwise. Either way the handoffs
+ * are the graph's edges, which replace the code agent's own.
+ */
+function codeNodeAgent(
+  code: AnyAgent,
+  node: GraphNode,
+  linkedVariation: string,
+  variables: Record<string, unknown>,
+  toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
+  handoffs: ReturnType<typeof handoff>[],
+): AnyAgent {
+  if (code.handoffs.some((h) => !(h instanceof Agent))) {
+    warnOnce(
+      `graph-handoffs\0${node.key}`,
+      `The code agent for node "${node.key}" has custom Handoff objects. The graph's edges replace them.`,
+    );
+  }
+  let changes = {};
+  // Only an explicit `managedInCode: false` makes the linked variation LaunchDarkly's; it then runs as any other.
+  const detached =
+    node.meta.variationKey === linkedVariation && (node.meta as { managedInCode?: unknown }).managedInCode === false;
+  if (detached) {
+    const id = `graph-detached\0${node.key}\0${linkedVariation}\0${node.meta.version ?? ''}`;
+    if (!warned.has(id)) {
+      warned.add(id);
+      // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction; logged once
+      console.info(
+        `[LaunchDarkly] Node "${node.key}" variation "${linkedVariation}" is owned by LaunchDarkly. Its content runs on the code agent.`,
+      );
+    }
+  }
+  if (node.meta.variationKey !== linkedVariation || detached) {
+    const functionTools = Object.fromEntries(
+      Object.entries(toolHandlers).filter(([name, fn]) => isFunctionTool(name, fn)),
+    ) as Record<string, ToolHandlerFn>;
+    try {
+      changes = mapVariationOntoAgent(code, node.config, {
+        instructions: buildInstructions(node, variables),
+        toolHandlers: functionTools,
+        warnOnce: (id, message) => warnOnce(`${node.key}\0${id}`, message),
+      });
+    } catch (err) {
+      if (!(err instanceof CannotRunError)) throw err;
+      warnOnce(
+        `graph-cannot-run\0${node.key}\0${node.meta.variationKey}`,
+        `Node "${node.key}" runs its code agent: variation "${node.meta.variationKey}" cannot run on it (${err.message}).`,
+      );
+    }
+  }
+  return code.clone({ ...changes, handoffs });
+}
+
 // ─── toOpenAIAgents ───────────────────────────────────────────────────────────
 
 type LiveUsage = { inputTokens?: number; outputTokens?: number };
@@ -148,11 +213,27 @@ export const toOpenAIAgents = (
     toolHandlers?: Record<string, ToolHandlerFn | NativeTool>;
     /** LaunchDarkly context used for tracking events. Required for LD telemetry. */
     context?: LDContext;
+    /**
+     * Code-defined agents, by node key. A node with one runs a copy of it: the code's own content
+     * when its linked variation is served, the served variation mapped onto it otherwise. Its code
+     * tools keep their functions. Its handoffs are the graph's edges. A node without one is built
+     * from its config.
+     */
+    // biome-ignore lint/suspicious/noExplicitAny: an Agent of any context and output type
+    agents?: Record<string, Agent<any, any>>;
+    /** The linked variation of each node in `agents`, by node key. Required for each of them. */
+    linkedVariations?: Record<string, string>;
   },
 ): {
   invoke: (input?: string, variables?: Record<string, unknown>, history?: Message[]) => Promise<ProviderGraphResponse>;
 } => {
   reportUsage('openai-agents.toOpenAIAgents', LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
+  for (const nodeKey of Object.keys(opts?.agents ?? {})) {
+    const linked = opts?.linkedVariations?.[nodeKey];
+    if (typeof linked !== 'string' || linked === '') {
+      throw new TypeError(`linkedVariations must name the linked variation of node "${nodeKey}"`);
+    }
+  }
   const invoke = async (
     input = '',
     variables: Record<string, unknown> = {},
@@ -201,6 +282,9 @@ export const toOpenAIAgents = (
         const path: string[] = [];
         // Map from sanitized agent name → original node key (for hook callbacks)
         const agentNameToKey = new Map<string, string>();
+        // A code agent keeps its own name, so it is found by identity.
+        const agentToKey = new Map<object, string>();
+        const nodeKeyOf = (agent: { name: string }) => agentToKey.get(agent) ?? agentNameToKey.get(agent.name);
         // Built Agent instances, keyed by node key
         const agentCtx: Record<string, Agent> = {};
 
@@ -222,15 +306,26 @@ export const toOpenAIAgents = (
           const agentName = sanitizeName(node.key);
           agentNameToKey.set(agentName, node.key);
 
+          const codeAgent = opts?.agents?.[node.key];
           const modelSettings = buildModelSettings(node.config.model.parameters);
-          const agent = new Agent({
-            name: agentName,
-            model: node.config.model.name,
-            ...(modelSettings ? { modelSettings } : {}),
-            ...(instructions ? { instructions } : {}),
-            ...(tools.length > 0 ? { tools } : {}),
-            ...(childHandoffs.length > 0 ? { handoffs: childHandoffs } : {}),
-          });
+          const agent = codeAgent
+            ? codeNodeAgent(
+                codeAgent,
+                node,
+                opts?.linkedVariations?.[node.key] ?? '',
+                variables,
+                toolHandlers,
+                childHandoffs,
+              )
+            : new Agent({
+                name: agentName,
+                model: node.config.model.name,
+                ...(modelSettings ? { modelSettings } : {}),
+                ...(instructions ? { instructions } : {}),
+                ...(tools.length > 0 ? { tools } : {}),
+                ...(childHandoffs.length > 0 ? { handoffs: childHandoffs } : {}),
+              });
+          agentToKey.set(agent, node.key);
 
           agentCtx[node.key] = agent;
           ctx[node.key] = agent;
@@ -265,7 +360,7 @@ export const toOpenAIAgents = (
         };
 
         runner.on('agent_start', (runCtx: unknown, agent: { name: string }) => {
-          const nodeKey = agentNameToKey.get(agent.name);
+          const nodeKey = nodeKeyOf(agent);
           if (!nodeKey) return;
           openEntry(nodeKey, runCtx);
           if (path.includes(nodeKey)) return;
@@ -280,14 +375,14 @@ export const toOpenAIAgents = (
 
         runner.on('agent_end', (runCtx: unknown, agent: { name: string }, _output: string) => {
           liveUsage = usageOf(runCtx) ?? liveUsage;
-          const nodeKey = agentNameToKey.get(agent.name);
+          const nodeKey = nodeKeyOf(agent);
           if (nodeKey) endEntry(nodeKey);
         });
 
         runner.on('agent_handoff', (runCtx: unknown, fromAgent: { name: string }, toAgent: { name: string }) => {
-          const fromKey = agentNameToKey.get(fromAgent.name);
+          const fromKey = nodeKeyOf(fromAgent);
           if (fromKey) endEntry(fromKey);
-          const toKey = agentNameToKey.get(toAgent.name);
+          const toKey = nodeKeyOf(toAgent);
           if (toKey) openEntry(toKey, runCtx);
           if (!ldContext) return;
           if (fromKey) {

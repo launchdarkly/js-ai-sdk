@@ -382,6 +382,7 @@ const ROOT_VALUES = [
   'anyMultimodal',
   'buildJudgeTasks',
   'camelizeModelParameters',
+  // Code-defined error typing for the framework packages.
   'collapseMessagesToInstructions',
   'compose',
   'composeHistory',
@@ -394,6 +395,7 @@ const ROOT_VALUES = [
   'createRunUsage',
   'effectiveCaptureContent',
   'endSpanOnce',
+  'failureErrorType',
   'getClient',
   'globalRegistry',
   'graph',
@@ -422,7 +424,10 @@ const ROOT_VALUES = [
   'registerAiSdkPackage',
   'reportSpentUsage',
   'reportUsage',
+  // Non-reporting code-defined plumbing for the framework packages.
+  'resolveCodeDefinedInternal',
   'resolveGraph',
+  'resolvePrompt',
   'runJudge',
   'runShadow',
   'setConversationIdIfAbsent',

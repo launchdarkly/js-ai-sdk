@@ -55,7 +55,7 @@ const TRACER_NAME = '@launchdarkly/ai-langchain-agents';
  * `openai`, and Bedrock and Gemini are written `aws.bedrock` and `gcp.gemini`, their semconv values. `gen_ai.system` keeps the `langchain` value the handler shipped, so existing
  * dashboards do not break.
  */
-function servingProvider(config: AiConfigRep): string {
+export function servingProvider(config: AiConfigRep): string {
   const provider = (config.provider?.name || 'openai').toLowerCase();
   switch (provider) {
     case 'bedrock':
@@ -89,7 +89,7 @@ function configForModelCall(config: AiConfigRep): AiConfigRep {
  * ran, which matters most in exactly the case this span exists for: a multi-turn run that switches
  * models partway through.
  */
-function startModelSpan(config: AiConfigRep, parentContext: Context): Span {
+export function startModelSpan(config: AiConfigRep, parentContext: Context): Span {
   const span = trace.getTracer(TRACER_NAME).startSpan(`chat ${config.model.name}`, undefined, parentContext);
   span.setAttribute('gen_ai.operation.name', 'chat');
   setModelIdentityAttributes(span, servingProvider(config), config.model.name, 'langchain');
@@ -101,7 +101,7 @@ function finishRootSpan(span: Span, config: AiConfigRep, runUsage: SpanUsage): v
   setUsageSpanAttributes(span, runUsage);
 }
 
-function finishModelSpan(
+export function finishModelSpan(
   span: Span,
   config: AiConfigRep,
   usage: Record<string, unknown>,
@@ -117,7 +117,7 @@ function finishModelSpan(
   span.end();
 }
 
-function startToolSpan(toolName: string, toolCallId: string, parentContext: Context): Span {
+export function startToolSpan(toolName: string, toolCallId: string, parentContext: Context): Span {
   const span = trace.getTracer(TRACER_NAME).startSpan(`execute_tool ${toolName}`, undefined, parentContext);
   span.setAttribute('gen_ai.operation.name', 'execute_tool');
   span.setAttribute('gen_ai.tool.name', toolName);
@@ -139,8 +139,8 @@ function failToolSpan(span: Span, error: unknown, runAborted = false): void {
  * `endedSpans` is passed only from the streaming path, where a `finally` may race this to the same
  * span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
-function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  markSpanFailed(span, error);
+export function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>, type?: string): void {
+  markSpanFailed(span, error, type);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -148,7 +148,7 @@ function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
 // LangChain's LLMResult carries usage either on each generation's message (`usage_metadata`) or,
 // for some providers, in `llmOutput.tokenUsage`. Prefer the former, fall back to the latter.
 // biome-ignore lint/suspicious/noExplicitAny: LangChain LLMResult usage fields are not fully typed
-function extractLLMUsage(output: any): Record<string, unknown> {
+export function extractLLMUsage(output: any): Record<string, unknown> {
   const generations = (output?.generations ?? []).flat?.() ?? [];
   for (const gen of generations) {
     const usageMetadata = gen?.message?.usage_metadata;

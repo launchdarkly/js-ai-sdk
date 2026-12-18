@@ -4,6 +4,7 @@ import { exposedToolKeys, HANDOFF_TOOL_PREFIX, renderTrajectory, TrajectoryRecor
 import type {
   AiConfigRep,
   GraphNode,
+  LDClientInterface,
   LDContext,
   Message,
   ProviderHandler,
@@ -314,6 +315,7 @@ export const executeAndTrack = async ({
   featureFlagEvent = true,
   mapEventKey = (key) => key,
   trackSpentOnFailure = false,
+  clientFor,
 }: {
   configKey: string;
   config: AiConfigRep;
@@ -344,6 +346,12 @@ export const executeAndTrack = async ({
    * `config()` and shadow requests do. Off for judges, whose failures send no token events.
    */
   trackSpentOnFailure?: boolean;
+  /**
+   * Names the client each event goes to, from `liveClientScope()`. Shadow requests pass it so a run
+   * that outlives `shutdown()` drops its events rather than sending them to a later client. The
+   * current client by default.
+   */
+  clientFor?: () => LDClientInterface | undefined;
 }): Promise<{ usage: TokenUsage; response: unknown; trackData: TrackData; trajectory: string }> => {
   const trackData = {
     ...makeRunTrackData({ configKey, config, meta, graphKey }),
@@ -366,7 +374,9 @@ export const executeAndTrack = async ({
     ...(report && { [RUN_REPORT_KEY]: report }),
   };
 
-  const track = (key: string, value: number) => getClient().track(mapEventKey(key), userContext, trackData, value);
+  // A `clientFor` that names no client drops the event: the run's client is gone or was replaced.
+  const track = (key: string, value: number) =>
+    (clientFor ? clientFor() : getClient())?.track(mapEventKey(key), userContext, trackData, value);
   const startTime = Date.now();
   let response: Awaited<ReturnType<ProviderHandler>>;
 
