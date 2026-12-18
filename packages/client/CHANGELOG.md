@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.4.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-server-1.3.0...@launchdarkly/ai-server-1.4.0) (2026-12-18)
+
+
+### Features
+
+* **client:** resolve code-defined prompts and agents against their AI Config ([#277](https://github.com/launchdarkly/js-ai-sdk/issues/277)) ([51759b2](https://github.com/launchdarkly/js-ai-sdk/commit/51759b2872c888b2f8b73693694e2e9cb1fd1222))
+
+
+### Bug Fixes
+
+* **client:** drop a shadow's events once its client is replaced ([#284](https://github.com/launchdarkly/js-ai-sdk/issues/284)) ([5b4032e](https://github.com/launchdarkly/js-ai-sdk/commit/5b4032e4af55fa8366f38bcc551a90d047fa75c9))
+
 ## [1.3.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-server-1.2.0...@launchdarkly/ai-server-1.3.0) (2026-12-17)
 
 

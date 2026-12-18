@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.2.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-claude-agents-1.1.0...@launchdarkly/ai-claude-agents-1.2.0) (2026-12-18)
+
+
+### Features
+
+* **client:** resolve code-defined prompts and agents against their AI Config ([#277](https://github.com/launchdarkly/js-ai-sdk/issues/277)) ([51759b2](https://github.com/launchdarkly/js-ai-sdk/commit/51759b2872c888b2f8b73693694e2e9cb1fd1222))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @launchdarkly/ai-server bumped from ^1.3.0 to ^1.4.0
+
 ## [1.1.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-claude-agents-1.0.2...@launchdarkly/ai-claude-agents-1.1.0) (2026-12-17)
 
 
