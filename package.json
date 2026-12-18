@@ -42,6 +42,7 @@
     "@launchdarkly/ai-bedrock-messages": "*",
     "@launchdarkly/ai-claude-agents": "*",
     "@launchdarkly/ai-claude-messages": "*",
+    "@launchdarkly/ai-google-adk-agents": "*",
     "@launchdarkly/ai-langchain-agents": "*",
     "@launchdarkly/ai-langchain-messages": "*",
     "@launchdarkly/ai-litellm-agents": "*",
@@ -64,5 +65,8 @@
     "tsx": "^4.23.15",
     "typescript": "^5.8.0",
     "vitest": "^4.1.9"
+  },
+  "resolutions": {
+    "adm-zip": "^0.6.1"
   }
 }
