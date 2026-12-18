@@ -37,6 +37,7 @@ import {
   DEFAULT_CONCURRENCY,
   DEFAULT_FLUSH_BOUND,
   type EvaluationRunRef,
+  EventFlushError,
   EventSink,
   ensureEvaluation,
   eventContext,
@@ -778,6 +779,7 @@ export class EvaluationsModule {
           try {
             await sink.track(CRITERION_EVENT_NAME, context, criterionPayload(ids, scored));
           } catch (err) {
+            if (err instanceof EventFlushError) throw err;
             warn(
               `Failed to emit the criterion event for row ${scored.rowIndex}, criterion ` +
                 `'${scored.criterion instanceof Judge ? scored.criterion.key : scored.criterion.name}': ${errorMessage(err)}`,

@@ -859,6 +859,31 @@ describe('phase sequencing', () => {
     expect(client.tracked.some((e) => e.name === GENERATION)).toBe(true);
   });
 
+  it('fails the run when the flush at the bound fails on a criterion event', async () => {
+    client.flush.mockImplementation(async () => {
+      if (client.tracked.some((e) => e.name === CRITERION)) throw new Error('criterion flush failed');
+    });
+    const api = routeHostedRun(new FakeApi());
+    await expect(makeModule(api, { flushBound: 2 }).run(run())).rejects.toThrow(/criterion flush failed/);
+  });
+
+  it('never queues more than the flush bound while rows finish together', async () => {
+    let queued = 0;
+    let peak = 0;
+    client.track.mockImplementation((name, context, data, metric) => {
+      queued++;
+      peak = Math.max(peak, queued);
+      client.tracked.push({ name, context, data, metric });
+    });
+    client.flush.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      queued = 0;
+    });
+    const rows = [datasetRow(0), datasetRow(1), datasetRow(2), datasetRow(3)];
+    await makeModule(routeHostedRun(new FakeApi(), rows), { flushBound: 2 }).run(run());
+    expect(peak).toBeLessThanOrEqual(2);
+  });
+
   it('logs criterion events too when logging is enabled', async () => {
     const info = vi.spyOn(console, 'info').mockImplementation(() => {});
     try {

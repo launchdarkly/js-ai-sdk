@@ -893,6 +893,8 @@ export const eventIdFor = (identity: Record<string, unknown>): string =>
  * `eventId`, so the time the SDK emitted an event can be compared with the
  * time LaunchDarkly received it.
  */
+export class EventFlushError extends Error {}
+
 export class EventSink {
   private sinceFlush = 0;
 
@@ -902,11 +904,23 @@ export class EventSink {
     private readonly log?: (line: string) => void,
   ) {}
 
-  async track(name: string, context: Record<string, unknown>, payload: Record<string, unknown>): Promise<void> {
-    this.client.track(name, context as never, payload, 1);
-    this.log?.(`${name} emittedAt=${payload.emittedAt} eventId=${payload.eventId}`);
-    this.sinceFlush++;
-    if (this.sinceFlush >= this.bound) await this.flush();
+  private tail: Promise<void> = Promise.resolve();
+
+  track(name: string, context: Record<string, unknown>, payload: Record<string, unknown>): Promise<void> {
+    const sent = this.tail.then(async () => {
+      this.client.track(name, context as never, payload, 1);
+      this.log?.(`${name} emittedAt=${payload.emittedAt} eventId=${payload.eventId}`);
+      this.sinceFlush++;
+      if (this.sinceFlush >= this.bound) {
+        try {
+          await this.flush();
+        } catch (err) {
+          throw new EventFlushError(errorMessage(err), { cause: err });
+        }
+      }
+    });
+    this.tail = sent.catch(() => undefined);
+    return sent;
   }
 
   async flush(): Promise<void> {
