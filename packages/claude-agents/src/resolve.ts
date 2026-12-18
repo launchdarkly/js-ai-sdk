@@ -575,15 +575,20 @@ function withTrackingHooks(
   };
   const stopping = new Map<string, Set<Stopping>>();
   /** Failed runs still counting their turns in the background, by session, for the next prompt to cut. */
-  const finishing = new Map<string, Set<{ cut(offset: number): void }>>();
+  type Finishing = { cut(offset: number): void; settle(): Promise<void> };
+  const finishing = new Map<string, Set<Finishing>>();
   /**
-   * The runs of the session waiting after `Stop` when this is called, other than `own`. Taken when
-   * the hook fires, before any await, so a run only ever waits for runs that stopped before it.
+   * The runs of the session waiting after `Stop`, or failed and still counting, when this is called,
+   * other than `own`. Taken when the hook fires, before any await, so a run only ever waits for
+   * runs that ended before it: a later run's read can reach an earlier run's late responses, and
+   * the earlier run must count them first.
    */
-  const earlierOf = (sessionId: string, own?: Stopping): Stopping[] =>
-    [...(stopping.get(sessionId) ?? [])].filter((pending) => pending !== own);
+  const earlierOf = (sessionId: string, own?: Stopping): Array<Stopping | Finishing> => [
+    ...[...(stopping.get(sessionId) ?? [])].filter((pending) => pending !== own),
+    ...(finishing.get(sessionId) ?? []),
+  ];
   /** Waits until each of `waiting` has taken its own final response and ended. */
-  const settleEarlier = async (waiting: Stopping[]) => {
+  const settleEarlier = async (waiting: Array<Stopping | Finishing>) => {
     if (waiting.length === 0) return;
     // Each ends within its own bounded wait; the bound here only guards a hook that failed midway.
     let bound: ReturnType<typeof setTimeout> | undefined;
@@ -624,10 +629,15 @@ function withTrackingHooks(
     let finished = false;
     // The session's next prompt bounds every read, so the next run's turns are never counted here.
     let cutAt = end;
-    const cutter = {
+    let markEnded: () => void = () => {};
+    const ended = new Promise<void>((resolve) => {
+      markEnded = resolve;
+    });
+    const cutter: Finishing = {
       cut(offset: number) {
         cutAt ??= offset;
       },
+      settle: () => ended,
     };
     const cutters = finishing.get(sessionId) ?? new Set();
     cutters.add(cutter);
@@ -639,8 +649,9 @@ function withTrackingHooks(
       if (cutters.size === 0 && finishing.get(sessionId) === cutters) finishing.delete(sessionId);
       // A fallback can end this run before an earlier waiting run: that one ends first, with what
       // its wait has read, so it claims its own final response. Otherwise each ends on its own.
-      if (byFallback) for (const pending of earlier) pending.endNow();
+      if (byFallback) for (const pending of earlier) if ('endNow' in pending) pending.endNow();
       countTurns(sessionId, entry.run, latest);
+      markEnded();
       finish();
     };
     // This run's turns: up to the next prompt, plus its own responses the CLI writes past it.
@@ -711,7 +722,7 @@ function withTrackingHooks(
     let metKey = '';
     // Stops when the run ends, a tool call starts, or a later check takes over.
     while (runs.get(sessionId) === entry && entry.toolSpans.size === 0 && entry.maxTurnsCheck === check) {
-      const turns = await readTurns(entry.transcriptPath, entry.transcriptOffset);
+      const turns = await readOwnTurns(entry.transcriptPath, entry.transcriptOffset);
       const toolIds = (turns.at(-1)?.content ?? [])
         .map((block) => block as { type?: unknown; id?: unknown })
         .filter((block) => block.type === 'tool_use' && typeof block.id === 'string')
@@ -803,6 +814,9 @@ function withTrackingHooks(
               await Promise.allSettled(
                 [...(stopping.get(input.session_id) ?? [])].map((pending) => pending.finishNow()),
               );
+              // A failed run still counting reads responses this run's read can reach: it counts them
+              // first, within its own bounded wait.
+              await idle(settleEarlier([...(finishing.get(input.session_id) ?? [])]));
               const turns = await readTurns(entry.transcriptPath, entry.transcriptOffset);
               countTurns(input.session_id, entry.run, turns);
             });
@@ -1146,6 +1160,19 @@ async function readAroundCut(
     after: rest.map((turn) => ({ turn, own: linked && linksTo(turn.parentUuid, own, next) })),
     linked,
   };
+}
+
+/**
+ * The turns after `offset` that belong to the run that began there. The read has no end, so it also
+ * holds an earlier run's late responses, written after this run's prompt: a response whose chain of
+ * links does not reach this run's entries is that run's. Responses with no link are kept.
+ */
+async function readOwnTurns(path: string, offset: number): Promise<Turn[]> {
+  const turns = await readTurns(path, offset);
+  if (!turns.some((turn) => turn.parentUuid !== undefined)) return turns;
+  const own = await readEntryLinks(path, offset);
+  const all = await readEntryLinks(path, 0);
+  return turns.filter((turn) => turn.parentUuid === undefined || linksTo(turn.parentUuid, own, all));
 }
 
 /**
