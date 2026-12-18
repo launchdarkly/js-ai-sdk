@@ -804,7 +804,10 @@ export const partitionTools = (
 } => {
   const nativeToolMap = new Map<string, ToolHandlerFn>();
   const nativeToolAliases = new Map<string, string>();
-  const userConfigTools: Record<string, Tool> = {};
+  // Null prototype, so a wire-sourced tool name (`__proto__`, `constructor`)
+  // files as an own entry: plain assignment on `{}` would set the record's
+  // prototype for `__proto__` instead, silently dropping the tool.
+  const userConfigTools: Record<string, Tool> = Object.create(null);
 
   // Walks the config's tools, so the model sees them in config order (variation tools, then skill
   // tools), whatever order the caller's handler map has. Only tools attached to the active variation

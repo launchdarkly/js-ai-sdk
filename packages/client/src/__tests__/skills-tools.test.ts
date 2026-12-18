@@ -478,11 +478,24 @@ describe('withSkillTools', () => {
     expect((await getSkill('a'))?.tools[0].parameters).not.toHaveProperty('additionalProperties');
   });
 
-  it('files a tool named __proto__ as an own tool', () => {
-    _setStore(new InMemorySkillStore({ a: envelope('a', 1, [tool('__proto__')]) }));
+  it('files a tool named __proto__ or constructor as an own tool, without polluting anything', () => {
+    _setStore(new InMemorySkillStore({ a: envelope('a', 1, [tool('__proto__'), tool('constructor')]) }));
     const merged = withSkillTools(baseConfig({ skills: [{ key: 'a', version: 1 }] }), 'c');
-    expect(Object.keys(merged.tools ?? {})).toEqual(['__proto__']);
+    expect(Object.keys(merged.tools ?? {})).toEqual(['__proto__', 'constructor']);
+    // Both are own entries of the merged record, and neither the record's
+    // prototype nor Object.prototype was touched.
+    expect(Object.hasOwn(merged.tools ?? {}, '__proto__')).toBe(true);
+    // biome-ignore lint/suspicious/noProto: reading the own `__proto__` entry is the point of the test
+    // biome-ignore lint/complexity/useLiteralKeys: dot access would hit the inherited `__proto__` accessor
+    expect((merged.tools as Record<string, unknown>)['__proto__']).toEqual(tool('__proto__'));
+    expect(Object.hasOwn(merged.tools ?? {}, 'constructor')).toBe(true);
+    // biome-ignore lint/complexity/useLiteralKeys: the quoted key keeps this an explicit own-key read
+    expect((merged.tools as Record<string, Tool>)['constructor']).toEqual(tool('constructor'));
     expect(Object.getPrototypeOf(merged.tools)).toBe(Object.prototype);
+    // biome-ignore lint/suspicious/noProto: asserting Object.prototype was not polluted
+    // biome-ignore lint/complexity/useLiteralKeys: dot access would hit the inherited `__proto__` accessor
+    expect(({} as Record<string, unknown>)['__proto__']).not.toEqual(tool('__proto__'));
+    expect(({} as { constructor?: unknown }).constructor).toBe(Object);
   });
 
   it('does not change the config it is given', () => {
