@@ -261,6 +261,30 @@ describe('verifyRawSkill reads tools', () => {
     expect(skill.tools).toEqual([]);
     expect(Object.isFrozen(skill.tools)).toBe(true);
   });
+
+  it("createSkill deep-freezes each tool definition, like the envelope path, without touching the caller's objects", () => {
+    const own = tool('a');
+    const skill = createSkill({
+      key: 'a',
+      version: 1,
+      content: new Uint8Array(),
+      contentHash: hash(''),
+      tools: [own],
+    });
+    // The list and every definition in it are frozen, as deeply as the
+    // envelope path freezes them (parameters and customParameters included).
+    expect(Object.isFrozen(skill.tools)).toBe(true);
+    expect(Object.isFrozen(skill.tools[0])).toBe(true);
+    expect(Object.isFrozen(skill.tools[0].parameters)).toBe(true);
+    expect(Object.isFrozen(skill.tools[0].customParameters)).toBe(true);
+    // The entries are copies, so the caller's own objects stay mutable and
+    // untouched.
+    expect(skill.tools[0]).not.toBe(own);
+    expect(Object.isFrozen(own)).toBe(false);
+    expect(Object.isFrozen(own.parameters)).toBe(false);
+    own.description = 'changed by the caller';
+    expect(skill.tools[0].description).toBe('a tool');
+  });
 });
 
 describe('withSkillTools', () => {

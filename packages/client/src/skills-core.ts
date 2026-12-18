@@ -13,7 +13,7 @@
 import { createHash } from 'node:crypto';
 import { registerShutdownHook } from './shutdown-hooks.js';
 import type { RawSkillObject, Skill, SkillOutcomeReason, SkillReference, SkillStore, Tool } from './types.js';
-import { createSkill, isValidSkillKey, isValidSkillVersion, parseTool } from './types.js';
+import { createSkill, deepFreeze, isValidSkillKey, isValidSkillVersion, parseTool } from './types.js';
 
 /**
  * The kind the SDK passes to `SkillStore.getObject` and `SkillStore.allObjects`.
@@ -423,21 +423,6 @@ export function loggableToolName(name: unknown): string | null {
 function describeTool(raw: unknown, index: number): string {
   const name = loggableToolName(typeof raw === 'object' && raw !== null ? (raw as { name?: unknown }).name : undefined);
   return name === null ? `tools[${index}]` : `tools[${index}] ${name}`;
-}
-
-/**
- * Freezes `value` and everything it reaches. Throws on a cycle, which
- * `structuredClone` keeps but JSON cannot carry, so the caller drops the tool.
- */
-function deepFreeze<T>(value: T, ancestors: Set<object> = new Set()): T {
-  if (typeof value === 'object' && value !== null) {
-    if (ancestors.has(value)) throw new TypeError('cyclic tool definition');
-    ancestors.add(value);
-    for (const child of Object.values(value)) deepFreeze(child, ancestors);
-    ancestors.delete(value);
-    Object.freeze(value);
-  }
-  return value;
 }
 
 /**

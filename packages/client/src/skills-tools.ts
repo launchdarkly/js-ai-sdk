@@ -62,6 +62,14 @@ function capitalize(text: string): string {
  * earlier one (the variation's first) is offered. The server rejects both at
  * save, so only older data reaches this.
  *
+ * The merged tools live in a plain `Record`, whose enumeration order is the
+ * only order a handler can see, and JavaScript enumerates canonical integer
+ * keys (`"7"`, `"008"` is not one but `"8"` is) first, in ascending order,
+ * regardless of insertion. So a skill tool whose name is integer-like
+ * enumerates before every variation tool, however late it was merged. A
+ * `Record` cannot hold insertion order for those names; tool names that are
+ * not integer-like keep the documented order.
+ *
  * Once the merge has read the store, the result is a new, marked config, and
  * a marked config is returned unchanged, with no store read and no warning, so
  * a merge never runs twice. The config it is given is never marked or changed:
@@ -88,6 +96,8 @@ function mergeSkillTools(config: AiConfigRep, configKey: string, store: SkillSto
     return config;
   }
 
+  // A plain Record: integer-like tool names enumerate before the variation's
+  // own, however late they were merged. See the note on withSkillTools.
   const merged: Record<string, Tool> = { ...(config.tools ?? {}) };
   // Where each offered tool came from, for the conflict warning.
   const origin = new Map<string, string>(Object.keys(merged).map((name) => [name, `AI Config '${configKey}'`]));
