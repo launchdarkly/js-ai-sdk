@@ -322,8 +322,8 @@ async function runScorer(result: RowResult, scorer: Scorer, warnedScorers: Set<s
 }
 
 /**
- * Score every generated row against every criterion, with at most
- * `concurrency` pairs in flight across the whole phase. A row that did not
+ * A scorer for one generated row at a time against every criterion, with at
+ * most `concurrency` pairs in flight across all rows. A row that did not
  * generate is skipped entirely: it yields no criterion result, because
  * LaunchDarkly has already counted it as failed.
  *
@@ -368,17 +368,6 @@ export function rowScorer(
     if (result.status !== 'COMPLETE') return [];
     return Promise.all(criteria.map((criterion) => bounded(() => scorePair(result, criterion))));
   };
-}
-
-export async function scoreRows(
-  results: readonly RowResult[],
-  criteria: readonly Criterion[],
-  judges: ReadonlyMap<string, ResolvedJudge>,
-  concurrency: number,
-  evaluationRunId?: string,
-): Promise<CriterionResult[]> {
-  const scoreRow = rowScorer(criteria, judges, concurrency, evaluationRunId);
-  return (await Promise.all(results.map(scoreRow))).flat();
 }
 
 /**

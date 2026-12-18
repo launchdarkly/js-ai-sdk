@@ -194,7 +194,7 @@ export type RunOptions = {
   dataset: string | readonly InlineDatasetRow[];
   tools?: readonly EvalTool[];
   criteria?: readonly Criterion[];
-  /** The most handler invocations in flight at once. Default 10. */
+  /** The most generations, and separately the most criteria, in flight at once. Default 10. */
   concurrency?: number;
   /** Seconds between summary polls. Default 2. */
   pollIntervalSeconds?: number;
