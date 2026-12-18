@@ -513,6 +513,36 @@ describe('createLiteLLMMessagesHandler', () => {
       expect(result.usage).toMatchObject({ input_tokens: 11, output_tokens: 4 });
     });
 
+    it('returns cache tokens summed across turns beside the inclusive input', async () => {
+      const first = toolCompletion([{ arguments: '{}', id: 'c1', name: 'lookup' }]);
+      const create = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ...first,
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 1,
+            prompt_tokens_details: { cached_tokens: 60 },
+            cache_creation_input_tokens: 30,
+          },
+        })
+        .mockResolvedValueOnce({
+          ...completion('done', 200, 2),
+          usage: { prompt_tokens: 200, completion_tokens: 2, prompt_tokens_details: { cached_tokens: 150 } },
+        });
+      const result = await createLiteLLMMessagesHandler({ client: { chat: { completions: { create } } } })(
+        { ...baseConfig, tools: { lookup: tool('lookup') } },
+        'q',
+        { lookup: vi.fn() },
+      );
+      expect(result.usage).toEqual({
+        input_tokens: 60,
+        output_tokens: 3,
+        cache_read_input_tokens: 210,
+        cache_creation_input_tokens: 30,
+      });
+    });
+
     it('sends response_format on every blocking turn and lets the handler own it', async () => {
       const create = vi
         .fn()
@@ -723,7 +753,9 @@ describe('createLiteLLMMessagesHandler', () => {
       for await (const _event of iterable) break;
       expect(cancel).toHaveBeenCalledOnce();
       expect(mockRootSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.stream.abandoned', true);
-      expect(mockRootSpan.setStatus).not.toHaveBeenCalledWith(expect.objectContaining({ code: SpanStatusCode.ERROR }));
+      expect(mockRootSpan.setStatus).toHaveBeenCalledWith(expect.objectContaining({ code: SpanStatusCode.ERROR }));
+      expect(mockRootSpan.setAttribute).toHaveBeenCalledWith('error.type', 'cancelled');
+      expect(mockRootSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.run.cancelled', true);
       expect(mockRootSpan.end).toHaveBeenCalledOnce();
     });
 
@@ -810,6 +842,23 @@ describe('createLiteLLMMessagesHandler', () => {
         'q',
       );
       expect(mockRootSpan.setAttribute).toHaveBeenCalledWith('gen_ai.provider.name', 'litellm');
+    });
+
+    it.each([
+      ['Bedrock', 'aws.bedrock'],
+      ['bedrock', 'aws.bedrock'],
+      ['Gemini', 'gcp.gemini'],
+      ['Azure', 'azure'],
+    ] as const)('writes gen_ai.provider.name for provider %s as %s', async (providerName, expected) => {
+      const create = vi.fn().mockResolvedValue(completion('ok'));
+      const cfg = { ...baseConfig, provider: { name: providerName } };
+      await createLiteLLMMessagesHandler({ client: { chat: { completions: { create } } } as never })(cfg as never, 'q');
+      expect(mockRootSpan.setAttribute).toHaveBeenCalledWith('gen_ai.provider.name', expected);
+      expect(mockRootSpan.setAttribute).toHaveBeenCalledWith('gen_ai.system', 'litellm');
+      const chats = mockSpans.filter(({ name }) => name === `chat ${cfg.model.name}`);
+      expect(chats).toHaveLength(1);
+      expect(chats[0].span.setAttribute).toHaveBeenCalledWith('gen_ai.provider.name', expected);
+      expect(chats[0].span.setAttribute).toHaveBeenCalledWith('gen_ai.system', 'litellm');
     });
 
     describe('content capture resolves at run time', () => {

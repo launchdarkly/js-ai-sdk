@@ -25,6 +25,7 @@ That means the LaunchDarkly flag variation must have `provider.name === "Anthrop
 | `src/native-graph.ts` | `toClaudeAgents()` native graph adapter |
 | `src/builtins.ts` | Pre-constructed `NativeTool` sentinels for Claude built-in tools |
 | `src/index.ts` | Barrel: re-exports all public symbols |
+| `src/resolve.ts` | `resolveClaudeAgentOptions()` — code-defined options: the variation mapping, and the hooks that track each run |
 
 ---
 
@@ -259,7 +260,7 @@ and reasoning blocks included) and no input, and `execute_tool` spans carry
 `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`. Content is never
 emitted as a span event.
 
-On error: `span.recordException(err)`, status set to ERROR, span ended, error re-thrown.
+On error: `span.recordException(err)`, status set to ERROR, span ended, error re-thrown. The span also carries `error.type` (the error's class name, or `cancelled` with `launchdarkly.run.cancelled: true` for an abort or a stream the app stops reading) and `http.response.status_code` when the error has one.
 
 ### 5. Agent Skills (`src/skills.ts`)
 
@@ -276,6 +277,19 @@ For a variation with skills, `prepareSkills`:
 The plugin's name comes from its directory's base name, so no manifest is written. The skill names are qualified because a bare name would also match a host plugin's skill. The tool hooks are installed whenever `Skill` is in `tools`, so a `Skill` call gets an `execute_tool Skill` span. There's no shared root, no watcher and no prune: every run writes exactly its own variation's references, which is also how detaching a skill takes effect. `cleanup` removes the run's directory; a failed removal is logged with `console.warn` and never replaces the run's own outcome.
 
 ---
+
+## Code-defined options (`src/resolve.ts`)
+
+`resolveClaudeAgentOptions` calls the core's `resolveCodeDefinedInternal`, then spreads the options with `mapVariationOntoOptions()`'s changes (empty on the code-owned linked row; a linked variation with `_ldMeta.managedInCode: false` is mapped like any other) and appends its hook matchers to each event's list.
+
+- **Runs** are keyed on `session_id`: `UserPromptSubmit` starts one and records the transcript's size, `Stop` reads the entries written after it (grouped by `message.id`, skipping `<synthetic>`) for `chat` spans and usage, and ends the run with `last_assistant_message`. `StopFailure` ends it as a failure with `error.type` set to its `error` category (`rate_limit`, `authentication_failed`, ...).
+- **Failures with no hook.** Checked against Claude Code 2.1.x through the 0.3.220 SDK: a run that hits `maxTurns`, is interrupted (`query.interrupt()`) or is aborted fires no `Stop`, `StopFailure` or `SessionEnd`. So:
+  - **`maxTurns`.** After each `PostToolUse` / `PostToolUseFailure`, when no tool call is open, the transcript is read: `maxTurns` responses whose last asks for tools that have all settled means the CLI is ending with `error_max_turns`, and the run fails with that type. The CLI writes the transcript a little behind its hooks, so the check repeats every 50 ms for up to 2 seconds while the run stays open and no tool call starts.
+  - **Abort.** The copy listens on the app's own `abortController` (the options' field, when set) and fails every open run of the copy as `cancelled`.
+  - **The next prompt.** A `UserPromptSubmit` on a session whose last run never ended fails that run first: `cancelled` when the transcript has Claude Code's `[Request interrupted by user` marker, `run_unfinished` otherwise.
+  - An interrupt in single-prompt mode, or any other end with no signal, goes to the core's fallback (`run_unfinished`). The copy's `onUnfinished` cleanup is async: it reads the run's turns from the transcript for `chat` spans and usage, and the core awaits it, for at most 2 seconds, before it sends the run's events.
+- **Tools** are tracked from `PreToolUse` / `PostToolUse` / `PostToolUseFailure`, under the tool key with any `mcp__<server>__` prefix removed.
+- **Thinking.** The handler turns thinking off when a config does not set it. On the code's options, the code's own `thinking` stays unless the variation sets one.
 
 ## OTel Setup
 

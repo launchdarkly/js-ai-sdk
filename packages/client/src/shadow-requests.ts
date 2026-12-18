@@ -1,84 +1,45 @@
 /**
  * Shadow requests: run another variation of an AI Config on the same input as
- * the served one, track it on the normal `$ld:ai:*` events with
- * `isShadow: true`, score it with its own judges, and discard its answer.
+ * the served one, track it on `$ld:ai-shadow:*` events with `isShadow: true`,
+ * score it with its own judges, and discard its answer.
  * LaunchDarkly sends the shadows in the served variation as
  * `shadowConfiguration`, keyed by the targeting rule or `fallthrough`.
+ * `config()` runs them (see `client.ts`); this module evaluates, samples,
+ * builds and runs them.
  */
 import { createHash } from 'node:crypto';
 
-import { context as otelContext } from '@opentelemetry/api';
-
-import { configFromVariation, resolveOutputFormatResponse } from './client.js';
 import { currentConversationId, withExactConversationId } from './conversation.js';
 import { runJudges } from './judges.js';
-import { existingClient, fetchVariation, parseVariation as parseServedVariation } from './lifecycle.js';
-import { findHandler, resolveHandlers } from './registry.js';
+import { extractVariation, liveClientScope } from './lifecycle.js';
+import { findHandler } from './registry.js';
 import { reportUsage } from './sdk-usage.js';
 import { registerShutdownHook } from './shutdown-hooks.js';
 import { executeAndTrack, makeRunTrackData } from './tracking.js';
 import {
   type AiConfigRep,
-  type ConfigArgs,
   type LDContext,
   type Message,
   type ProviderHandler,
-  type ProviderResponse,
   parseAiConfig,
-  type StreamEvent,
+  type ShadowResult,
+  type ShadowTask,
   type TokenUsage,
-  type TrackData,
   type VariationMeta,
 } from './types.js';
-import { contextIdentityFromLdContext, normalizeMode } from './utils.js';
+import { contextIdentityFromLdContext, normalizeMode, resolveOutputFormatResponse, runReportOf } from './utils.js';
 
-const DEFAULT_TIMEOUT_MS = 30_000;
+export type { ShadowResult, ShadowTask };
+
+/** @internal The default `shadowTimeoutSeconds`. */
+export const DEFAULT_SHADOW_TIMEOUT_SECONDS = 30;
+/** The longest delay a timer can hold, 2147483647 ms. */
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+/** @internal {@link MAX_TIMEOUT_MS} in seconds, the largest `shadowTimeoutSeconds`. */
+export const MAX_SHADOW_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
 const NO_USAGE: TokenUsage = { total: 0, input: 0, output: 0 };
-
-/**
- * Everything needed to run and track one sampled shadow. Running it evaluates
- * no flag except the shadow's judges. Plain data, so it survives
- * `structuredClone`. Run it with {@link runShadow}.
- */
-export type ShadowTask = {
-  configKey: string;
-  shadowRequestId: string;
-  config: AiConfigRep;
-  meta: VariationMeta;
-  userInput: string | undefined;
-  history: Message[] | undefined;
-  variables: Record<string, unknown> | undefined;
-  context: LDContext;
-  timeoutMs: number;
-  trackData: {
-    runId: string;
-    isShadow: true;
-    primaryVariationKey: string;
-    shadowRequestId: string;
-    ownerKind: string;
-    ownerId: string;
-  };
-  spanAttributes: Record<string, string | boolean>;
-  /** The caller's conversation id when the shadow was sampled. {@link runShadow} runs under exactly this id. */
-  conversationId?: string;
-};
-
-/** The outcome of one shadow run. The answer is discarded, so there is none. */
-export type ShadowResult = {
-  usage: TokenUsage;
-  trackData: TrackData & ShadowTask['trackData'];
-  error?: string;
-  /** The shadow's own judge scores, present only when at least one of its judges scored. */
-  judgeResults?: ProviderResponse['judgeResults'];
-};
-
-export type ShadowConfigArgs = ConfigArgs & {
-  /** How long a shadow may run before it is tracked as an error. Default 30000. */
-  shadowTimeoutMs?: number;
-  /** Run shadows yourself: called once per sampled shadow, instead of running it in the background. */
-  onTask?: (task: ShadowTask) => void;
-};
+const AI_EVENT_PREFIX = '$ld:ai:';
+const SHADOW_EVENT_PREFIX = '$ld:ai-shadow:';
 
 type ShadowEntry = {
   id: string;
@@ -89,15 +50,18 @@ type ShadowEntry = {
   ownerId?: string;
 };
 
-type Evaluation = {
+/** @internal The served variation, with what selecting its shadows needs. */
+export type ShadowEvaluation = {
   config: AiConfigRep;
   meta: VariationMeta;
+  value: unknown;
   runId: string;
-  shadowConfiguration: unknown;
-  reason: unknown;
+  shadowConfiguration?: unknown;
+  reason?: unknown;
 };
 
-type Request = {
+/** @internal The served call's input, which every shadow gets too. */
+export type ShadowRequest = {
   userInput: string | undefined;
   context: LDContext;
   variables: Record<string, unknown> | undefined;
@@ -108,94 +72,81 @@ const running = new Set<Promise<ShadowResult>>();
 
 registerShutdownHook('Shadow requests', () => running.clear());
 
-/**
- * Like `config()`, and also runs the shadows LaunchDarkly attached to the rule
- * or fallthrough that served the call. Shadows start once the served variation
- * has returned (or its stream has reached `done`), never delay it, and never
- * run when it fails.
- */
-export function shadowConfig({ shadowTimeoutMs = DEFAULT_TIMEOUT_MS, onTask, ...args }: ShadowConfigArgs) {
-  reportUsage('experimental.shadowConfig');
-  if (!(Number.isFinite(shadowTimeoutMs) && shadowTimeoutMs > 0 && shadowTimeoutMs <= MAX_TIMEOUT_MS)) {
-    throw new RangeError(`shadowTimeoutMs must be greater than 0 and at most ${MAX_TIMEOUT_MS}`);
+/** @internal Throws a `RangeError` for a `shadowTimeoutSeconds` a timer cannot hold. */
+export function assertShadowTimeout(shadowTimeoutSeconds: number): void {
+  if (
+    !(
+      Number.isFinite(shadowTimeoutSeconds) &&
+      shadowTimeoutSeconds > 0 &&
+      shadowTimeoutSeconds <= MAX_SHADOW_TIMEOUT_SECONDS
+    )
+  ) {
+    throw new RangeError(
+      `shadowTimeoutSeconds must be greater than 0 and at most ${MAX_SHADOW_TIMEOUT_SECONDS}, got ${shadowTimeoutSeconds}`,
+    );
   }
-  const localHandlers = args.handler === undefined ? undefined : [args.handler].flat();
-
-  function primary() {
-    const state: { evaluation?: Evaluation } = {};
-    const run = configFromVariation(args, async (context) => {
-      state.evaluation = await evaluate(args.key, context);
-      return state.evaluation;
-    });
-    const startShadows = (request: Request) => {
-      if (!state.evaluation) {
-        return;
-      }
-      const handlers = resolveHandlers(args.registry, localHandlers) ?? [];
-      let tasks: ShadowTask[];
-      try {
-        tasks = buildTasks(args.key, state.evaluation, request, handlers, shadowTimeoutMs);
-      } catch (err) {
-        // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction; a skipped shadow must be visible
-        console.warn('[LaunchDarkly] Skipping shadow requests: they could not be prepared.', err);
-        return;
-      }
-      for (const task of tasks) {
-        if (onTask) {
-          try {
-            onTask(task);
-          } catch (err) {
-            // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction; a failed callback must be visible
-            console.warn('[LaunchDarkly] The shadow requests onTask callback failed.', err);
-          }
-        } else {
-          const result = execute(task, handlers);
-          running.add(result);
-          void result.finally(() => running.delete(result));
-        }
-      }
-    };
-    return { run, startShadows };
-  }
-
-  async function invoke<T = string>(
-    userInput: string | undefined,
-    context: LDContext,
-    variables?: Record<string, unknown>,
-    history?: Message[],
-  ): Promise<ProviderResponse<T>> {
-    const { run, startShadows } = primary();
-    const response = await run.invoke<T>(userInput, context, variables, history);
-    startShadows({ userInput, context, variables, history });
-    return response;
-  }
-
-  function stream(
-    userInput: string | undefined,
-    context: LDContext,
-    variables?: Record<string, unknown>,
-    history?: Message[],
-  ): AsyncGenerator<StreamEvent> {
-    const { run, startShadows } = primary();
-    const callerContext = otelContext.active();
-    const events = run.stream(userInput, context, variables, history);
-    return (async function* () {
-      for await (const event of events) {
-        if (event.type === 'done') {
-          otelContext.with(callerContext, () => startShadows({ userInput, context, variables, history }));
-        }
-        yield event;
-      }
-    })();
-  }
-
-  return { invoke, stream };
 }
 
-/** Runs one {@link ShadowTask}. Never rejects: a failure is returned in `error`. */
+/**
+ * A task's `timeoutSeconds` as timer milliseconds. A task built by `config()` always has a valid
+ * value; one that is missing, not finite or not positive (for example a task queued by an older
+ * version, which carried `timeoutMs`) falls back to the 30 second default.
+ */
+function timerMs(timeoutSeconds: unknown): number {
+  const seconds =
+    typeof timeoutSeconds === 'number' && Number.isFinite(timeoutSeconds) && timeoutSeconds > 0
+      ? timeoutSeconds
+      : DEFAULT_SHADOW_TIMEOUT_SECONDS;
+  return Math.min(seconds * 1000, MAX_TIMEOUT_MS);
+}
+
+/**
+ * @internal Evaluates the served variation once, with its reason, and keeps `shadowConfiguration`
+ * apart so the served handler never sees it.
+ */
+export async function evaluateWithShadows(key: string, context: LDContext): Promise<ShadowEvaluation> {
+  return { ...(await extractVariation(key, context, { withShadows: true })), runId: crypto.randomUUID() };
+}
+
+/**
+ * @internal The sampled shadows of the matched rule or fallthrough. Never throws: shadows that
+ * cannot be prepared are logged and skipped, so the served response is unaffected. A shadow no
+ * handler in `handlers` covers is skipped; with `handlers` undefined (tasks the app runs later,
+ * with its own handlers), none is.
+ */
+export function prepareShadowTasks(
+  configKey: string,
+  evaluation: ShadowEvaluation,
+  request: ShadowRequest,
+  handlers: ProviderHandler[] | undefined,
+  timeoutSeconds: number,
+): ShadowTask[] {
+  try {
+    return buildTasks(configKey, evaluation, request, handlers, timeoutSeconds);
+  } catch (err) {
+    // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction; a skipped shadow must be visible
+    console.warn('[LaunchDarkly] Skipping shadow requests: they could not be prepared.', err);
+    return [];
+  }
+}
+
+/** @internal Runs one shadow in the background. `shutdown()` stops tracking it. */
+export function startShadow(task: ShadowTask, handlers: ProviderHandler[]): void {
+  const result = runShadowInternal(task, handlers);
+  running.add(result);
+  void result.finally(() => running.delete(result));
+}
+
+/**
+ * Runs and tracks one {@link ShadowTask}, such as one `config()` returned in
+ * `shadowTasks` with `skipShadows: true`. Never rejects: a failure is returned
+ * in `error`. The process needs an initialized client, which also evaluates the
+ * shadow's judges. Pass `handlers` for the judges' providers as well as the
+ * shadow's, or the judges are skipped.
+ */
 export async function runShadow(task: ShadowTask, handlers: ProviderHandler[]): Promise<ShadowResult> {
-  reportUsage('experimental.runShadow');
-  return execute(task, handlers);
+  reportUsage('client.runShadow');
+  return runShadowInternal(task, handlers);
 }
 
 /** @internal Resolves once no background shadow is running. */
@@ -203,6 +154,19 @@ export async function waitForShadowsForTesting(): Promise<void> {
   while (running.size > 0) {
     await Promise.allSettled(running);
   }
+}
+
+/**
+ * @internal The key a shadow sends in place of `key`. Shadow traffic stays out of `$ld:ai:`, so
+ * nothing that reads AI events counts it by accident: `$ld:ai:<rest>` becomes
+ * `$ld:ai-shadow:<rest>`, any other key (a custom judge metric) is prefixed, and a key already under
+ * `$ld:ai-shadow:` is kept.
+ */
+export function shadowEventKey(key: string): string {
+  if (key.startsWith(SHADOW_EVENT_PREFIX)) {
+    return key;
+  }
+  return SHADOW_EVENT_PREFIX + (key.startsWith(AI_EVENT_PREFIX) ? key.slice(AI_EVENT_PREFIX.length) : key);
 }
 
 /** @internal Sticky per context: the same shadow id and context always give the same answer. */
@@ -218,18 +182,12 @@ export function inSample(shadowId: string, context: LDContext, samplingRate: num
   return Number.parseInt(digest.slice(0, 15), 16) / 2 ** 60 < samplingRate;
 }
 
-async function evaluate(key: string, context: LDContext): Promise<Evaluation> {
-  const { value, reason } = await fetchVariation(key, context, { withReason: true });
-  const { shadowConfiguration, ...variation } = asRecord(value) ?? {};
-  return { ...parseServedVariation(key, variation), runId: crypto.randomUUID(), shadowConfiguration, reason };
-}
-
 function buildTasks(
   configKey: string,
-  evaluation: Evaluation,
-  request: Request,
-  handlers: ProviderHandler[],
-  timeoutMs: number,
+  evaluation: ShadowEvaluation,
+  request: ShadowRequest,
+  handlers: ProviderHandler[] | undefined,
+  timeoutSeconds: number,
 ): ShadowTask[] {
   const configuration = asRecord(evaluation.shadowConfiguration);
   const variations = asRecord(configuration?.variations) ?? {};
@@ -250,7 +208,7 @@ function buildTasks(
     if (!shadow) {
       continue;
     }
-    if (!handlerFor(shadow.config, shadow.meta, handlers)) {
+    if (handlers && !handlerFor(shadow.config, shadow.meta, handlers)) {
       // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction
       console.debug(`[LaunchDarkly] Skipping shadow request ${entry.id}: no handler for its provider.`);
       continue;
@@ -264,7 +222,7 @@ function buildTasks(
       history: request.history ? [...request.history] : undefined,
       variables: request.variables ? { ...request.variables } : undefined,
       context: structuredClone(request.context),
-      timeoutMs,
+      timeoutSeconds,
       trackData: {
         runId: evaluation.runId,
         isShadow: true,
@@ -284,9 +242,14 @@ function buildTasks(
   return tasks;
 }
 
-async function execute(task: ShadowTask, handlers: ProviderHandler[]): Promise<ShadowResult> {
-  let trackData = { ...task.trackData } as ShadowResult['trackData'];
+/** @internal {@link runShadow} without the `$ld:ai:sdk:usage` report. */
+export async function runShadowInternal(task: ShadowTask, handlers: ProviderHandler[]): Promise<ShadowResult> {
+  // Everything that reads `task` is inside the try, so a null or malformed task resolves with an error.
+  let trackData = {} as ShadowResult['trackData'];
+  // The client now live is the only one this run, and its judges, may track on.
+  const clientFor = liveClientScope();
   try {
+    trackData = { ...task.trackData } as ShadowResult['trackData'];
     const { runId, ...extraTrackData } = task.trackData;
     trackData = {
       ...makeRunTrackData({ configKey: task.configKey, config: task.config, meta: task.meta }),
@@ -302,7 +265,7 @@ async function execute(task: ShadowTask, handlers: ProviderHandler[]): Promise<S
         config: task.config,
         meta: task.meta,
         userContext: task.context,
-        handler: withDeadline(handler, task.timeoutMs),
+        handler: withDeadline(handler, timerMs(task.timeoutSeconds)),
         userInput: task.userInput,
         variables: task.variables,
         history: task.history ? [...task.history] : undefined,
@@ -310,10 +273,13 @@ async function execute(task: ShadowTask, handlers: ProviderHandler[]): Promise<S
         extraTrackData,
         spanAttributes: task.spanAttributes,
         featureFlagEvent: false,
+        mapEventKey: shadowEventKey,
+        trackSpentOnFailure: true,
+        clientFor,
       }),
     );
     trackData = { ...result.trackData, ...task.trackData };
-    const judgeResults = await judge(task, handler, handlers, result, trackData);
+    const judgeResults = await judge(task, handler, handlers, result, trackData, extraTrackData, clientFor);
     return { usage: result.usage, trackData, ...(judgeResults && { judgeResults }) };
   } catch (err) {
     return { usage: NO_USAGE, trackData, error: errorText(err) };
@@ -322,9 +288,11 @@ async function execute(task: ShadowTask, handlers: ProviderHandler[]): Promise<S
 
 /**
  * Scores the shadow's response with the shadow's own judges, as `config().invoke()` scores the
- * served one. The judge events carry the shadow's track data, so they land under the shadow
- * variation. Each judge runs on its own: one that fails is logged, never becomes the shadow's
- * error, and leaves the other judges' scores in place. Judges resolve on the live client only, so
+ * served one. Every judge event is sent under its `$ld:ai-shadow:` key. The scores carry the
+ * shadow's track data, so they land under the shadow variation, and each judge's own model-call
+ * events carry the judge config's track data plus the five shadow fields. Each judge runs on its
+ * own: one that fails is logged, never becomes the shadow's error, and leaves the other judges'
+ * scores in place. Judges resolve on the live client only, so
  * a `shutdown()` that lands after B's call skips them rather than starting a new client.
  */
 async function judge(
@@ -333,11 +301,13 @@ async function judge(
   handlers: ProviderHandler[],
   result: { response: unknown; trajectory: string },
   trackData: ShadowResult['trackData'],
+  shadowFields: Omit<ShadowTask['trackData'], 'runId'>,
+  clientFor: ReturnType<typeof liveClientScope>,
 ): Promise<ShadowResult['judgeResults']> {
   if (!task.config.judgeConfiguration?.judges?.length) {
     return undefined;
   }
-  if (!existingClient()) {
+  if (!clientFor()) {
     // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction
     console.error(`[LaunchDarkly] Skipping the judges of shadow request ${task.shadowRequestId}: no live client.`);
     return undefined;
@@ -356,6 +326,9 @@ async function judge(
         trajectory: result.trajectory,
         logJudgeErrors: true,
         existingClientOnly: true,
+        mapEventKey: shadowEventKey,
+        judgeCallTrackData: shadowFields,
+        clientFor,
       }),
     );
     return Object.keys(judgeResults).length > 0 ? judgeResults : undefined;
@@ -373,19 +346,55 @@ function errorText(err: unknown): string {
   return String(err) || 'Error';
 }
 
-/** The handler rejects with `timeout` once `timeoutMs` passes. A promise cannot be cancelled, so a late result is ignored. */
+/**
+ * How long a timed-out shadow's handler may take to settle after its signal aborts, so its spans
+ * end as cancelled and what it spent is known before the timeout is tracked.
+ */
+const ABORT_GRACE_MS = 2000;
+
+/**
+ * The handler rejects with `timeout` once `timeoutMs` milliseconds pass. The timeout is a
+ * cancellation: it aborts the run's signal (see `reportSpentUsage`), so a handler that passes it
+ * to its provider ends its spans ERROR with `error.type` `cancelled`, and then waits up to
+ * {@link ABORT_GRACE_MS} for the handler to settle, so the failure sends the tokens the shadow
+ * spent. A handler that never called `reportSpentUsage` has not seen the signal and is not waited
+ * for. A handler that ignores the signal cannot be stopped, and its late result is ignored.
+ */
 function withDeadline(handler: ProviderHandler, timeoutMs: number): ProviderHandler {
   const timed = (async (...args: Parameters<ProviderHandler>) => {
+    const controller = new AbortController();
+    const report = runReportOf(args[3]);
+    if (report) report.signal = controller.signal;
+    const run = handler(...args);
+    // Rejections after the deadline are expected and ignored.
+    run.catch(() => {});
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('timeout')), timeoutMs);
+    const deadline = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), timeoutMs);
       timer.unref?.();
     });
     try {
-      return await Promise.race([handler(...args), deadline]);
+      const winner = await Promise.race([run.then((result) => ({ result })), deadline]);
+      if (winner !== 'timeout') return winner.result;
     } finally {
       clearTimeout(timer);
     }
+    controller.abort();
+    // Only a handler that took the signal, through `reportSpentUsage`, can stop on it.
+    if (report?.spentUsage === undefined) throw new Error('timeout');
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+      new Promise<void>((resolve) => {
+        grace = setTimeout(resolve, ABORT_GRACE_MS);
+        grace.unref?.();
+      }),
+    ]);
+    clearTimeout(grace);
+    throw new Error('timeout');
   }) as ProviderHandler;
   timed.providesFor = handler.providesFor;
   if (handler.captureContent !== undefined) {

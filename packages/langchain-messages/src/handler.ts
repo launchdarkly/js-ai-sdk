@@ -20,9 +20,11 @@ import {
   langChainSpanUsage,
   type Message,
   type MessageContent,
+  markSpanFailed,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  reportSpentUsage,
   reportUsage,
   type SpanUsage,
   setInputContentAttributes,
@@ -34,10 +36,12 @@ import {
   type Tool,
   type ToolDefinitionInput,
   type ToolHandlerFn,
+  toHandlerUsage,
   toolResultString,
   validateMaxRetries,
 } from '@launchdarkly/ai-server';
 import { type Context, context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
+import { adaptGeminiModel, geminiApiKey } from './gemini.js';
 import { type LangChainModelClass, modelConstructorParameters } from './model-parameters.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
@@ -65,11 +69,19 @@ function numberOrZero(value: unknown): number {
  *
  * `gen_ai.provider.name` names who served the request, and its semconv enum has no `langchain`
  * member — LangChain is the framework, not the provider. Empty or missing names fall back to
- * `openai`. `gen_ai.system` keeps the `langchain` value the handler shipped, so existing
+ * `openai`, and Bedrock and Gemini are written `aws.bedrock` and `gcp.gemini`, their semconv values. `gen_ai.system` keeps the `langchain` value the handler shipped, so existing
  * dashboards do not break.
  */
 function servingProvider(config: AiConfigRep): string {
-  return (config.provider?.name || 'openai').toLowerCase();
+  const provider = (config.provider?.name || 'openai').toLowerCase();
+  switch (provider) {
+    case 'bedrock':
+      return 'aws.bedrock';
+    case 'gemini':
+      return 'gcp.gemini';
+    default:
+      return provider;
+  }
 }
 
 function resolvedModelName(config: AiConfigRep, fallbackName = ''): string {
@@ -134,13 +146,21 @@ function startToolSpan(toolName: string, toolCallId: string, parentContext: Cont
 }
 
 /**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+/**
  * `endedSpans` is passed only from the streaming path, where a `finally` may race this to the
  * same span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
 function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -196,8 +216,8 @@ function modelConstructorArgs(
  * Resolves the LangChain chat model to use for a request.
  * A function in `llm` is called with the evaluated config. An instance is used as-is.
  * Otherwise, the provider and model name from the AI config are used to
- * instantiate the appropriate model via a dynamic import, so that neither
- * @langchain/openai, @langchain/anthropic, nor @langchain/aws is a hard
+ * instantiate the appropriate model via a dynamic import, so that none of
+ * @langchain/openai, @langchain/anthropic, @langchain/aws, and @langchain/google-genai is a hard
  * dependency. Only the model class's allowlisted model.parameters are passed; see
  * modelConstructorParameters. `maxRetries`, when set, is passed to whichever class is built.
  */
@@ -215,9 +235,10 @@ async function resolveBaseModel(
     let mod: any;
     try {
       mod = await import('@langchain/anthropic');
-    } catch {
+    } catch (cause) {
       throw new Error(
         'Using Anthropic models requires @langchain/anthropic. Install it with: npm install @langchain/anthropic',
+        { cause },
       );
     }
     return new mod.ChatAnthropic(
@@ -229,20 +250,50 @@ async function resolveBaseModel(
     let mod: any;
     try {
       mod = await import('@langchain/aws');
-    } catch {
-      throw new Error('Using Bedrock models requires @langchain/aws. Install it with: npm install @langchain/aws');
+    } catch (cause) {
+      throw new Error('Using Bedrock models requires @langchain/aws. Install it with: npm install @langchain/aws', {
+        cause,
+      });
     }
     return new mod.ChatBedrockConverse(modelConstructorArgs(invocation, '', 'bedrock', maxRetries));
+  }
+  if (providerName === 'gemini') {
+    // biome-ignore lint/suspicious/noExplicitAny: @langchain/google-genai loaded via dynamic import with no static types
+    let mod: any;
+    try {
+      mod = await import('@langchain/google-genai');
+    } catch (cause) {
+      throw new Error(
+        'Using Gemini models requires @langchain/google-genai. Install it with: npm install @langchain/google-genai',
+        { cause },
+      );
+    }
+    const apiKey = geminiApiKey();
+    const fields = {
+      ...modelConstructorArgs(invocation, 'gemini-2.5-flash', 'gemini', maxRetries),
+      ...(apiKey ? { apiKey } : {}),
+    };
+    return adaptGeminiModel(new mod.ChatGoogleGenerativeAI(fields));
   }
   // biome-ignore lint/suspicious/noExplicitAny: @langchain/openai loaded via dynamic import with no static types
   let mod: any;
   try {
     mod = await import('@langchain/openai');
-  } catch {
-    throw new Error('Using OpenAI models requires @langchain/openai. Install it with: npm install @langchain/openai');
+  } catch (cause) {
+    throw new Error('Using OpenAI models requires @langchain/openai. Install it with: npm install @langchain/openai', {
+      cause,
+    });
   }
   return new mod.ChatOpenAI(modelConstructorArgs(invocation, 'gpt-4o', 'openai', maxRetries));
 }
+
+/**
+ * Where `@langchain/google-genai` keeps the thought signature Gemini returns with each function
+ * call, keyed by tool call id, on `additional_kwargs`. It reads the map back from the assistant
+ * message on the next turn. Without it, Gemini 3 models get a placeholder signature and lose the
+ * reasoning behind the call.
+ */
+const GEMINI_THOUGHT_SIGNATURES_KEY = '__gemini_function_call_thought_signatures__';
 
 const buildTools = (
   configTools: Record<string, Tool>,
@@ -401,6 +452,10 @@ function createLangChainMessagesHandlerInternal(
         }
 
         const runUsage = createRunUsage();
+        // Aborts when the caller cancels the run (a shadow's timeout): the turn fails as `cancelled`.
+        const signal = reportSpentUsage(variables, runUsage);
+        // Passed only when set, so a model is called exactly as before otherwise.
+        const callOptions: [{ signal: AbortSignal }] | [] = signal ? [{ signal }] : [];
         try {
           // Resolved per-request so the correct provider/model from the AI config is used.
           const baseModel = await resolveBaseModel(config, llm, maxRetries);
@@ -413,6 +468,7 @@ function createLangChainMessagesHandlerInternal(
 
           // Runs one structured-output turn under its own `chat` child span and returns the raw usage.
           const runStructuredTurn = async (messages: BaseMessage[]) => {
+            signal?.throwIfAborted();
             const modelSpan = startModelSpan(config, parentContext);
             if (captureContent) {
               const turnInput = langChainSpanMessages(messages);
@@ -424,7 +480,7 @@ function createLangChainMessagesHandlerInternal(
             try {
               // biome-ignore lint/suspicious/noExplicitAny: LangChain BaseChatModel.withStructuredOutput is not in base class types
               const structuredModel = (baseModel as any).withStructuredOutput(normalizedSchema, { includeRaw: true });
-              const result = await structuredModel.invoke(messages);
+              const result = await structuredModel.invoke(messages, ...callOptions);
               // biome-ignore lint/suspicious/noExplicitAny: LangChain structured output raw response type is not public
               const rawUsage = ((result.raw as any)?.usage_metadata ?? {}) as Record<string, unknown>;
               if (captureContent) {
@@ -452,7 +508,7 @@ function createLangChainMessagesHandlerInternal(
             span.end();
             return {
               output: result.parsed as unknown,
-              usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output },
+              usage: toHandlerUsage(runUsage.total),
             };
           }
 
@@ -467,6 +523,7 @@ function createLangChainMessagesHandlerInternal(
           let steps = 0;
 
           while (true) {
+            signal?.throwIfAborted();
             const modelSpan = startModelSpan(config, parentContext);
             if (captureContent) {
               const turnInput = langChainSpanMessages(conversationMessages);
@@ -478,7 +535,7 @@ function createLangChainMessagesHandlerInternal(
             }
             let response: AIMessage;
             try {
-              response = (await toolModel.invoke(conversationMessages)) as AIMessage;
+              response = (await toolModel.invoke(conversationMessages, ...callOptions)) as AIMessage;
             } catch (err) {
               failSpan(modelSpan, err);
               throw err;
@@ -528,7 +585,7 @@ function createLangChainMessagesHandlerInternal(
                   toolSpan.end();
                   return new ToolMessage({ tool_call_id: tc.id ?? tc.name, content: toolResultString(result) });
                 } catch (err) {
-                  failSpan(toolSpan, err);
+                  failToolSpan(toolSpan, err, signal?.aborted);
                   throw err;
                 }
               }),
@@ -543,7 +600,7 @@ function createLangChainMessagesHandlerInternal(
           finishRootSpan(span, config, runUsage.total);
           span.setStatus({ code: SpanStatusCode.OK });
           span.end();
-          return { output, usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output } };
+          return { output, usage: toHandlerUsage(runUsage.total) };
         } catch (err) {
           // The turns that completed were billed, and the root is the only span a config-scoped
           // cost query can find them on.
@@ -574,6 +631,8 @@ function createLangChainMessagesHandlerInternal(
       const endedSpans = new Set<Span>();
       let openModelSpan: Span | undefined;
       const runUsage = createRunUsage();
+      // Aborts when the caller cancels the run (a shadow's timeout): a tool failing after it is `cancelled`.
+      const signal = reportSpentUsage(variables, runUsage);
 
       const initialMessages = buildMessages(config, userInput, variables, history);
       if (captureContent) {
@@ -626,6 +685,9 @@ function createLangChainMessagesHandlerInternal(
           // the terminal chunk reports it, and dropping it would make the streaming span omit a
           // finish reason where the blocking path emits the real one.
           let finishReasons: string[] | undefined;
+          // The streaming path rebuilds the assistant message from its chunks, so the Gemini thought
+          // signatures each chunk carries are collected here and put back on that message.
+          const thoughtSignatures: Record<string, unknown> = {};
 
           try {
             const chunkStream = await toolModel.stream(conversationMessages);
@@ -648,6 +710,10 @@ function createLangChainMessagesHandlerInternal(
                 accumulatedToolCalls = chunk.tool_calls;
               }
               finishReasons = langChainFinishReasons(chunk) ?? finishReasons;
+              const signatures = chunk.additional_kwargs?.[GEMINI_THOUGHT_SIGNATURES_KEY];
+              if (signatures && typeof signatures === 'object' && !Array.isArray(signatures)) {
+                Object.assign(thoughtSignatures, signatures);
+              }
             }
           } catch (err) {
             // The tracker matters here: the outer `catch` also fails `openModelSpan`, which still
@@ -714,7 +780,13 @@ function createLangChainMessagesHandlerInternal(
           }
 
           fullOutput = (fullOutput as string) + accumulatedContent;
-          const assistantMsg = new AIMessage({ content: accumulatedContent, tool_calls: accumulatedToolCalls });
+          const assistantMsg = new AIMessage({
+            content: accumulatedContent,
+            tool_calls: accumulatedToolCalls,
+            ...(Object.keys(thoughtSignatures).length > 0
+              ? { additional_kwargs: { [GEMINI_THOUGHT_SIGNATURES_KEY]: thoughtSignatures } }
+              : {}),
+          });
           conversationMessages.push(assistantMsg);
 
           const toolResults = await Promise.all(
@@ -733,7 +805,7 @@ function createLangChainMessagesHandlerInternal(
                 toolSpan.end();
                 return new ToolMessage({ tool_call_id: tc.id ?? tc.name, content: toolResultString(result) });
               } catch (err) {
-                failSpan(toolSpan, err);
+                failToolSpan(toolSpan, err, signal?.aborted);
                 throw err;
               }
             }),
@@ -752,7 +824,7 @@ function createLangChainMessagesHandlerInternal(
         yield {
           type: 'done' as const,
           output: fullOutputStr,
-          usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output },
+          usage: toHandlerUsage(runUsage.total),
         };
       } catch (err) {
         if (openModelSpan) failSpan(openModelSpan, err, endedSpans);

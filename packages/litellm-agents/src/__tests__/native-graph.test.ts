@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { trace } from '@opentelemetry/api';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { agentArgs, clientArgs, handoffs, modelArgs, mockRun, mockTool, mockTrack, runnerArgs, runnerListeners } =
@@ -384,6 +385,7 @@ describe('toLiteLLMAgents', () => {
       await toLiteLLMAgents(Promise.resolve(graphDefinition()), { client: {} as never, context }).invoke('q');
       expect(events()).toEqual([
         ['$ld:ai:graph:node', 'root'],
+        ['$ld:ai:generation:success', 'root'],
         ['$ld:ai:graph:node', 'leaf'],
         ['$ld:ai:graph:handoff_success', 'root'],
         ['$ld:ai:generation:success', 'leaf'],
@@ -397,6 +399,78 @@ describe('toLiteLLMAgents', () => {
       expect(totalTokens?.[3]).toBe(13);
     });
 
+    it('tracks each node entry under its own run id and the graph-level events under the graph run id', async () => {
+      mockRun.mockImplementation(async () => {
+        // The SDK's real order: agent_end fires only for the agent that gives the final output.
+        runnerListeners.agent_start?.({}, { name: 'root' });
+        runnerListeners.agent_handoff?.({}, { name: 'root' }, { name: 'leaf' });
+        runnerListeners.agent_start?.({}, { name: 'leaf' });
+        runnerListeners.agent_end?.({}, { name: 'leaf' }, 'graph answer');
+        return { finalOutput: 'graph answer', state: { usage: { inputTokens: 9, outputTokens: 4, totalTokens: 13 } } };
+      });
+      type Data = { runId: string; configKey: string; graphKey: string };
+      const nodeEvent = /^\$ld:ai:(generation:|duration:total$|tokens:|tool_call)/;
+      const nodeCalls = () => mockTrack.mock.calls.filter(([name]) => nodeEvent.test(name as string));
+      const graphCalls = () => mockTrack.mock.calls.filter(([name]) => (name as string).startsWith('$ld:ai:graph:'));
+      const span = {
+        setAttribute: vi.fn(),
+        addEvent: vi.fn(),
+        setStatus: vi.fn(),
+        recordException: vi.fn(),
+        end: vi.fn(),
+      };
+      const getTracer = vi.spyOn(trace, 'getTracer').mockReturnValue({
+        startActiveSpan: (_name: string, fn: (s: unknown) => unknown) => fn(span),
+      } as never);
+      const runner = toLiteLLMAgents(Promise.resolve(graphDefinition()), { client: {} as never, context });
+      try {
+        await runner.invoke('q');
+      } finally {
+        getTracer.mockRestore();
+      }
+
+      const graphRunId = span.setAttribute.mock.calls.find(([name]) => name === 'launchdarkly.run.id')?.[1];
+      expect(graphRunId).toEqual(expect.any(String));
+      expect(new Set(graphCalls().map(([, , data]) => (data as Data).runId))).toEqual(new Set([graphRunId]));
+      const runIdsByNode = new Map<string, Set<string>>();
+      for (const [, , raw] of nodeCalls()) {
+        const data = raw as Data;
+        expect(data.graphKey).toBe('litellm-graph');
+        expect(data.runId).not.toBe(graphRunId);
+        runIdsByNode.set(data.configKey, (runIdsByNode.get(data.configKey) ?? new Set()).add(data.runId));
+      }
+      expect([...runIdsByNode.keys()].sort()).toEqual(['leaf', 'root']);
+      expect(runIdsByNode.get('root')?.size).toBe(1);
+      expect(runIdsByNode.get('leaf')?.size).toBe(1);
+      expect(new Set(nodeCalls().map(([, , data]) => (data as Data).runId)).size).toBe(2);
+
+      // A second invocation mints two new node run ids and a new graph run id.
+      await runner.invoke('again');
+      const allNodeRunIds = new Set(nodeCalls().map(([, , data]) => (data as Data).runId));
+      const allGraphRunIds = new Set(graphCalls().map(([, , data]) => (data as Data).runId));
+      expect(allNodeRunIds.size).toBe(4);
+      expect(allGraphRunIds.size).toBe(2);
+      for (const id of allGraphRunIds) expect(allNodeRunIds.has(id)).toBe(false);
+    });
+
+    it('gives root → leaf → root three distinct node run ids, the re-entry minted at the handoff without a start hook', async () => {
+      mockRun.mockImplementation(async () => {
+        // Each handoff ends the node it leaves; agent_end fires only for the final agent.
+        // The leaf and the root's second entry come through handoffs with no start hook.
+        runnerListeners.agent_start?.({}, { name: 'root' });
+        runnerListeners.agent_handoff?.({}, { name: 'root' }, { name: 'leaf' });
+        runnerListeners.agent_handoff?.({}, { name: 'leaf' }, { name: 'root' });
+        runnerListeners.agent_end?.({}, { name: 'root' }, 'graph answer');
+        return { finalOutput: 'graph answer', state: { usage: { inputTokens: 9, outputTokens: 4, totalTokens: 13 } } };
+      });
+      await toLiteLLMAgents(Promise.resolve(graphDefinition()), { client: {} as never, context }).invoke('q');
+
+      type Data = { runId: string; configKey: string };
+      const successes = mockTrack.mock.calls.filter(([name]) => name === '$ld:ai:generation:success');
+      expect(successes.map(([, , data]) => (data as Data).configKey)).toEqual(['root', 'leaf', 'root']);
+      expect(new Set(successes.map(([, , data]) => (data as Data).runId)).size).toBe(3);
+    });
+
     it('tracks an invocation failure when setup fails before the run', async () => {
       const saved = process.env.LITELLM_BASE_URL;
       delete process.env.LITELLM_BASE_URL;
@@ -407,7 +481,10 @@ describe('toLiteLLMAgents', () => {
       } finally {
         if (saved !== undefined) process.env.LITELLM_BASE_URL = saved;
       }
-      expect(events()).toEqual([['$ld:ai:graph:invocation_failure', 'litellm-graph']]);
+      expect(events()).toEqual([
+        ['$ld:ai:graph:duration:total', 'litellm-graph'],
+        ['$ld:ai:graph:invocation_failure', 'litellm-graph'],
+      ]);
       expect(mockRun).not.toHaveBeenCalled();
     });
 
@@ -416,7 +493,80 @@ describe('toLiteLLMAgents', () => {
       await expect(
         toLiteLLMAgents(Promise.resolve(graphDefinition()), { client: {} as never, context }).invoke('q'),
       ).rejects.toThrow('proxy down');
-      expect(events()).toEqual([['$ld:ai:graph:invocation_failure', 'litellm-graph']]);
+      expect(events()).toEqual([
+        ['$ld:ai:graph:duration:total', 'litellm-graph'],
+        ['$ld:ai:graph:invocation_failure', 'litellm-graph'],
+      ]);
+    });
+
+    describe('a node that fails or is cancelled', () => {
+      const nodeEvents = (key: string) =>
+        mockTrack.mock.calls
+          .filter(
+            ([name, , data]) =>
+              (data as { configKey: string }).configKey === key && !String(name).startsWith('$ld:ai:graph:'),
+          )
+          .map(([name, , , value]) => [name, value]);
+
+      /** Root runs a turn (live usage 30/4) and hands off; the leaf then fails with `error`. */
+      const failInLeaf = (error: unknown, leafSpent = { inputTokens: 0, outputTokens: 0 }) => {
+        mockRun.mockImplementation(async () => {
+          const runCtx = { usage: { inputTokens: 0, outputTokens: 0 } };
+          runnerListeners.agent_start?.(runCtx, { name: 'root' });
+          runCtx.usage.inputTokens = 30;
+          runCtx.usage.outputTokens = 4;
+          runnerListeners.agent_handoff?.(runCtx, { name: 'root' }, { name: 'leaf' });
+          runCtx.usage.inputTokens += leafSpent.inputTokens;
+          runCtx.usage.outputTokens += leafSpent.outputTokens;
+          throw error;
+        });
+      };
+
+      it('reports the failing node with what it spent since it was entered, and keeps the earlier success', async () => {
+        failInLeaf(Object.assign(new Error('rate limited'), { status: 429 }), { inputTokens: 12, outputTokens: 3 });
+
+        await expect(
+          toLiteLLMAgents(Promise.resolve(graphDefinition()), { client: {} as never, context }).invoke('q'),
+        ).rejects.toThrow('rate limited');
+
+        expect(nodeEvents('root')).toEqual([['$ld:ai:generation:success', 1]]);
+        expect(nodeEvents('leaf')).toEqual([
+          ['$ld:ai:duration:total', expect.any(Number)],
+          ['$ld:ai:generation:error', 1],
+          ['$ld:ai:tokens:total', 15],
+          ['$ld:ai:tokens:input', 12],
+          ['$ld:ai:tokens:output', 3],
+        ]);
+        expect(events().slice(-2)).toEqual([
+          ['$ld:ai:graph:duration:total', 'litellm-graph'],
+          ['$ld:ai:graph:invocation_failure', 'litellm-graph'],
+        ]);
+      });
+
+      it('sends no node token events for a node that failed before any usage', async () => {
+        failInLeaf(new Error('proxy down'));
+
+        await expect(
+          toLiteLLMAgents(Promise.resolve(graphDefinition()), { client: {} as never, context }).invoke('q'),
+        ).rejects.toThrow();
+
+        expect(nodeEvents('leaf').map(([name]) => name)).toEqual(['$ld:ai:duration:total', '$ld:ai:generation:error']);
+      });
+
+      it('reports a cancelled node as a failure', async () => {
+        failInLeaf(Object.assign(new Error('aborted'), { name: 'AbortError' }), { inputTokens: 2, outputTokens: 0 });
+
+        await expect(
+          toLiteLLMAgents(Promise.resolve(graphDefinition()), { client: {} as never, context }).invoke('q'),
+        ).rejects.toThrow('aborted');
+
+        expect(nodeEvents('leaf').map(([name]) => name)).toEqual([
+          '$ld:ai:duration:total',
+          '$ld:ai:generation:error',
+          '$ld:ai:tokens:total',
+          '$ld:ai:tokens:input',
+        ]);
+      });
     });
 
     it('tracks nothing without a context', async () => {

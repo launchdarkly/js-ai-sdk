@@ -203,9 +203,18 @@ export async function traceHandlerCall<T>(
   });
 }
 
+/** The configured provider, lower-cased, with Bedrock and Gemini as their semconv values `aws.bedrock` and `gcp.gemini`. */
 const providerName = (config: AiConfigRep): string => {
   const name = (config.provider as { name?: unknown } | undefined)?.name;
-  return typeof name === 'string' ? name.toLowerCase() : '';
+  const provider = typeof name === 'string' ? name.toLowerCase() : '';
+  switch (provider) {
+    case 'bedrock':
+      return 'aws.bedrock';
+    case 'gemini':
+      return 'gcp.gemini';
+    default:
+      return provider;
+  }
 };
 
 const modelName = (config: AiConfigRep): string => {

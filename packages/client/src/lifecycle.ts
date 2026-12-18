@@ -1,5 +1,5 @@
 import { context, propagation, trace } from '@opentelemetry/api';
-import { ConversationIdSpanProcessor } from './conversation.js';
+import { ConversationIdSpanProcessor, contextManagerStoresValues } from './conversation.js';
 import {
   describeImportFailure,
   isEsmInteropError,
@@ -59,6 +59,89 @@ let ownedOtelGlobals: OtelGlobals = NO_OTEL_GLOBALS;
  */
 let telemetryTeardowns = 0;
 
+/** Where every copy of `@opentelemetry/api` 1.x in the process keeps the globals it registers. */
+const OTEL_API_REGISTRY = Symbol.for('opentelemetry.js.api.1');
+
+/** Reset by `shutdownTelemetry`, so each init/shutdown cycle can report it once. */
+let warnedAboutUnreadableOtelApi = false;
+
+/**
+ * Whether config evaluations can stop checking the OTel globals: this SDK has warned, or both the
+ * tracer provider and the context manager are registered and usable. Each global is one-shot, so
+ * neither can change until it is disabled. Reset by `shutdownTelemetry`.
+ */
+let otelApiCheckSettled = false;
+
+/** Which OTel globals this SDK's copy of `@opentelemetry/api` cannot use, and who registered them. */
+interface OtelApiSkew {
+  /** The version of the API that holds the OTel registry. */
+  version: string;
+  /** This SDK's spans are no-ops, and every `feature_flag` event on them is dropped. */
+  tracer: boolean;
+  /** `context.active()` is always the root, so nothing this SDK keeps in the context survives. */
+  context: boolean;
+}
+
+/**
+ * Which OTel globals this SDK's copy of `@opentelemetry/api` cannot use, when
+ * another copy holds the OTel registry; `undefined` when it can use them all.
+ *
+ * Every copy shares the registry, but a copy reads it only when the copy that
+ * created it is the same minor version or newer, and registers into it only
+ * when the versions match exactly. Neither refusal logs anywhere a user would
+ * see. An unreadable tracer provider drops every span and `feature_flag` event
+ * this SDK emits; a context manager it can neither read nor register leaves
+ * `context.active()` always the root, so spans stop nesting and lose the
+ * conversation ID, even while a readable provider still exports them.
+ *
+ * Only a version mismatch counts, not a global nobody registered. A registered
+ * global is unusable when this copy resolves something else in its place. With
+ * `owned` (the registrations this SDK just attempted), a refused one is unusable
+ * too when nothing held it, since only a version mismatch refuses that.
+ */
+function otelApiSkew(owned?: OtelGlobals): OtelApiSkew | undefined {
+  // biome-ignore lint/suspicious/noExplicitAny: the registry is an untyped, process-global object
+  const registry = (globalThis as any)[OTEL_API_REGISTRY];
+  if (registry?.version == null) return undefined;
+  const tracerUnusable =
+    registry.trace != null ? trace.getTracerProvider() !== registry.trace : owned !== undefined && !owned.trace;
+  const contextUnusable =
+    registry.context != null ? !owned?.context && !contextManagerStoresValues() : owned !== undefined && !owned.context;
+  return tracerUnusable || contextUnusable
+    ? { version: String(registry.version), tracer: tracerUnusable, context: contextUnusable }
+    : undefined;
+}
+
+/**
+ * Warns, once per init/shutdown cycle, when this SDK cannot use the OTel
+ * globals; see {@link otelApiSkew}. Returns what it found, so the caller can
+ * skip a warning that would misdirect.
+ */
+function warnIfOtelApiUnreadable(owned?: OtelGlobals): OtelApiSkew | undefined {
+  const skew = otelApiSkew(owned);
+  if (skew === undefined) return undefined;
+  if (!warnedAboutUnreadableOtelApi) {
+    warnedAboutUnreadableOtelApi = true;
+    const effect = skew.tracer
+      ? "and this SDK's copy of the API cannot use them, so its spans and their feature_flag events " +
+        'are dropped and AI Configs will show no traces from this process.'
+      : "and this SDK's copy of the API cannot use a context manager there. " +
+        'Its spans still reach the tracer provider, if one is registered, but the active context is ' +
+        'always empty: they do not nest under the active span or one another, and they lose the ' +
+        'conversation ID and other attributes this SDK keeps in the context.';
+    // biome-ignore lint/suspicious/noConsole: OTel reports neither refusal anywhere a user would see
+    console.warn(
+      `[LaunchDarkly] The OpenTelemetry globals were registered by @opentelemetry/api ${skew.version}, ` +
+        effect +
+        ' A copy of the API reads the globals only when they were registered by the same minor ' +
+        'version or newer, and adds its own only when the versions match exactly. Run ' +
+        '`npm ls @opentelemetry/api` to find the other copy, and make the application resolve a ' +
+        'single version.',
+    );
+  }
+  return skew;
+}
+
 const LD_OTEL_PEER_DEPS = [
   '@opentelemetry/sdk-trace-node',
   '@opentelemetry/sdk-trace-base',
@@ -113,6 +196,10 @@ async function setupTelemetry(options: InitBaseClientOptions, sdkKey: string): P
       warnEsmExternalizationOnce(moduleNameFromError(err, 'an OpenTelemetry SDK package'), err);
       return;
     }
+    // Another library's tracing is the only way this SDK's spans can leave the process, and when
+    // it is unusable, installing these packages would not help: under API 1.10 they cannot even
+    // install, since OTel SDK 2.x peers on `@opentelemetry/api <1.10.0`.
+    if (warnIfOtelApiUnreadable()) return null;
     // biome-ignore lint/suspicious/noConsole: intentional warning when optional OTel peer deps are missing
     console.warn(
       '[LaunchDarkly] Telemetry is disabled because one or more OpenTelemetry SDK ' +
@@ -173,7 +260,8 @@ async function setupTelemetry(options: InitBaseClientOptions, sdkKey: string): P
     ),
   };
   if (!owned.context) contextManager.disable();
-  if (!owned.trace) {
+  // Spans do reach that provider unless this SDK cannot read it, which the skew warning reports.
+  if (!warnIfOtelApiUnreadable(owned)?.tracer && !owned.trace) {
     // biome-ignore lint/suspicious/noConsole: OTel's own refusal goes to its diag logger, which is unset by default
     console.warn(
       '[LaunchDarkly] An OpenTelemetry tracer provider was already registered by something ' +
@@ -217,6 +305,8 @@ export async function waitForTelemetry(timeoutMs = 5000): Promise<void> {
  */
 export async function shutdownTelemetry(): Promise<void> {
   resetEsmExternalizationWarning();
+  warnedAboutUnreadableOtelApi = false;
+  otelApiCheckSettled = false;
   // Counted even with no provider yet: see `telemetryTeardowns`.
   telemetryTeardowns++;
   const provider = tracerProvider;
@@ -290,6 +380,13 @@ interface Singleton {
    * the in-flight attempt installs a passed client rather than building one.
    */
   passedClientAttempt?: Promise<LDClientInterface> | null;
+  /** Counts every install and removal of `client`, so a run can tell that its client was replaced. */
+  clientEpoch?: number;
+}
+
+function setClient(singleton: Singleton, client: LDClientInterface | null): void {
+  singleton.client = client;
+  singleton.clientEpoch = (singleton.clientEpoch ?? 0) + 1;
 }
 
 function getSingleton(): Singleton {
@@ -528,7 +625,7 @@ function startInit(singleton: Singleton, options?: InitBaseClientOptions): Promi
       }
       throw new Error(ABANDONED);
     }
-    singleton.client = client;
+    setClient(singleton, client);
     return client;
   });
   singleton.initPromise = attempt;
@@ -562,7 +659,7 @@ function startPassedClient(
       // Only `shutdown()` replaces this attempt: every other call joins it.
       throw new Error(ABANDONED);
     }
-    singleton.client = client;
+    setClient(singleton, client);
     return client;
   });
   singleton.initPromise = attempt;
@@ -586,7 +683,8 @@ export async function shutdown(): Promise<void> {
   // and an init can be in flight without one, so shutdown() always leaves the
   // next initClient() starting from scratch. Dropping the init promise abandons
   // that attempt: it closes its own client when it finishes (see `startInit`).
-  runShutdownHooks();
+  // Run synchronously, before any await; what a hook still has to send is awaited below.
+  const hooksDone = runShutdownHooks();
   singleton.initPromise = null;
   // With or without a client: `configure` does not need one, so its defaults and the invocation
   // lock are reset here, before any await, on the same path as the rest of the singleton state.
@@ -594,11 +692,14 @@ export async function shutdown(): Promise<void> {
   // Null the singleton before teardown so that any failure mid-flight still
   // leaves the process in a state where a second shutdown() call is a no-op.
   const client = singleton.client;
-  singleton.client = null;
+  setClient(singleton, null);
   if (client) {
     resetAiSdkInfo();
     resetSdkUsage();
   }
+  // A hook's pending work, such as code-defined runs ended by shutdown, sends its events and ends
+  // its spans before telemetry shuts down and the client is flushed.
+  await hooksDone;
   // With or without a client: an in-flight init has already built its
   // provider, and the next init would otherwise reuse it with the old options.
   await shutdownTelemetry();
@@ -674,14 +775,46 @@ export async function inspectConfigInternal(key: string, context: LDContext): Pr
 /** `skillTools: false` skips the skill-tool merge, for configs that are never offered tools (judges). */
 export type ParseVariationOptions = { skillTools?: boolean };
 
+/**
+ * @internal Evaluates and parses an AI Config variation. With `withShadows`, it also reads the
+ * evaluation reason and returns the variation's `shadowConfiguration` apart, so the served config
+ * and value never carry it.
+ */
 export const extractVariation = async (
   key: string,
   userContext: LDContext,
-  { existingClientOnly = false, ...options }: ParseVariationOptions & { existingClientOnly?: boolean } = {},
-): Promise<{ config: AiConfigRep; meta: VariationMeta; value: unknown }> => {
-  const { value } = await fetchVariation(key, userContext, { existingClientOnly });
-  return parseVariation(key, value, options);
+  {
+    existingClientOnly = false,
+    withShadows = false,
+    ...options
+  }: ParseVariationOptions & { existingClientOnly?: boolean; withShadows?: boolean } = {},
+): Promise<{
+  config: AiConfigRep;
+  meta: VariationMeta;
+  value: unknown;
+  shadowConfiguration?: unknown;
+  reason?: unknown;
+}> => {
+  const { value, reason } = await fetchVariation(key, userContext, { existingClientOnly, withReason: withShadows });
+  if (!withShadows || !value || typeof value !== 'object' || Array.isArray(value)) {
+    return parseVariation(key, value, options);
+  }
+  const { shadowConfiguration, ...variation } = value as Record<string, unknown>;
+  return { ...parseVariation(key, variation, options), shadowConfiguration, reason };
 };
+
+/**
+ * @internal Marks the client as it is now. The getter it returns gives the live client only until
+ * a client is installed or removed, and `undefined` from then on, so a run that outlives
+ * `shutdown()` can drop its events instead of sending them to a client started after it began.
+ */
+export function liveClientScope(): () => LDClientInterface | undefined {
+  const epoch = getSingleton().clientEpoch;
+  return () => {
+    const singleton = getSingleton();
+    return singleton.clientEpoch === epoch ? (singleton.client ?? undefined) : undefined;
+  };
+}
 
 /** @internal The live client, or `undefined` when none is set. Never starts one. */
 export function existingClient(): LDClientInterface | undefined {
@@ -704,18 +837,32 @@ type DetailClient = LDClientInterface & {
 export async function fetchVariation(
   key: string,
   userContext: LDContext,
-  { withReason = false, existingClientOnly = false }: { withReason?: boolean; existingClientOnly?: boolean } = {},
+  {
+    withReason = false,
+    existingClientOnly = false,
+    defaultValue = { enabled: false },
+  }: { withReason?: boolean; existingClientOnly?: boolean; defaultValue?: unknown } = {},
 ): Promise<{ value: unknown; reason?: unknown }> {
   if (existingClientOnly) {
     if (!existingClient()) throw new Error('No live LaunchDarkly client.');
   } else {
     await initClient();
   }
+  // `setupTelemetry` can only check the globals that exist when it runs. Checked again here, ahead
+  // of the spans this evaluation leads to, so a library that registers its tracing later is
+  // reported too, until the check settles (see `otelApiCheckSettled`).
+  if (!otelApiCheckSettled) {
+    // biome-ignore lint/suspicious/noExplicitAny: the registry is an untyped, process-global object
+    const registry = (globalThis as any)[OTEL_API_REGISTRY];
+    otelApiCheckSettled =
+      warnIfOtelApiUnreadable(tracerProvider ? ownedOtelGlobals : undefined) !== undefined ||
+      (registry?.trace != null && registry?.context != null);
+  }
   const client = getClient() as DetailClient;
   if (withReason && client.variationDetail) {
-    return client.variationDetail(key, userContext, { enabled: false });
+    return client.variationDetail(key, userContext, defaultValue);
   }
-  return { value: await client.variation(key, userContext, { enabled: false }) };
+  return { value: await client.variation(key, userContext, defaultValue) };
 }
 
 /** @internal Parses a raw variation value into its config and meta, and keeps the value. */

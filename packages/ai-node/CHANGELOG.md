@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.1.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-node-1.0.2...@launchdarkly/ai-node-1.1.0) (2026-12-17)
+
+
+### Features
+
+* **shadow-requests:** run shadow requests from config() ([#275](https://github.com/launchdarkly/js-ai-sdk/issues/275)) ([99b3032](https://github.com/launchdarkly/js-ai-sdk/commit/99b3032b830fcfdd2368289dc2b01bbb5c486c76))
+
+
+### Bug Fixes
+
+* warn when the OTel globals are unreadable and make @opentelemetry/api a peer dependency ([#260](https://github.com/launchdarkly/js-ai-sdk/issues/260)) ([4b472e3](https://github.com/launchdarkly/js-ai-sdk/commit/4b472e36a134a500c81d32d0226521693fd677f6))
+* with Yarn or npm 6, add @opentelemetry/api to your application, because it is a required peer dependency ([#260](https://github.com/launchdarkly/js-ai-sdk/issues/260)) ([4b472e3](https://github.com/launchdarkly/js-ai-sdk/commit/4b472e36a134a500c81d32d0226521693fd677f6))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @launchdarkly/ai-server bumped from ^1.2.0 to ^1.3.0
+
+## [1.0.2](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-node-1.0.1...@launchdarkly/ai-node-1.0.2) (2026-12-02)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @launchdarkly/ai-server bumped from ^1.1.0 to ^1.2.0
+
 ## [1.0.1](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-node-1.0.0...@launchdarkly/ai-node-1.0.1) (2026-11-12)
 
 

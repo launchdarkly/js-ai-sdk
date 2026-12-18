@@ -11,7 +11,7 @@ All handler packages (`@launchdarkly/ai-*`) depend on this package.
 ### Without telemetry
 
 ```bash
-npm install @launchdarkly/ai-server dotenv
+npm install @launchdarkly/ai-server @opentelemetry/api dotenv
 ```
 
 `@launchdarkly/node-server-sdk` is an optional peer dependency — include it for standard Node.js, or pass a pre-initialized client from another LD SDK (e.g. `@launchdarkly/vercel-server-sdk`) to `initClient(client)` for edge runtimes.
@@ -23,7 +23,7 @@ The SDK works fully without the OpenTelemetry packages — feature flags evaluat
 To export traces to the LaunchDarkly Observability dashboard (or any OTLP-compatible backend), install [`@launchdarkly/ai-otel`](../ai-otel/README.md), which bundles the OTel SDK peer dependencies:
 
 ```bash
-npm install @launchdarkly/ai-server @launchdarkly/ai-otel dotenv
+npm install @launchdarkly/ai-server @launchdarkly/ai-otel @opentelemetry/api dotenv
 ```
 
 No code changes are required — `initClient()` detects the packages at runtime and sets up the tracer provider automatically.
@@ -167,13 +167,15 @@ const result3 = await caller.invoke('Can you give me an example?', { kind: 'user
 await shutdown();
 ```
 
+**Failed and cancelled calls.** Each call sends `$ld:ai:duration:total` once, then `$ld:ai:generation:success` or `$ld:ai:generation:error` once. A call your app cancels is a failure: an abort the handler raises (an `AbortError`, or the OpenAI or Anthropic SDK's `APIUserAbortError`), or a `stream()` you stop reading before its `done` event, by `break`, `return()`, or a throw in the loop body. A cancelled call's handler root span ends with status ERROR, `error.type` `cancelled` and `launchdarkly.run.cancelled: true`. Every other failure's root span carries `error.type`, the error's class name, and `http.response.status_code` when the error has one. Tokens a call spent before it failed or was cancelled were billed, so it also sends `$ld:ai:tokens:total`, `$ld:ai:tokens:input` and `$ld:ai:tokens:output` once for them, and the root span carries the same usage: a stream that reported usage and then errored, or an agent run whose first model turn succeeded and whose second failed. A call that fails before any model turn reports usage sends no token events. Agent graph nodes follow the same rules under each node's own run id, both in `graph()` and in the framework-native runners, and a failed or cancelled graph run sends `$ld:ai:graph:duration:total` and `$ld:ai:graph:invocation_failure` once, with `error.type` on the `launchdarkly.graph` span. A handler you call directly, outside `config()`, also ends the spans of a stream you abandon with status ERROR, `error.type` `cancelled` and `launchdarkly.run.cancelled: true`, but sends no events.
+
 **Judges see the tool calls.** A judge attached to the config is shown, in `{{message_history}}`, the user input, then the tools the config offered and every call the handler made to them, then the response, then the format instructions. That lets a rubric grade how the answer was reached, not only the text. Only the config's own tools are listed, not the rest of a registry, and a `NativeTool` is left out because the provider runs it where the SDK cannot see it. A config with no tools gets the history it had before. With `skipJudges: true`, each `JudgeTask` carries `userInput` and the rendered `trajectory`, so `runJudge` shows a deferred judge the same history. In a graph, each node's judge sees that node's calls; a `graphJudge` sees none, because it grades the answer of the whole run.
 
 ### `graph(key, options)`
 
 Runs a multi-agent workflow defined in a LaunchDarkly agent graph flag. The SDK uses a **model-driven router**: it starts at the root node, presents outgoing edges as handoff choices to the model, and follows whichever edge the model selects — threading both the original user request and the previous node's response into each subsequent node. The loop terminates when the model produces a final answer, a leaf is reached, a cycle is detected, or the step cap is hit.
 
-Each node runs through the same tracked path as `config().invoke()`, so every node emits its own telemetry and judges, tagged with the graph key. Graph-level `$ld:ai:graph:*` events wrap the full run.
+Each node runs through the same tracked path as `config().invoke()`, so every node emits its own telemetry and judges, tagged with the graph key. Graph-level `$ld:ai:graph:*` events wrap the full run. A failed or cancelled run, including a `stream()` you stop reading before its `done` event, sends `$ld:ai:graph:duration:total` and then `$ld:ai:graph:invocation_failure` once, and its `launchdarkly.graph` span ends with status ERROR and `error.type` (`cancelled` for a cancellation). A node that failed or was cancelled sends its own `$ld:ai:generation:error` and the tokens it spent, and nodes that already finished keep their success.
 
 ```ts
 import { graph, shutdown } from '@launchdarkly/ai-server';
@@ -690,16 +692,16 @@ Import every name in this section from `@launchdarkly/ai-server` (or `@launchdar
 
 An evaluation from code runs a dataset through your own code and reports the results to LaunchDarkly. One `run()` call:
 
-1. reconciles a **stable evaluation** by `key` on `…/offline-evaluations`, then creates a new run;
+1. reconciles a **stable evaluation** by `key` (`@launchdarkly/ai-server` 1.2.0 or later) on `…/offline-evaluations`, then creates a new run;
 2. **generates**: calls your handler once per dataset row;
 3. **evaluates**: scores each generated output against your criteria, LaunchDarkly AI Judges and local scorer functions, if you pass any;
 4. waits for LaunchDarkly to account for every row, and returns the outcome.
 
-Reuse the same `key` across CI runs so trends and history stay attached to one evaluation. Keys must match `^[a-z0-9][a-z0-9._-]*$` and be at most 128 characters (checked before any network I/O). On first use the SDK GETs by key and POSTs create with `key` + `name` on a miss; every reuse PATCHes the full desired config snapshot in place — without rewriting `name`, so a renamed evaluation keeps its display name — and the server no-ops when nothing changed (never PUT). Each `run()` still starts a new run.
+Reuse the same `key` across CI runs so trends and history stay attached to one evaluation. Keys must match `^[a-z0-9][a-z0-9._-]*$` and be at most 128 characters (checked before any network I/O). On first use the SDK GETs by key and POSTs create with `key` + `name` on a miss; every reuse PATCHes the full desired config snapshot in place — without rewriting `name`, so a renamed evaluation keeps its display name — and the server no-ops when nothing changed (never PUT). A 429, a 5xx, a timeout or a network error on the PATCH is retried, up to 3 times. Each `run()` still starts a new run.
 
-Results reach LaunchDarkly only as SDK events. LaunchDarkly rules on each row and on the run; the SDK reports scores and never computes a verdict itself.
+Results reach LaunchDarkly only as SDK events. LaunchDarkly rules on each row and on the run. The SDK reports the scores and returns LaunchDarkly's verdict; it never computes one itself.
 
-Each row is also exported as one trace on the tracer provider `initClient()` registered: a `launchdarkly.dataset_row` root with the generation, its tool calls and each criterion's `evaluate` span beneath it, all sharing the row's `gen_ai.conversation.id`. A provider handler traces its own call; for a plain function the runner writes the `chat` and `execute_tool` spans. By default the transcript is sent: prompts, the row input, model output, tool arguments and results, judge prompts and completions, and judge explanations are written on the spans, the evaluation spans included. Setting `captureContent: false` on a handler removes them for that handler's calls, on the evaluation spans too, and `configure({ options: { captureContent: false } })` removes them for every handler that does not say otherwise. A plain function has no handler flag, so its runner-written spans follow the `configure()` default. The result events never carry the transcript.
+Each row is also exported as one trace on the tracer provider `initClient()` registered: a `launchdarkly.dataset_row` root with the generation, its tool calls and each criterion's `evaluate` span beneath it, all sharing the row's `gen_ai.conversation.id`. A provider handler traces its own call; for a plain function the runner writes the `chat` and `execute_tool` spans. By default the transcript is sent: prompts, the row input, model output, tool arguments and results, judge prompts and completions, and judge explanations are written on the spans, the evaluation spans included. Setting `captureContent: false` on a handler removes them for that handler's calls, on the evaluation spans too, and `configure({ options: { captureContent: false } })` removes them for every handler that does not say otherwise. A plain function has no handler flag, so its runner-written spans follow the `configure()` default. The result events never carry the transcript. The row root's `gen_ai.operation.name` is `invoke_workflow`, so a failed row reads as a failed run even when every span under it succeeded. Each criterion's score is a `gen_ai.evaluation.result` event on its `evaluate` span, with `launchdarkly.evaluation.score.min` `0` and `launchdarkly.evaluation.score.max` `1`.
 
 ```ts
 import { createOpenAIMessagesHandler } from '@launchdarkly/ai-openai-messages';
@@ -815,7 +817,7 @@ const lookupOrder = new EvalTool(
 await evals.run({ /* … */ tools: [searchDocs, lookupOrder] });
 ```
 
-The handler receives the same `{ key: implementation }` map either way. The array is checked before any request: a blank or uppercase key, a key listed twice (compared without case), a schema that is not a plain JSON object, or an implementation that is not a function each throw. A `NativeTool` works only as a library tool, because the provider supplies its schema.
+The handler receives the same `{ key: implementation }` map either way. The array is checked before any request: a blank or uppercase key, a key listed twice (compared without case), a schema that is not a plain JSON object, or an implementation that is not a function each throw. A tool implementation that throws or rejects does not fail the row: the model gets `Error: <Type>: <message>` as the tool result. A `NativeTool` works only as a library tool, because the provider supplies its schema.
 
 #### Scoring with judges and scorers
 
@@ -875,6 +877,23 @@ Tool calls made while producing the response, in order:
 
 At most 50 calls per row are listed, and each argument list or result is cut at 2000 characters. Calls past the limit still run and are counted. A `NativeTool` runs inside the provider, so it is not listed.
 
+#### Link the run to GitHub
+
+> **Requires `@launchdarkly/ai-server` 1.3.0 or later** (or `@launchdarkly/ai-node` 1.1.0 or later). Earlier versions do not record the GitHub source of a run.
+
+In GitHub Actions, `run()` records the repository, commit and pull request the run came from, so a run in LaunchDarkly can be traced back to the change that produced it. It reads `GITHUB_REPOSITORY`, `GITHUB_SHA`, and the pull request number from `GITHUB_REF` (`refs/pull/<n>/merge`) or from `pull_request.number` in the event payload at `GITHUB_EVENT_PATH`. A run with any of these is recorded with source `github`. Nothing else about the run changes.
+
+Pass `github` to set the fields yourself. A field set here overrides the detected value, and outside GitHub Actions only the fields set here are sent. Pass `github: false` to turn detection off and record an ordinary API run.
+
+```typescript
+await evals.run({
+  /* … */
+  github: { repository: 'acme/support-bot', commitSha: '3f2a9c1', pullRequestNumber: 42 },
+});
+```
+
+`repository` is `owner/name` (at most 200 characters), `commitSha` a lowercase hex SHA of 7 to 64 characters, and `pullRequestNumber` an integer from 1 to 2147483647. A value you pass that breaks these rules throws before any network I/O. A detected value that breaks them is dropped, so detection never fails a run.
+
 #### Results and events
 
 Each generated row sends one `$ld:ai:offline-evals:generation` event, and each `(row, criterion)` pair one `$ld:ai:offline-evals:criterion` event. Events carry the run and row identity, the output or error, usage, timings and a stable `eventId`. They do not repeat the row's input, expected output, variables or metadata, which the dataset already holds. Events are flushed in batches of at most 500 and before the run is polled. No feature flag gates them.
@@ -885,25 +904,86 @@ A timeout almost always means LaunchDarkly did not receive some events, not that
 
 ---
 
-### Shadow requests (experimental)
+### Code-defined prompts: `resolvePrompt`
 
-A shadow request runs another variation of an AI Config on the same input as the variation you serve, so you can compare it on the normal AI metrics without showing its answer to anyone. You set up shadows on a targeting rule or the fallthrough in LaunchDarkly. The SDK runs them only where you call `shadowConfig()` instead of `config()`.
+When you keep a prompt in code and publish it to an AI Config variation with `ldcli sync prompts link`, pass it through `resolvePrompt` to get runtime control over it. Without that call, a synced prompt gets offline evaluations and visibility only. The code's prompt is the default, and LaunchDarkly decides per request, as with a feature flag. You keep calling your provider yourself. For an OpenAI Agents agent, Claude Agent SDK options or a LangChain prompt, use `resolveOpenAIAgent`, `resolveClaudeAgentOptions` or `resolveLangChainPrompt` from that framework's package instead.
 
 ```ts
-import { shadowConfig } from '@launchdarkly/ai-server/experimental';
+import { resolvePrompt } from '@launchdarkly/ai-server';
 
-const support = shadowConfig({ key: 'support-agent', handler: [openaiHandler, anthropicHandler] });
+const resolved = await resolvePrompt(SYSTEM_PROMPT, {
+  key: 'support-prompt',
+  context,
+  linkedVariation: 'code', // the variation ldcli sync prompts link publishes this prompt to
+  model: 'gpt-4o',
+  provider: 'OpenAI',
+});
+const completion = await resolved.track(
+  () =>
+    openai.chat.completions.create({
+      model: resolved.model ?? 'gpt-4o',
+      messages: [
+        { role: 'system', content: resolved.prompt },
+        { role: 'user', content: question },
+      ],
+      ...resolved.parameters,
+    }),
+  { input: question },
+);
+```
+
+| LaunchDarkly serves | `resolvePrompt` returns | Tracked |
+| --- | --- | --- |
+| `linkedVariation`, owned by code (`_ldMeta.managedInCode` is `true` or absent) | The code's prompt, unchanged, with `source: 'linked'`. LaunchDarkly's copy is never applied to it, even when the two differ | Yes, under the linked variation |
+| `linkedVariation`, owned by LaunchDarkly (`_ldMeta.managedInCode` is `false`, for example after `ldcli sync prompts detach`) | LaunchDarkly's content, exactly as for another variation, with `source: 'variation'`. Logged once at info per variation version | Yes, under the linked variation |
+| Another variation, such as an experiment arm or a guarded rollout's candidate | That variation's prompt, rendered with `variables` and `ldContext`, in the shape you passed, with its model, provider and parameters merged over yours, and `source: 'variation'`. Only the config's model settings (temperature, token limits, stop sequences, reasoning and the like) are returned as parameters; credentials, endpoints and headers in the config never are | Yes, under that variation |
+| Nothing the code can run: the config is off, missing, invalid, or the client is unreachable | Your own values, with `source: 'fallback'` | No. The condition is logged once |
+
+- **`linkedVariation` is required.** An empty value rejects, as a programming error. The only other arguments that reject are `skipJudges` or `skipShadows` without their callback, and `skipShadows` without `handlers`. A served variation whose key differs only by case is another variation.
+- **Who owns the linked variation** is read from `_ldMeta.managedInCode` on every evaluation. Only an explicit `false` hands it to LaunchDarkly; a missing field or a value that is not a boolean means the code owns it, so payloads from older servers and caches keep running the code. A detach therefore needs no app change: the same call starts running LaunchDarkly's content, and later edits to it reach production with no deploy.
+- **No kill switch.** A turned-off config runs your code. To stop it from LaunchDarkly, check `inspectConfig` yourself.
+- **Drift.** When the code-owned linked variation is served and its prompt or model differs from yours, the root span carries `launchdarkly.code.drift = true`, and the SDK logs at info once per variation version. Your prompt still runs. A linked run's events and root span name your model, the one that ran, not the variation's, and leave out the variation's model-config key.
+- **`track(call, { input, history })`** runs your provider call as one run: one `runId`, the `$ld:ai:*` events `config().invoke()` sends, and an `invoke_agent` span with one `chat` child, under the span that is current. It returns the call's response unchanged, or rejects with its error. Usage and output are read from OpenAI Chat Completions and Responses, Anthropic Messages, Bedrock Converse and LangChain `AIMessage` responses. A call that rejects has no response to read usage from, so its failed run sends no token events. On `fallback`, `track` runs the call and records nothing. Tracking never fails the call.
+- **Shadows run on `input` and `history`.** A shadow runs the candidate variation on the `input` you pass to `track`, plus `history`, the conversation's earlier turns, when you pass it. It never gets the resolved prompt's messages, which on another variation are its template turns, not conversation.
+- **A variation with no prompt keeps yours.** When the served variation defines no prompt (no instructions or messages, as a classifiers-only variation has, empty instructions, or no system text for an instruction string), `resolvePrompt` returns your prompt, still tracked under that variation with its model and parameters. A variation that is invalid for any other reason falls back.
+- **Judges and shadows** of the served variation run in the background once the call succeeds, after `track` has returned. They need `handlers`, and shadows need `input` too. `skipJudges` with `onJudgeTask`, and `skipShadows` with `onShadowTask`, hand you each task for `runJudge` / `runShadow` instead. A judge task needs no `handlers`, since you pass them to `runJudge`. `skipShadows` needs `handlers` (`resolvePrompt` rejects without them), so a shadow task you're handed always has something to run on; a framework package's own handler counts, and shadows are checked only against the handlers you pass.
+- **Content capture** follows `captureContent`, or the process setting (`configure()`) when it is not set.
+- **Timeouts are in seconds.** `shadowTimeoutSeconds` (default 30) is how long each shadow may run. `runTimeoutSeconds` (default 600) is how long a framework run may go without reporting anything (a model turn, a tool call or its result) before it is ended as a failure, so it counts from the run's last signal, not its start, and a long run that keeps reporting stays open. `track` and LangChain's root chain report every end exactly, so the prompt and LangChain forms accept it and ignore it: a provider call that runs longer is never ended early. Each must be a finite number greater than 0 and at most 2147483.647, or the call rejects with a `RangeError`.
+
+---
+
+### Shadow requests
+
+> **Requires `@launchdarkly/ai-server` 1.3.0 or later** (or `@launchdarkly/ai-node` 1.1.0 or later). Earlier versions do not run shadow requests from `config()`.
+
+A shadow request runs another variation of an AI Config on the same input as the variation you serve, so you can compare it with the served variation without showing its answer to anyone. You set up shadows on a targeting rule or the fallthrough in LaunchDarkly, and `config()` runs them. There is nothing to opt into.
+
+```ts
+import { config } from '@launchdarkly/ai-server';
+
+const support = config({ key: 'support-agent', handler: [openaiHandler, anthropicHandler] });
 const { response } = await support.invoke(userInput, context);
 ```
 
-`shadowConfig()` takes the same arguments as `config()`, and its `invoke()` and `stream()` return exactly what `config()` would. After the served variation returns, or its stream reaches `done`, the SDK starts each sampled shadow in the background. Shadows never delay the served answer, and none run when the served variation fails. `shutdown()` stops tracking running shadows, but a promise can't be cancelled, so if you call `initClient()` again before a shadow's timeout, that shadow's events go to the new client. A shadow gets the same input, history and variables, but no tools, and it always runs as a plain invoke. Its answer is discarded, and nothing is added to history.
+`invoke()` and `stream()` return the served answer as usual. After the served variation returns, or its stream reaches `done`, the SDK starts each sampled shadow in the background. Shadows never delay the served answer, and none run when the served variation fails. `shutdown()` stops tracking running shadows, but a promise can't be cancelled, so if you call `initClient()` again before a shadow's timeout, that shadow's events go to the new client. A shadow gets the same input, history and variables, but no tools, and it always runs as a plain invoke. Its answer is discarded, and nothing is added to history.
 
-Sampling is sticky per context. A shadow is skipped when it has ended, when no handler you passed matches its provider, or when the context has no key. Each shadow sends the usual `$ld:ai:*` events for its own variation, with the served call's `runId`, `isShadow: true`, `primaryVariationKey`, `shadowRequestId`, `ownerKind` and `ownerId`. The served call's events do not change.
+Sampling is sticky per context. A shadow is skipped when it has ended, when no handler you passed matches its provider, or when the context has no key. Each shadow sends the events a normal call would for its own variation, under `$ld:ai-shadow:*` keys instead of `$ld:ai:*`, including the token events a failed or cancelled shadow spent before it ended, so nothing that reads AI events counts shadow traffic unless it reads those keys on purpose. `$ld:ai:generation:success` is sent as `$ld:ai-shadow:generation:success`, any other key, such as a custom judge metric key `my-relevance`, is sent as `$ld:ai-shadow:my-relevance`, and a key already under `$ld:ai-shadow:` is sent unchanged. The events carry the served call's `runId`, `isShadow: true`, `primaryVariationKey`, `shadowRequestId`, `ownerKind` and `ownerId`. The served call's events do not change, and the SDK usage event stays on `$ld:ai:sdk:usage`: a shadow started by `config()` reports `client.config.invoke` or `client.config.stream`, and only a direct `runShadow()` call reports `client.runShadow`.
 
-When the shadow variation has judges, they score the shadow's answer once it succeeds, the same way `config()` scores the served one, with each judge's own sampling rate. The judge events carry the shadow's tracking data, so the scores land under the shadow variation with `isShadow: true`, next to the served variation's scores. The judges run inside the shadow, after it, so they never delay the served answer. `skipJudges` applies only to the served variation. No judge runs when the shadow fails or times out. Each judge runs on its own, so a judge that fails is logged without failing the shadow or dropping the other judges' scores. The judges run outside `shadowTimeoutMs`, and they are skipped if `shutdown()` has closed the client by the time they start.
+When the shadow variation has judges, they score the shadow's answer once it succeeds, the same way `config()` scores the served one, with each judge's own sampling rate. Each score is sent on the judge's metric key under `$ld:ai-shadow:` and carries the shadow's tracking data, so it lands under the shadow variation with `isShadow: true`. Each judge's own model call sends its generation, duration and token events under `$ld:ai-shadow:` too, with the judge config's tracking data and run id plus the five shadow fields. The judges run inside the shadow, after it, so they never delay the served answer. `skipJudges` applies only to the served variation. No judge runs when the shadow fails or times out. Each judge runs on its own, so a judge that fails is logged without failing the shadow or dropping the other judges' scores. The judges run outside `shadowTimeoutSeconds`, and they are skipped if `shutdown()` has closed the client by the time they start.
 
-- `shadowTimeoutMs` (default 30000) is how long a shadow may run before it is tracked as an error with `error: 'timeout'`.
-- `onTask` runs shadows yourself, for example on a queue. The SDK then runs nothing, and calls it once per sampled shadow with a `ShadowTask`, which is plain data that survives `structuredClone`. Run the task with `runShadow(task, handlers)`, which never rejects and returns `{ usage, trackData, error?, judgeResults? }`. The worker needs an initialized client, which also evaluates the shadow's judges. Pass `handlers` for the judges' providers as well as the shadow's, or the judges are skipped.
+- `shadowTimeoutSeconds` (default 30) is how long, in seconds, a shadow may run before it is cancelled and tracked as an error with `error: 'timeout'`. The LaunchDarkly handlers abort the shadow's model call, so its spans end ERROR with `error.type` `cancelled`, and the error sends the tokens it spent before the timeout. Fractions are allowed, so `0.5` is 500 ms. `config()` throws a `RangeError` unless it is finite, greater than 0 and at most 2147483.647. A `ShadowTask` carries it as `timeoutSeconds`.
+- `skipShadows: true` runs shadows yourself, for example on a queue. The SDK then runs nothing in the background. `invoke()` returns the sampled shadows as `shadowTasks`, and `stream()` puts them on its `done` event, as `skipJudges` does with `judgeTasks`. A `ShadowTask` is plain data that survives `structuredClone`. Run it with `runShadow(task, handlers)`, which never rejects and returns `{ usage, trackData, error?, judgeResults? }`. The worker needs an initialized client, which also evaluates the shadow's judges. Pass `handlers` for the judges' providers as well as the shadow's, or the judges are skipped.
+
+```ts
+import { config, runShadow } from '@launchdarkly/ai-server';
+
+const { response, shadowTasks } = await config({ key: 'support-agent', handler, skipShadows: true }).invoke(userInput, context);
+for (const task of shadowTasks ?? []) queue.push(task); // later, on a worker: await runShadow(task, handlers)
+```
+
+The provider wrappers, such as `openaiMessages()`, run shadows the same way and accept the same two options. Each brings only its own package's handler, so a shadow that handler does not serve, such as one on another provider, runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
+
+`shadowConfig()` and `runShadow()` on `@launchdarkly/ai-server/experimental` are deprecated and kept until the next major release. `shadowConfig()` now behaves as `config()`, and its `onTask` callback receives the tasks `skipShadows` would return. It still takes the deprecated `shadowTimeoutMs` in milliseconds and passes it to `config()` divided by 1000.
 
 `shutdown()` drops shadows that are still running.
 

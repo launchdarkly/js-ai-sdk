@@ -251,15 +251,84 @@ describe('tool call I/O', () => {
     expect(attrs['gen_ai.tool.call.result']).toBe('plain text');
   });
 
-  it('distinguishes an absent result from a null one', () => {
-    const absent = attributesOf((span) => setToolCallContentAttributes(span, true, { arguments: {} }));
+  it('writes no attribute for an absent or null value', () => {
+    const absent = attributesOf((span) => setToolCallContentAttributes(span, true, {}));
+    expect(absent['gen_ai.tool.call.arguments']).toBeUndefined();
     expect(absent['gen_ai.tool.call.result']).toBeUndefined();
 
     exporter.reset();
-    const explicitNull = attributesOf((span) => setToolCallContentAttributes(span, true, { result: null }));
-    // A tool that genuinely returned nothing is a fact worth recording; dropping it would read the
-    // same as a tool that never ran.
-    expect(explicitNull['gen_ai.tool.call.result']).toBe('null');
+    // A value that encodes to nothing writes nothing, so the text `null` never appears on a span.
+    const explicitNull = attributesOf((span) =>
+      setToolCallContentAttributes(span, true, { arguments: null, result: null }),
+    );
+    expect(explicitNull['gen_ai.tool.call.arguments']).toBeUndefined();
+    expect(explicitNull['gen_ai.tool.call.result']).toBeUndefined();
+  });
+
+  it('writes no attribute for an object whose toJSON() returns null', () => {
+    const attrs = attributesOf((span) =>
+      setToolCallContentAttributes(span, true, { arguments: { toJSON: () => null }, result: new Date(Number.NaN) }),
+    );
+    expect(attrs['gen_ai.tool.call.arguments']).toBeUndefined();
+    expect(attrs['gen_ai.tool.call.result']).toBeUndefined();
+    expect(toolResultString({ toJSON: () => null })).toBe('');
+  });
+
+  it('writes a non-finite number as its plain string, not as JSON null', () => {
+    const attrs = attributesOf((span) =>
+      setToolCallContentAttributes(span, true, { arguments: Number.NaN, result: Number.POSITIVE_INFINITY }),
+    );
+    expect(attrs['gen_ai.tool.call.arguments']).toBe('NaN');
+    expect(attrs['gen_ai.tool.call.result']).toBe('Infinity');
+    expect(toolResultString(Number.NEGATIVE_INFINITY)).toBe('-Infinity');
+  });
+
+  it('writes compact raw-UTF-8 JSON with no HTML escaping', () => {
+    const attrs = attributesOf((span) =>
+      setToolCallContentAttributes(span, true, { arguments: { city: 'Zürich', q: 'a<b' }, result: { s: '<a>&' } }),
+    );
+
+    expect(attrs['gen_ai.tool.call.arguments']).toBe('{"city":"Zürich","q":"a<b"}');
+    expect(attrs['gen_ai.tool.call.result']).toBe('{"s":"<a>&"}');
+  });
+
+  it('passes a string through unchanged', () => {
+    const attrs = attributesOf((span) => setToolCallContentAttributes(span, true, { result: 'a<b' }));
+    expect(attrs['gen_ai.tool.call.result']).toBe('a<b');
+  });
+
+  it('falls back to String() for a value JSON cannot encode, without throwing', () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    const attrs = attributesOf((span) =>
+      setToolCallContentAttributes(span, true, { arguments: { n: 1n }, result: cyclic }),
+    );
+
+    expect(attrs['gen_ai.tool.call.arguments']).toBe('[object Object]');
+    expect(attrs['gen_ai.tool.call.result']).toBe('[object Object]');
+  });
+
+  it('falls back to Object.prototype.toString when String() throws too', () => {
+    // No toString/valueOf on a null-prototype object, and join() rejects a Symbol element.
+    const bare = Object.create(null) as Record<string, unknown>;
+    bare.self = bare;
+    const withSymbol: unknown[] = [Symbol('x')];
+    withSymbol.push(withSymbol);
+    const attrs = attributesOf((span) =>
+      setToolCallContentAttributes(span, true, { arguments: bare, result: withSymbol }),
+    );
+
+    expect(attrs['gen_ai.tool.call.arguments']).toBe('[object Object]');
+    expect(attrs['gen_ai.tool.call.result']).toBe('[object Array]');
+  });
+
+  it('falls back to String() for a value JSON cannot encode instead of failing the span', () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    const attrs = attributesOf((span) => setToolCallContentAttributes(span, true, { arguments: cyclic, result: 10n }));
+
+    expect(attrs['gen_ai.tool.call.arguments']).toBe('[object Object]');
+    expect(attrs['gen_ai.tool.call.result']).toBe('10');
   });
 });
 
@@ -273,6 +342,23 @@ describe('langChainFinishReasons', () => {
 
   it('reads a bare AIMessage response_metadata, as Anthropic reports it', () => {
     expect(langChainFinishReasons({ response_metadata: { stop_reason: 'tool_use' } })).toEqual(['tool_calls']);
+  });
+
+  it('reads Gemini finishReason from an LLMResult generationInfo and a bare AIMessage', () => {
+    const result = { generations: [[{ generationInfo: { finishReason: 'MAX_TOKENS' }, message: {} }]] };
+    expect(langChainFinishReasons(result)).toEqual(['length']);
+    expect(langChainFinishReasons({ response_metadata: { finishReason: 'STOP' } })).toEqual(['stop']);
+  });
+
+  it.each([
+    'SAFETY',
+    'PROHIBITED_CONTENT',
+    'BLOCKLIST',
+    'SPII',
+    'RECITATION',
+    'IMAGE_SAFETY',
+  ])('maps the Gemini %s finish reason to content_filter', (reason) => {
+    expect(langChainFinishReasons({ response_metadata: { finishReason: reason } })).toEqual(['content_filter']);
   });
 
   it('prefers generationInfo over response_metadata when a generation carries both', () => {

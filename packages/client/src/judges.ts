@@ -8,6 +8,7 @@ import type {
   AiConfigRep,
   JudgeRunResult,
   JudgeTask,
+  LDClientInterface,
   LDContext,
   NativeTool,
   ProviderHandler,
@@ -156,6 +157,9 @@ export const runJudges = async ({
   trajectory,
   logJudgeErrors = false,
   existingClientOnly = false,
+  mapEventKey = (key) => key,
+  judgeCallTrackData,
+  clientFor,
 }: {
   config: AiConfigRep;
   userContext: LDContext;
@@ -176,6 +180,15 @@ export const runJudges = async ({
   logJudgeErrors?: boolean;
   /** Resolve judges on the live client only, and skip them when there is none, rather than start one. */
   existingClientOnly?: boolean;
+  /**
+   * Maps every key this call tracks: each judge's score and its model call's generation, duration
+   * and token events. Identity by default.
+   */
+  mapEventKey?: (key: string) => string;
+  /** Added to the track data of each judge's own model-call events, on top of the judge config's. */
+  judgeCallTrackData?: Record<string, unknown>;
+  /** As `executeAndTrack`'s: the judges stop when it names no client, and send nothing to another. */
+  clientFor?: () => LDClientInterface | undefined;
 }): Promise<NonNullable<ProviderResponse['judgeResults']>> => {
   const judgeResults: NonNullable<ProviderResponse['judgeResults']> = {};
 
@@ -188,6 +201,7 @@ export const runJudges = async ({
   for (const judge of judges) {
     if (Math.random() >= judge.samplingRate) continue;
 
+    if (clientFor && !clientFor()) break;
     const resolved = await resolveJudge(judge.key, userContext, existingClientOnly);
     if (!resolved) continue;
     const { config: judgeConfig, meta: judgeMeta, value: judgeValue } = resolved;
@@ -255,6 +269,9 @@ export const runJudges = async ({
             response_to_evaluate: llmResponse,
             ...(userInput ? { input: userInput } : {}),
           },
+          extraTrackData: judgeCallTrackData,
+          mapEventKey,
+          clientFor,
         });
         const judgeResponse =
           typeof rawJudgeResponse === 'string' ? rawJudgeResponse : JSON.stringify(rawJudgeResponse);
@@ -273,8 +290,8 @@ export const runJudges = async ({
                 eventKey: entry.eventKey,
               };
               recordEvaluation(entry.score, undefined, resultKey);
-              getClient().track(
-                entry.eventKey,
+              (clientFor ? clientFor() : getClient())?.track(
+                mapEventKey(entry.eventKey),
                 userContext,
                 { ...baseTrackData, judgeConfigKey: resultKey },
                 entry.score,
@@ -298,8 +315,8 @@ export const runJudges = async ({
           }
 
           if (judgeConfig.evaluationMetricKey && score !== undefined) {
-            getClient().track(
-              judgeConfig.evaluationMetricKey,
+            (clientFor ? clientFor() : getClient())?.track(
+              mapEventKey(judgeConfig.evaluationMetricKey),
               userContext,
               { ...baseTrackData, judgeConfigKey: judge.key },
               score,
