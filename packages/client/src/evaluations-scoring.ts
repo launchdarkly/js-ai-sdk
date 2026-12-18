@@ -15,7 +15,7 @@ import { toolResultString } from './content.js';
 import type { DatasetRow } from './evaluations.js';
 import { EvaluationsError, errorMessage, isPlainObject } from './evaluations-api.js';
 import { type Criterion, criterionType, Judge, type Scorer } from './evaluations-criteria.js';
-import { eventIdFor, mapBounded, type RowResult, type RunIdentity, rowIdentity } from './evaluations-runner.js';
+import { eventIdFor, limiter, type RowResult, type RunIdentity, rowIdentity } from './evaluations-runner.js';
 import {
   captureFor,
   endSpan,
@@ -322,8 +322,8 @@ async function runScorer(result: RowResult, scorer: Scorer, warnedScorers: Set<s
 }
 
 /**
- * Score every generated row against every criterion, with at most
- * `concurrency` pairs in flight across the whole phase. A row that did not
+ * A scorer for one generated row at a time against every criterion, with at
+ * most `concurrency` pairs in flight across all rows. A row that did not
  * generate is skipped entirely: it yields no criterion result, because
  * LaunchDarkly has already counted it as failed.
  *
@@ -331,17 +331,14 @@ async function runScorer(result: RowResult, scorer: Scorer, warnedScorers: Set<s
  * an `evaluate {criterionType}` child of that root, opened before the judge or
  * scorer runs and closed after it answers.
  */
-export function scoreRows(
-  results: readonly RowResult[],
+export function rowScorer(
   criteria: readonly Criterion[],
   judges: ReadonlyMap<string, ResolvedJudge>,
   concurrency: number,
   evaluationRunId?: string,
-): Promise<CriterionResult[]> {
-  const pairs = results
-    .filter((result) => result.status === 'COMPLETE')
-    .flatMap((result) => criteria.map((criterion) => ({ result, criterion })));
+): (result: RowResult) => Promise<CriterionResult[]> {
   const warnedScorers = new Set<string>();
+  const bounded = limiter(concurrency);
   const score = (result: RowResult, criterion: Criterion, span?: Span): Promise<CriterionResult> => {
     if (criterion instanceof Judge) {
       const resolved = judges.get(criterion.key);
@@ -350,7 +347,7 @@ export function scoreRows(
     }
     return runScorer(result, criterion, warnedScorers);
   };
-  return mapBounded(pairs, concurrency, ({ result, criterion }) => {
+  const scorePair = (result: RowResult, criterion: Criterion): Promise<CriterionResult> => {
     const rowSpan = result.span;
     if (evaluationRunId === undefined || rowSpan === undefined) return score(result, criterion);
     const { rowIndex } = result.row;
@@ -366,7 +363,11 @@ export function scoreRows(
         endSpan(span);
       }
     });
-  });
+  };
+  return async (result) => {
+    if (result.status !== 'COMPLETE') return [];
+    return Promise.all(criteria.map((criterion) => bounded(() => scorePair(result, criterion))));
+  };
 }
 
 /**
