@@ -93,6 +93,11 @@ export type VariationMeta = {
   modelKey?: string;
   /** Pinned model config version, delivered in `_ldMeta`. */
   modelVersion?: number;
+  /**
+   * Whether a repository syncs this variation (`_ldMeta.managedInCode`). Only `false` means
+   * LaunchDarkly owns it; absent, or any value that is not a boolean, means code-owned.
+   */
+  managedInCode?: boolean;
 };
 
 export type Tool = {

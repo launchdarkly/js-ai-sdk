@@ -575,8 +575,8 @@ function failToolSpan(span: Span, error: unknown, runAborted = false): void {
  * `endedSpans` is passed only from the streaming path, where a `finally` may race this to the same
  * span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
-function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  markSpanFailed(span, error);
+export function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>, type?: string): void {
+  markSpanFailed(span, error, type);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -615,7 +615,7 @@ export function assertRunSucceeded(message: SDKResultMessage): asserts message i
  * on the message's `error` field because the latter is set on both, and only the run's `result`
  * says whether the run failed.
  */
-function isSynthetic(message: AssistantResponse): boolean {
+export function isSynthetic(message: AssistantResponse): boolean {
   return message.message?.model === '<synthetic>';
 }
 
@@ -626,7 +626,7 @@ function isSynthetic(message: AssistantResponse): boolean {
  * types, and block kinds a span has no part for (images, documents) are dropped rather than emitted
  * malformed.
  */
-function toSpanParts(content: unknown): SpanMessagePart[] {
+export function toSpanParts(content: unknown): SpanMessagePart[] {
   if (typeof content === 'string') return content ? [{ type: 'text', content }] : [];
   if (!Array.isArray(content)) return [];
 

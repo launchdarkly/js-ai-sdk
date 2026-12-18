@@ -72,6 +72,9 @@ const fire = (call: () => unknown): Promise<void> => {
  * function the package exports under the name the list gives.
  */
 const CALLS: Record<string, Call[]> = {
+  'langchain-agents.resolveLangChainPrompt': [
+    (fn) => settle(fn('code', { key: 'k', context: ctx, linkedVariation: 'code' })),
+  ],
   'langchain-agents.langchainAgents': [(fn) => settle(fn('k', 'q', ctx))],
   'langchain-agents.createLangChainAgentsHandler': [(fn) => fire(() => fn())],
   'langchain-agents.langchainGraph': [

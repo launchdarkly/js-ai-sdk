@@ -110,13 +110,15 @@ export async function evaluateWithShadows(key: string, context: LDContext): Prom
 
 /**
  * @internal The sampled shadows of the matched rule or fallthrough. Never throws: shadows that
- * cannot be prepared are logged and skipped, so the served response is unaffected.
+ * cannot be prepared are logged and skipped, so the served response is unaffected. A shadow no
+ * handler in `handlers` covers is skipped; with `handlers` undefined (tasks the app runs later,
+ * with its own handlers), none is.
  */
 export function prepareShadowTasks(
   configKey: string,
   evaluation: ShadowEvaluation,
   request: ShadowRequest,
-  handlers: ProviderHandler[],
+  handlers: ProviderHandler[] | undefined,
   timeoutSeconds: number,
 ): ShadowTask[] {
   try {
@@ -184,7 +186,7 @@ function buildTasks(
   configKey: string,
   evaluation: ShadowEvaluation,
   request: ShadowRequest,
-  handlers: ProviderHandler[],
+  handlers: ProviderHandler[] | undefined,
   timeoutSeconds: number,
 ): ShadowTask[] {
   const configuration = asRecord(evaluation.shadowConfiguration);
@@ -206,7 +208,7 @@ function buildTasks(
     if (!shadow) {
       continue;
     }
-    if (!handlerFor(shadow.config, shadow.meta, handlers)) {
+    if (handlers && !handlerFor(shadow.config, shadow.meta, handlers)) {
       // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction
       console.debug(`[LaunchDarkly] Skipping shadow request ${entry.id}: no handler for its provider.`);
       continue;

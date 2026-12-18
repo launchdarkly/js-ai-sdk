@@ -21,4 +21,5 @@ export {
 export { claudeGraph } from './graph.js';
 export { type ClaudeAgentsHostOptions, claudeAgents, createClaudeAgentsHandler } from './handler.js';
 export { toClaudeAgents } from './native-graph.js';
+export { resolveClaudeAgentOptions } from './resolve.js';
 export { type ClaudeAgentsSkillsHandlerOptions, createClaudeAgentsSkillsHandler } from './skills.js';

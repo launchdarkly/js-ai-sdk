@@ -9,3 +9,4 @@ registerAiSdkPackage(LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
 export { openaiGraph } from './graph.js';
 export { createOpenAIAgentsHandler, openaiAgents } from './handler.js';
 export { toOpenAIAgents } from './native-graph.js';
+export { resolveOpenAIAgent } from './resolve.js';

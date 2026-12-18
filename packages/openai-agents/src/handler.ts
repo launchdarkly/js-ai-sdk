@@ -42,12 +42,16 @@ import type {
   ModelProvider,
   ModelRequest,
   ModelResponse,
+  ModelRetryAdvice,
+  ModelRetryAdviceRequest,
+  ModelSettings,
   RunRawModelStreamEvent,
   StreamEvent,
   StreamedRunResult,
 } from '@openai/agents';
 import { Agent, Runner, tool } from '@openai/agents';
 import { type Context, context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
+import { type AnyAgent, mapVariationOntoAgent } from './agent-mapping.js';
 import { buildMaxTurns, buildModelSettings } from './model-parameters.js';
 import { buildOutputType } from './utils.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
@@ -231,7 +235,7 @@ function finishModelSpan(
   span.end();
 }
 
-function startToolSpan(toolName: string, toolCallId: string, parentContext: Context): Span {
+export function startToolSpan(toolName: string, toolCallId: string, parentContext: Context): Span {
   const span = trace.getTracer(TRACER_NAME).startSpan(`execute_tool ${toolName}`, undefined, parentContext);
   span.setAttribute('gen_ai.operation.name', 'execute_tool');
   span.setAttribute('gen_ai.tool.name', toolName);
@@ -262,8 +266,8 @@ function toolFailure(error: unknown): unknown {
  * `endedSpans` is passed from paths where a `finally` may race this to the same span; elsewhere
  * there is exactly one end and the tracker is unnecessary.
  */
-function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  markSpanFailed(span, error);
+export function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>, type?: string): void {
+  markSpanFailed(span, error, type);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -279,7 +283,7 @@ function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
  * A string that is not JSON is returned unchanged rather than dropped: a truncated stream is worth
  * reporting verbatim, and reporting nothing would lose what the model asked for.
  */
-function toolArguments(raw: unknown): unknown {
+export function toolArguments(raw: unknown): unknown {
   if (typeof raw !== 'string') return raw;
   try {
     return JSON.parse(raw) as unknown;
@@ -361,51 +365,207 @@ const toToolDefinitions = (tools: ReadonlyArray<unknown>): ToolDefinitionInput[]
     }));
 
 /**
+ * What a code-defined copy learns from each model call through {@link SpanningModel}. The handler
+ * path passes none: there the SDK runs the Runner and sees its result or error itself.
+ */
+export interface ModelCallObserver {
+  /** A call succeeded. */
+  succeeded(): void;
+  /**
+   * A call failed. `cancelled` when the request's signal was aborted or the error is an abort.
+   * `final` when the Runner cannot retry it: no retry is configured, the call was cancelled, or a
+   * streamed call had already sent events.
+   */
+  failed(error: unknown, info: { cancelled: boolean; final: boolean }): void;
+}
+
+/** Options for {@link SpanningModel} that only a code-defined copy sets. */
+export type SpanningModelOptions = {
+  observer?: ModelCallObserver;
+  /**
+   * The settings the Runner would have applied by default for a string model, such as the GPT-5
+   * reasoning effort and `verbosity: 'low'`. The Runner computes them only for a model it resolves
+   * from a name, so a copy whose string model is wrapped applies them here, under the request's
+   * own settings. `undefined` when the agent sets its own model settings.
+   */
+  implicitSettings?: () => ModelSettings | undefined;
+  /** The model name, which the Runner reads to decide whether GPT-5-only settings apply. */
+  modelName?: string;
+  /** Sums each turn as it completes, so a run that fails or is cancelled later still knows what it spent. */
+  runUsage?: RunUsage;
+  /**
+   * Calls the `inner` function on every turn instead of once, for a lookup that depends on the turn,
+   * such as the provider of the Runner the turn runs in. The function caches what it can itself.
+   */
+  resolveEachTurn?: boolean;
+};
+
+const NESTED_SETTINGS = ['reasoning', 'text'] as const;
+
+/** `settings` over `defaults`, merging the nested `reasoning` and `text` objects, as the Runner does. */
+function mergeUnder(defaults: ModelSettings | undefined, settings: ModelSettings | undefined): ModelSettings {
+  const merged: Record<string, unknown> = { ...defaults, ...settings };
+  if (!defaults || !settings) return merged as ModelSettings;
+  for (const key of NESTED_SETTINGS) {
+    const inherited = (defaults as Record<string, unknown>)[key];
+    const own = (settings as Record<string, unknown>)[key];
+    if (inherited && typeof inherited === 'object' && own && typeof own === 'object') {
+      merged[key] = { ...inherited, ...own };
+    }
+  }
+  return merged as ModelSettings;
+}
+
+/** True when the Runner's retry settings for this request could retry a failed call. */
+function retriesConfigured(request: ModelRequest): boolean {
+  const retry = (request.modelSettings as { retry?: { maxRetries?: unknown; policy?: unknown } } | undefined)?.retry;
+  return Number(retry?.maxRetries ?? 0) > 0 && typeof retry?.policy === 'function';
+}
+
+/** An abort, by the request's signal or by the error's own name (`AbortError`, `APIUserAbortError`). */
+function isCancellation(request: ModelRequest, err: unknown): boolean {
+  if (request.signal?.aborted) return true;
+  for (let e: unknown = err, depth = 0; e && depth < 3; e = (e as { cause?: unknown }).cause, depth++) {
+    const name = (e as { name?: unknown }).name;
+    const ctor = (e as { constructor?: { name?: unknown } }).constructor?.name;
+    if (name === 'AbortError' || ctor === 'APIUserAbortError' || name === 'APIUserAbortError') return true;
+  }
+  return false;
+}
+
+/**
  * Wraps a resolved Agents-SDK model so each provider turn (`getResponse` / `getStreamedResponse`)
  * is bracketed by a `chat` child span with that turn's usage. The Agents SDK runs the loop
  * internally and exposes no per-turn hook, so intercepting the model is the reliable seam.
+ *
+ * `parent` is a function for a code-defined agent, whose copy serves every run of the request:
+ * each turn's span goes under the run it belongs to.
+ *
+ * `getRetryAdvice` is delegated to the wrapped model, so the Runner's retry policies see the
+ * provider's advice exactly as they would without the wrapper.
  */
-class SpanningModel implements Model {
+export class SpanningModel implements Model {
+  /** The model name, which the Runner reads (`model.model`) to decide whether GPT-5-only settings apply. */
+  readonly model?: string;
+
   constructor(
-    private readonly inner: Model,
-    private readonly config: AiConfigRep,
-    private readonly parentContext: Context,
-    private readonly captureContent: boolean,
-    /** Sums each turn as it completes, so a run that fails or is cancelled later still knows what it spent. */
-    private readonly runUsage?: RunUsage,
-  ) {}
+    private readonly inner: Model | (() => Promise<Model>),
+    private readonly config: Pick<AiConfigRep, 'model'>,
+    private readonly parent: Context | (() => Context),
+    private readonly captureContent: boolean | (() => boolean),
+    private readonly options: SpanningModelOptions = {},
+  ) {
+    if (options.modelName) this.model = options.modelName;
+  }
+
+  private get parentContext(): Context {
+    return typeof this.parent === 'function' ? this.parent() : this.parent;
+  }
+
+  private get capture(): boolean {
+    return typeof this.captureContent === 'function' ? this.captureContent() : this.captureContent;
+  }
+
+  private resolvedInner?: Promise<Model>;
+
+  /**
+   * The wrapped model, resolved once: a code agent's model name is resolved on its first turn. A
+   * lookup that fails is not kept, so a later turn tries again. With `resolveEachTurn`, it is
+   * looked up on every turn.
+   */
+  private resolveInner(): Promise<Model> {
+    if (typeof this.inner !== 'function') return Promise.resolve(this.inner);
+    if (this.options.resolveEachTurn) return this.inner();
+    if (!this.resolvedInner) {
+      const pending = this.inner();
+      this.resolvedInner = pending;
+      pending.catch(() => {
+        if (this.resolvedInner === pending) this.resolvedInner = undefined;
+      });
+    }
+    return this.resolvedInner;
+  }
+
+  /** The request with the Runner's implicit settings for a string model applied under its own. */
+  private withImplicitSettings(request: ModelRequest): ModelRequest {
+    const implicit = this.options.implicitSettings?.();
+    if (!implicit || Object.keys(implicit).length === 0) return request;
+    return { ...request, modelSettings: mergeUnder(implicit, request.modelSettings) };
+  }
 
   /** The request is the only place a `chat` span can learn what this turn actually saw. */
   private recordRequest(span: Span, request: ModelRequest): void {
-    if (!this.captureContent) return;
-    setInputContentAttributes(span, this.captureContent, {
+    if (!this.capture) return;
+    setInputContentAttributes(span, this.capture, {
       systemInstructions: request.systemInstructions,
       messages: requestMessages(request.input),
       toolDefinitions: toToolDefinitions(request.tools ?? []),
     });
   }
 
-  async getResponse(request: ModelRequest): Promise<ModelResponse> {
-    const span = startModelSpan(this.config, this.parentContext);
+  /** Ends a failed call's span and tells the observer. Without one, the span is failed as before. */
+  private callFailed(span: Span, request: ModelRequest, err: unknown, emitted: boolean, endedSpans?: Set<Span>) {
+    const { observer } = this.options;
+    if (!observer) {
+      failSpan(span, err, endedSpans);
+      return;
+    }
+    const cancelled = isCancellation(request, err);
+    markSpanFailed(span, err, cancelled ? 'cancelled' : undefined);
+    if (endedSpans) endSpanOnce(span, endedSpans);
+    else span.end();
+    try {
+      observer.failed(err, { cancelled, final: cancelled || emitted || !retriesConfigured(request) });
+    } catch {
+      // Tracking never fails the run.
+    }
+  }
+
+  async getRetryAdvice(args: ModelRetryAdviceRequest): Promise<ModelRetryAdvice | undefined> {
+    const inner = await this.resolveInner();
+    return typeof inner.getRetryAdvice === 'function' ? await inner.getRetryAdvice(args) : undefined;
+  }
+
+  async getResponse(original: ModelRequest): Promise<ModelResponse> {
+    const request = this.withImplicitSettings(original);
+    const span = startModelSpan(this.config as AiConfigRep, this.parentContext);
     this.recordRequest(span, request);
     try {
-      const response = await this.inner.getResponse(request);
-      if (this.captureContent) {
-        setOutputContentAttributes(span, this.captureContent, responseMessages(response.output ?? []));
+      const inner = await this.resolveInner();
+      const response = await inner.getResponse(request);
+      if (this.capture) {
+        setOutputContentAttributes(span, this.capture, responseMessages(response.output ?? []));
       }
-      finishModelSpan(span, this.config, response.usage as unknown as Record<string, unknown>, finishReasons(response));
+      finishModelSpan(
+        span,
+        this.config as AiConfigRep,
+        response.usage as unknown as Record<string, unknown>,
+        finishReasons(response),
+      );
+      try {
+        this.options.observer?.succeeded();
+      } catch {
+        // Tracking never fails the run.
+      }
       // A turn that reported no usage adds nothing: zeros would claim it cost nothing.
-      if (response.usage) this.runUsage?.add(toSpanUsage(response.usage as unknown as Record<string, unknown>));
+      if (response.usage) this.options.runUsage?.add(toSpanUsage(response.usage as unknown as Record<string, unknown>));
       return response;
     } catch (err) {
-      failSpan(span, err);
+      this.callFailed(span, request, err, false);
       throw err;
     }
   }
 
-  getStreamedResponse(request: ModelRequest): AsyncIterable<StreamEvent> {
-    const { inner, config, parentContext, captureContent, runUsage } = this;
+  getStreamedResponse(original: ModelRequest): AsyncIterable<StreamEvent> {
+    const request = this.withImplicitSettings(original);
+    const { parentContext, capture: captureContent } = this;
+    const config = this.config as AiConfigRep;
+    const model = () => this.resolveInner();
+    const { runUsage } = this.options;
     const recordRequest = (span: Span) => this.recordRequest(span, request);
+    const callFailed = (span: Span, err: unknown, emitted: boolean, ended: Set<Span>) =>
+      this.callFailed(span, request, err, emitted, ended);
+    const { observer } = this.options;
     return (async function* () {
       const span = startModelSpan(config, parentContext);
       recordRequest(span);
@@ -413,7 +573,9 @@ class SpanningModel implements Model {
       let usage: Record<string, unknown> | undefined;
       let output: ReadonlyArray<unknown> | undefined;
       let reasons: string[] | undefined;
+      let emitted = false;
       try {
+        const inner = await model();
         for await (const event of inner.getStreamedResponse(request)) {
           // The terminal `response_done` event carries this turn's usage and its output items.
           if ((event as { type?: string }).type === 'response_done') {
@@ -422,14 +584,20 @@ class SpanningModel implements Model {
             output = response?.output;
             reasons = finishReasons(response);
           }
+          emitted = true;
           yield event;
         }
         if (captureContent) setOutputContentAttributes(span, captureContent, responseMessages(output ?? []));
         finishModelSpan(span, config, usage, reasons);
         endedSpans.add(span);
         if (usage) runUsage?.add(toSpanUsage(usage));
+        try {
+          observer?.succeeded();
+        } catch {
+          // Tracking never fails the run.
+        }
       } catch (err) {
-        failSpan(span, err, endedSpans);
+        callFailed(span, err, emitted, endedSpans);
         throw err;
       } finally {
         // `StreamedRunResult.cancel()`, or a Runner that stops consuming, resumes this generator
@@ -441,11 +609,23 @@ class SpanningModel implements Model {
           setUsageSpanAttributes(span, toSpanUsage(usage));
           // `response_done` arrived before the stop, so the turn was billed.
           if (usage) runUsage?.add(toSpanUsage(usage));
+          // A code-defined copy reports an aborted request to its run as a cancellation. Otherwise
+          // `endSpanOnce` below ends the abandoned span cancelled, as for every caller.
+          if (observer && request.signal?.aborted) {
+            const reason = request.signal.reason;
+            callFailed(span, reason instanceof Error ? reason : abortError(), true, endedSpans);
+          }
         }
         endSpanOnce(span, endedSpans, true);
       }
     })();
   }
+}
+
+function abortError(): Error {
+  const error = new Error('The operation was aborted.');
+  error.name = 'AbortError';
+  return error;
 }
 
 /**
@@ -459,7 +639,7 @@ class SpanningModel implements Model {
  * SDK's own provider — and with it the model cache and OpenAI client — rather than building a
  * fresh one per request.
  */
-function defaultModelProvider(): ModelProvider {
+export function defaultModelProvider(): ModelProvider {
   return new Runner().config.modelProvider;
 }
 
@@ -475,7 +655,9 @@ class SpanningModelProvider {
 
   async getModel(modelName?: string): Promise<Model> {
     const resolved = await this.inner.getModel(modelName);
-    return new SpanningModel(resolved, this.config, this.parentContext, this.captureContent, this.runUsage);
+    return new SpanningModel(resolved, this.config, this.parentContext, this.captureContent, {
+      runUsage: this.runUsage,
+    });
   }
 }
 
@@ -543,7 +725,10 @@ function attachToolSpanHooks(
   };
 }
 
-const buildAgentTools = (configTools: Record<string, Tool>, toolHandlers: Record<string, ToolHandlerFn | NativeTool>) =>
+export const buildAgentTools = (
+  configTools: Record<string, Tool>,
+  toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
+) =>
   Object.entries(configTools)
     .filter(([name]) => Object.hasOwn(toolHandlers, name) && isFunctionTool(name, toolHandlers[name]))
     .map(([name, toolConfig]) =>
@@ -616,7 +801,7 @@ function buildAgentAndPrompt(
   userInput: string,
   toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
   variables: Record<string, unknown>,
-  { includeOutputType = true }: { includeOutputType?: boolean } = {},
+  { includeOutputType = true, baseAgent }: { includeOutputType?: boolean; baseAgent?: AnyAgent } = {},
   history?: Message[],
 ) {
   let instructions: string | undefined;
@@ -647,6 +832,18 @@ function buildAgentAndPrompt(
       configMessages: config.instructions ? [] : configConversationTurns(config, variables),
     });
     prompt = toRunnerInput(turns);
+  }
+
+  if (baseAgent) {
+    // The code's agent, with the config applied to a copy by the same mapping `resolveOpenAIAgent`
+    // uses: its tools, guardrails and output type are what runs.
+    const functionTools = Object.fromEntries(
+      Object.entries(toolHandlers).filter(([, fn]) => typeof fn === 'function'),
+    ) as Record<string, ToolHandlerFn>;
+    const agent = baseAgent.clone(
+      mapVariationOntoAgent(baseAgent, config, { instructions, toolHandlers: functionTools }),
+    );
+    return { agent, prompt, instructions };
   }
 
   const tools = config.tools ? buildAgentTools(config.tools, toolHandlers) : [];
@@ -687,13 +884,30 @@ function promptToSpanMessages(prompt: string | OpenAIInputItem[]): SpanMessage[]
   }));
 }
 
-export function createOpenAIAgentsHandler({ captureContent }: ContentCaptureOptions = {}): ProviderHandler {
+/**
+ * The OpenAI Agents handler. With `agent`, a code-defined agent, each generation runs a copy of it
+ * with the config's instructions, model, model settings and tool selection applied, the same
+ * mapping `resolveOpenAIAgent` uses, so the agent's own tools, guardrails and output type are what
+ * runs: for offline evaluations of an agent kept in code. Without it, the agent is built from the
+ * config.
+ */
+export function createOpenAIAgentsHandler({
+  captureContent,
+  agent,
+}: ContentCaptureOptions & {
+  /** A code-defined agent to run each generation on a copy of. */
+  // biome-ignore lint/suspicious/noExplicitAny: an Agent of any context and output type
+  agent?: Agent<any, any>;
+} = {}): ProviderHandler {
   reportUsage('openai-agents.createOpenAIAgentsHandler', LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
-  return createOpenAIAgentsHandlerInternal({ captureContent });
+  return createOpenAIAgentsHandlerInternal({ captureContent, agent });
 }
 
 /** `createOpenAIAgentsHandler` without the `$ld:ai:sdk:usage` report. Package-internal; not exported from the package index. */
-export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCaptureOptions = {}): ProviderHandler {
+export function createOpenAIAgentsHandlerInternal({
+  captureContent,
+  agent: baseAgent,
+}: ContentCaptureOptions & { agent?: AnyAgent } = {}): ProviderHandler {
   const handler = createHandlerInternal(
     ['OpenAI', 'agent'],
     async (
@@ -719,7 +933,7 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
           userInput,
           toolHandlers,
           variables,
-          undefined,
+          { baseAgent },
           history,
         );
         setInputContentAttributes(span, captureContent, {
@@ -760,7 +974,12 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
           span.setStatus({ code: SpanStatusCode.OK });
           span.end();
           // When outputFormat is set the Agents SDK returns a parsed object; pass it through directly.
-          const output = config.outputFormat ? finalOutput : String(finalOutput);
+          // A code agent's own output type is serialized.
+          const output = config.outputFormat
+            ? finalOutput
+            : typeof finalOutput === 'string'
+              ? finalOutput
+              : JSON.stringify(finalOutput);
           return {
             output,
             usage: toHandlerUsage({
@@ -811,6 +1030,7 @@ export function createOpenAIAgentsHandlerInternal({ captureContent }: ContentCap
         variables,
         {
           includeOutputType: false,
+          baseAgent,
         },
         history,
       );

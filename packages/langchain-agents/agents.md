@@ -28,6 +28,7 @@ The handler is model-agnostic and accepts any `BaseChatModel`. Without one, `res
 | `src/graph.ts` | `langchainGraph()` convenience wrapper around `graph()` |
 | `src/native-graph.ts` | `toLangGraph()` native graph adapter |
 | `src/index.ts` | Barrel: re-exports all public symbols |
+| `src/resolve.ts` | `resolveLangChainPrompt()` and `LangChainResolvedPrompt` — code-defined prompts, and the callbacks that track each root run |
 
 ---
 
@@ -155,6 +156,10 @@ Span attributes set after the agent run:
 On error: `span.recordException(err)`, status ERROR, span ended, error re-thrown. The span also carries `error.type` (the error's class name, or `cancelled` with `launchdarkly.run.cancelled: true` for an abort or a stream the app stops reading) and `http.response.status_code` when the error has one.
 
 ---
+
+## Code-defined prompts (`src/resolve.ts`)
+
+`resolveLangChainPrompt` calls the core's `resolveCodeDefinedInternal`, which decides the row, including whether the linked variation is code-owned (`_ldMeta.managedInCode`). Its callbacks key each run on LangChain's root run id and map every child run id to its root through `parentRunId`, so one result's callbacks track concurrent runs. LangChain's callback manager passes a chain start's `parentRunId` fourth, not where the declared method signature puts it, so both positions are read. Every callback is synchronous, as in `buildSpanCallbacks`.
 
 ## OTel Setup
 
