@@ -116,7 +116,17 @@ export function toAdkAgents(
         setLdSpanAttributes(span, { __ld: makeGraphTrackData(def.key, runId), ldContext });
         const handoff: { target?: string } = {};
         const variables = callOptions.variables ?? {};
-        const agents = buildAgents(def, variables, options.toolHandlers ?? {}, handoff, options, vertex);
+        // A tool call belongs to the node entry running now, so it carries that entry's run id.
+        const onToolCall = (toolKey: string) => {
+          if (!ldContext || !inFlight) return;
+          getClient().track(
+            '$ld:ai:tool_call',
+            ldContext as never,
+            { ...trackData(inFlight.node, def.key, inFlight.runId), toolKey },
+            1,
+          );
+        };
+        const agents = buildAgents(def, variables, options.toolHandlers ?? {}, handoff, options, vertex, onToolCall);
 
         let current: AdkGraphNode | null = def.root;
         const seen = new Set<string>();
@@ -301,9 +311,11 @@ function buildAgents(
   handoff: { target?: string },
   options: AdkGraphOptions,
   vertex: ReturnType<typeof resolveVertex>,
+  onToolCall: (toolKey: string) => void,
 ): Map<string, LlmAgent> {
   const agents = new Map<string, LlmAgent>();
-  if (definition.root) visit(definition, definition.root, agents, variables, toolHandlers, handoff, options, vertex);
+  if (definition.root)
+    visit(definition, definition.root, agents, variables, toolHandlers, handoff, options, vertex, onToolCall);
   return agents;
 }
 
@@ -316,6 +328,7 @@ function visit(
   handoff: { target?: string },
   options: AdkGraphOptions,
   vertex: ReturnType<typeof resolveVertex>,
+  onToolCall: (toolKey: string) => void,
 ): void {
   if (agents.has(node.key)) return;
   const tools: FunctionTool[] = [];
@@ -350,7 +363,10 @@ function visit(
         name: toolName,
         description: spec.description ?? '',
         ...(parameters ? { parameters: parameters as never } : {}),
-        execute: async (input: unknown) => withSpansRestored(fn as (input: unknown) => unknown)(input),
+        execute: async (input: unknown) => {
+          onToolCall(toolName);
+          return withSpansRestored(fn as (input: unknown) => unknown)(input);
+        },
       }),
     );
   }
@@ -390,7 +406,17 @@ function visit(
     }),
   );
   for (const targetKey of targets)
-    visit(definition, definition.getNode(targetKey), agents, variables, toolHandlers, handoff, options, vertex);
+    visit(
+      definition,
+      definition.getNode(targetKey),
+      agents,
+      variables,
+      toolHandlers,
+      handoff,
+      options,
+      vertex,
+      onToolCall,
+    );
 }
 
 function transferName(targetKey: string): string {

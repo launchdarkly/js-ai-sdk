@@ -14,6 +14,7 @@ const created = vi.hoisted(() => ({
   followTransfer: false,
   explode: null as Error | null,
   errorEvent: null as { errorCode: string; errorMessage?: string } | null,
+  callTool: null as string | null,
 }));
 
 const track = vi.hoisted(() => vi.fn());
@@ -61,6 +62,9 @@ vi.mock('@google/adk', () => {
       if (created.errorEvent) {
         yield { final: true, partial: false, ...created.errorEvent };
         return;
+      }
+      if (created.callTool) {
+        await Promise.resolve(created.tools.find((tool) => tool.name === created.callTool)?.execute());
       }
       if (created.followTransfer && created.runs === 1) {
         const transfer = created.tools.find((tool) => tool.name === 'transfer_to_leaf');
@@ -128,7 +132,29 @@ beforeEach(() => {
   created.followTransfer = false;
   created.explode = null;
   created.errorEvent = null;
+  created.callTool = null;
   track.mockClear();
+});
+
+describe('graph tool calls', () => {
+  it("tracks $ld:ai:tool_call for a node tool, under that node entry's run id", async () => {
+    const def = graphDef();
+    (def.root as { config: Record<string, unknown> }).config.tools = {
+      lookup: { name: 'lookup', description: 'look it up', parameters: { type: 'object', properties: {} } },
+    };
+    created.callTool = 'lookup';
+    const lookup = vi.fn(() => 'found');
+    await toAdkAgents(def as never, { toolHandlers: { lookup } }).call('hi', {
+      context: { kind: 'user', key: 'user-1' },
+    });
+
+    expect(lookup).toHaveBeenCalledTimes(1);
+    const calls = track.mock.calls.filter((c) => c[0] === '$ld:ai:tool_call');
+    expect(calls).toHaveLength(1);
+    expect(calls[0][2]).toMatchObject({ toolKey: 'lookup', configKey: 'root', graphKey: 'graph-flag' });
+    const nodeSuccess = track.mock.calls.find((c) => c[0] === '$ld:ai:generation:success');
+    expect(calls[0][2].runId).toBe(nodeSuccess?.[2].runId);
+  });
 });
 
 describe('toAdkAgents', () => {
