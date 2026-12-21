@@ -408,6 +408,17 @@ describe('toAdkAgents', () => {
     expect(outputSchema?.required).toEqual(['ok']);
   });
 
+  it('keeps outputSchema on a terminal node that has local tools', async () => {
+    const def = graphDef();
+    const leaf = def.getNode('leaf') as { config: Record<string, unknown> };
+    leaf.config.outputFormat = { type: 'object', properties: { ok: { type: 'boolean' } } };
+    leaf.config.tools = { lookup: { name: 'lookup', description: 'look it up', parameters: { type: 'object' } } };
+    await toAdkAgents(def as never, { toolHandlers: { lookup: () => 'found' } }).call('hi');
+    const leafAgent = created.agents.find((a) => (a.config as { name?: string }).name === 'leaf');
+    expect((leafAgent?.config.tools as unknown[]).length).toBe(1);
+    expect((leafAgent?.config.outputSchema as { type?: string })?.type).toBe('OBJECT');
+  });
+
   it('skips outputSchema on nodes that still have transfer tools', async () => {
     const def = graphDef();
     def.root!.config.outputFormat = {

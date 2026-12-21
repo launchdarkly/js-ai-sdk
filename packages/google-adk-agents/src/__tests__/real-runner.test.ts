@@ -7,7 +7,7 @@ import { BaseLlm, InMemoryRunner, LlmAgent } from '@google/adk';
 import { context, SpanStatusCode, trace } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createGoogleAdkAgentsHandler } from '../handler.js';
 import { toAdkAgents } from '../native-graph.js';
 
@@ -185,5 +185,83 @@ describe('real ADK runner', () => {
     const chat = finished().find((span) => span.name.startsWith('chat '));
     expect(chat?.status.code).toBe(SpanStatusCode.ERROR);
     expect(chat?.attributes['gen_ai.usage.input_tokens']).toBe(10);
+  });
+
+  describe('graph runs', () => {
+    const solo = (nodeConfig: object) => ({
+      key: 'graph',
+      root: { key: 'solo', config: nodeConfig, edges: [], isTerminal: () => true },
+      getNode: () => {
+        throw new Error('no other nodes');
+      },
+    });
+
+    it('fails the run and the graph span when the model answers with an error response', async () => {
+      const model = new StubModel([() => ({ errorCode: 'UNKNOWN_ERROR', errorMessage: 'rate limited' })]);
+      await expect(toAdkAgents(solo({ ...config, tools: undefined }) as never, { model }).call('hi')).rejects.toThrow(
+        /ADK model error UNKNOWN_ERROR: rate limited/,
+      );
+
+      const graph = finished().find((span) => span.name === 'launchdarkly.graph');
+      expect(graph?.status.code).toBe(SpanStatusCode.ERROR);
+    });
+
+    it('passes the abort signal to the runner', async () => {
+      const controller = new AbortController();
+      const spy = vi.spyOn(InMemoryRunner.prototype, 'runAsync');
+      try {
+        await toAdkAgents(solo({ ...config, tools: undefined }) as never, { model: new StubModel([answer]) }).call(
+          'hi',
+          { abortSignal: controller.signal },
+        );
+        expect(spy.mock.calls[0][0].abortSignal).toBe(controller.signal);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('ends the graph span as cancelled when the caller cancels during a tool', async () => {
+      const controller = new AbortController();
+      const model = new StubModel([toolCall, answer]);
+      const definition = solo(config);
+      const run = toAdkAgents(definition as never, {
+        model,
+        toolHandlers: {
+          get_weather: async () => {
+            controller.abort(new DOMException('cancelled by caller', 'AbortError'));
+            return { temp: 21 };
+          },
+        },
+      }).call('weather?', { abortSignal: controller.signal });
+
+      await expect(run).rejects.toThrow('cancelled by caller');
+      // The tool ran during the first turn; no second model turn starts.
+      expect(model.requests).toHaveLength(1);
+      expect(finished().find((span) => span.name === 'launchdarkly.graph')?.attributes['error.type']).toBe('cancelled');
+    });
+  });
+
+  it('marks a tool span cancelled, not tool_error, when the run is aborted during the tool', async () => {
+    const RUN_REPORT_KEY = Symbol.for('@launchdarkly/ai-server:run-report');
+    const controller = new AbortController();
+    const model = new StubModel([toolCall, answer]);
+    const handler = createGoogleAdkAgentsHandler({ model });
+    const variables = { [RUN_REPORT_KEY]: { signal: controller.signal } } as unknown as Record<string, unknown>;
+    await expect(
+      handler(
+        config as never,
+        'weather?',
+        {
+          get_weather: async () => {
+            controller.abort(new Error('cancelled by caller'));
+            throw new Error('tool interrupted');
+          },
+        },
+        variables,
+      ),
+    ).rejects.toThrow('cancelled by caller');
+
+    const tool = finished().find((span) => span.name === 'execute_tool get_weather');
+    expect(tool?.attributes['error.type']).toBe('cancelled');
   });
 });
