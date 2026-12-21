@@ -264,4 +264,42 @@ describe('real ADK runner', () => {
     const tool = finished().find((span) => span.name === 'execute_tool get_weather');
     expect(tool?.attributes['error.type']).toBe('cancelled');
   });
+
+  describe('thinking tokens', () => {
+    const thinking: Turn = () => ({
+      content: { role: 'model', parts: [{ text: 'done' }] },
+      usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, thoughtsTokenCount: 20, totalTokenCount: 35 },
+    });
+
+    it('counts them as output on the run, the chat span and the root span', async () => {
+      const result = await createGoogleAdkAgentsHandler({ model: new StubModel([thinking]) })(
+        { ...config, tools: undefined } as never,
+        'hi',
+      );
+      expect(result.usage).toEqual({ input: 10, output: 25, total: 35 });
+      const chat = finished().find((span) => span.name.startsWith('chat '));
+      expect(chat?.attributes['gen_ai.usage.output_tokens']).toBe(25);
+    });
+
+    it('counts them as output when streaming', async () => {
+      const handler = createGoogleAdkAgentsHandler({ model: new StubModel([thinking]) });
+      let done: { usage?: unknown } | undefined;
+      for await (const event of handler.stream({ ...config, tools: undefined } as never, 'hi')) {
+        if (event.type === 'done') done = event;
+      }
+      expect(done?.usage).toEqual({ input: 10, output: 25, total: 35 });
+    });
+
+    it('counts them as output on a graph run', async () => {
+      const definition = {
+        key: 'graph',
+        root: { key: 'solo', config: { ...config, tools: undefined }, edges: [], isTerminal: () => true },
+        getNode: () => {
+          throw new Error('no other nodes');
+        },
+      };
+      const result = await toAdkAgents(definition as never, { model: new StubModel([thinking]) }).call('hi');
+      expect(result.usage).toEqual({ input: 10, output: 25, total: 35 });
+    });
+  });
 });
