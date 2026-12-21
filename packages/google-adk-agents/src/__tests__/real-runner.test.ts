@@ -140,4 +140,16 @@ describe('real ADK runner', () => {
     });
     expect(finished().map((span) => span.name)).toContain('inside-tool');
   });
+
+  it('ends the chat span in error when the model responds with an errorCode', async () => {
+    const model = new StubModel([
+      () => ({ errorCode: 'UNKNOWN_ERROR', errorMessage: 'rate limited', usageMetadata: usage }),
+    ]);
+    const handler = createGoogleAdkAgentsHandler({ model });
+    await expect(handler({ ...config, tools: undefined } as never, 'hi')).rejects.toThrow();
+
+    const chat = finished().find((span) => span.name.startsWith('chat '));
+    expect(chat?.status.code).toBe(SpanStatusCode.ERROR);
+    expect(chat?.attributes['gen_ai.usage.input_tokens']).toBe(10);
+  });
 });

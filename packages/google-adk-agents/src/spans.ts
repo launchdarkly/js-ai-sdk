@@ -79,12 +79,18 @@ export function finishModelSpan(
   config: AiConfigRep,
   usage: SpanUsage,
   finishReason?: string,
+  /** Set when the response is an error: the usage is still recorded, but the span ends in error. */
+  error?: Error,
 ): void {
   if (!span) return;
   span.setAttribute('gen_ai.response.model', modelName(config));
   setUsageSpanAttributes(span, usage);
   if (finishReason) span.setAttribute('gen_ai.response.finish_reasons', [finishReason]);
-  span.setStatus({ code: SpanStatusCode.OK });
+  if (error) {
+    markSpanFailed(span, error);
+  } else {
+    span.setStatus({ code: SpanStatusCode.OK });
+  }
   span.end();
 }
 

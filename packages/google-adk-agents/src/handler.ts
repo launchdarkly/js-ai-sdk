@@ -134,6 +134,8 @@ class LaunchDarklyTelemetryPlugin extends BasePlugin {
       finishReason?: unknown;
       usageMetadata?: unknown;
       content?: { parts?: Array<{ text?: string }> };
+      errorCode?: unknown;
+      errorMessage?: unknown;
     };
   }): Promise<undefined> {
     if (llmResponse?.partial) return undefined;
@@ -147,6 +149,7 @@ class LaunchDarklyTelemetryPlugin extends BasePlugin {
       this.ldConfig,
       toSpanUsage(readUsage(llmResponse?.usageMetadata)),
       finishReasonOf(llmResponse),
+      llmResponse?.errorCode || llmResponse?.errorMessage ? new Error(modelErrorText(llmResponse)) : undefined,
     );
     return undefined;
   }
@@ -841,7 +844,11 @@ function throwOnErrorEvent(
     plugin.lastModelError = undefined;
     throw saved;
   }
-  throw new Error(`ADK model error ${event.errorCode}${event.errorMessage ? `: ${event.errorMessage}` : ''}`);
+  throw new Error(modelErrorText(event));
+}
+
+function modelErrorText(event: { errorCode?: unknown; errorMessage?: unknown }): string {
+  return `ADK model error ${event.errorCode}${event.errorMessage ? `: ${event.errorMessage}` : ''}`;
 }
 
 function zeroUsage(): Usage {
