@@ -1,0 +1,143 @@
+/**
+ * Real `@google/adk` runner behind the handler, with a stub model and an in-memory exporter.
+ * No network. Nothing is mocked except the model, so these tests see what ADK really does:
+ * its own spans, how it reads seeded history, and what it yields on a model error.
+ */
+import { BaseLlm, InMemoryRunner, LlmAgent } from '@google/adk';
+import { context, SpanStatusCode, trace } from '@opentelemetry/api';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createGoogleAdkAgentsHandler } from '../handler.js';
+import { toAdkAgents } from '../native-graph.js';
+
+const ADK_SCOPE = 'gcp.vertex.agent';
+const exporter = new InMemorySpanExporter();
+const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+const contextManager = new AsyncLocalStorageContextManager();
+
+type Turn = (request: { contents: Array<{ role?: string; parts?: Array<{ text?: string }> }> }) => unknown;
+
+/** A model that plays one scripted response per call and records every request it receives. */
+class StubModel extends BaseLlm {
+  readonly requests: Array<{ contents: Array<{ role?: string; parts?: Array<{ text?: string }> }> }> = [];
+  private calls = 0;
+  constructor(private readonly script: Turn[]) {
+    super({ model: 'stub-model' });
+  }
+  async *generateContentAsync(request: never): AsyncGenerator<never, void> {
+    this.requests.push(JSON.parse(JSON.stringify(request)));
+    const turn = this.script[Math.min(this.calls++, this.script.length - 1)];
+    yield turn(request) as never;
+  }
+  async connect(): Promise<never> {
+    throw new Error('live connections are not used in these tests');
+  }
+}
+
+const usage = { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 };
+const toolCall: Turn = () => ({
+  content: { role: 'model', parts: [{ functionCall: { id: 'call-1', name: 'get_weather', args: { city: 'Paris' } } }] },
+  usageMetadata: usage,
+});
+const answer: Turn = () => ({ content: { role: 'model', parts: [{ text: 'It is sunny.' }] }, usageMetadata: usage });
+
+const config = {
+  model: { name: 'stub-model' },
+  provider: { name: 'Google' },
+  instructions: 'Be helpful.',
+  tools: {
+    get_weather: { name: 'get_weather', description: 'weather', parameters: { type: 'object', properties: {} } },
+  },
+};
+
+const weather = async () => ({ temp: 21 });
+
+const finished = () => exporter.getFinishedSpans();
+const scopeOf = (span: { instrumentationScope: { name: string } }) => span.instrumentationScope.name;
+
+describe('real ADK runner', () => {
+  beforeAll(() => {
+    contextManager.enable();
+    context.setGlobalContextManager(contextManager);
+    trace.setGlobalTracerProvider(provider);
+  });
+  afterAll(async () => {
+    context.disable();
+    await provider.shutdown();
+  });
+  beforeEach(() => exporter.reset());
+
+  it('guard: a bare ADK run does export ADK spans, so the suppression tests can fail', async () => {
+    // With two OpenTelemetry API copies ADK's tracer is a no-op and the tests below could never fail.
+    const runner = new InMemoryRunner({
+      agent: new LlmAgent({ name: 'bare', model: new StubModel([answer]) as never, instruction: 'x' }),
+      appName: 'bare',
+    });
+    const session = await runner.sessionService.createSession({ appName: 'bare', userId: 'u' });
+    for await (const _ of runner.runAsync({
+      userId: 'u',
+      sessionId: session.id,
+      newMessage: { role: 'user', parts: [{ text: 'hi' }] },
+    })) {
+      // drain
+    }
+    expect(finished().filter((span) => scopeOf(span) === ADK_SCOPE).length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['blocking', false],
+    ['streaming', true],
+  ])('exports no ADK span and one chat per turn, one execute_tool per call (%s)', async (_name, streaming) => {
+    const model = new StubModel([toolCall, answer]);
+    const handler = createGoogleAdkAgentsHandler({ model });
+    if (streaming) {
+      const events: unknown[] = [];
+      for await (const event of handler.stream(config as never, 'weather?', { get_weather: weather }))
+        events.push(event);
+      expect(events.at(-1)).toMatchObject({ type: 'done' });
+    } else {
+      await handler(config as never, 'weather?', { get_weather: weather });
+    }
+
+    expect(
+      finished()
+        .filter((span) => scopeOf(span) === ADK_SCOPE)
+        .map((span) => span.name),
+    ).toEqual([]);
+    const names = finished().map((span) => span.name);
+    expect(names.filter((name) => name.startsWith('chat '))).toHaveLength(2);
+    expect(names.filter((name) => name === 'execute_tool get_weather')).toHaveLength(1);
+  });
+
+  it('exports no ADK span from a graph run either', async () => {
+    const model = new StubModel([toolCall, answer]);
+    const definition = {
+      key: 'graph',
+      root: { key: 'solo', config, edges: [], isTerminal: () => true },
+      getNode: () => {
+        throw new Error('no other nodes');
+      },
+    };
+    await toAdkAgents(definition as never, { model, toolHandlers: { get_weather: weather } }).call('weather?');
+
+    expect(
+      finished()
+        .filter((span) => scopeOf(span) === ADK_SCOPE)
+        .map((span) => span.name),
+    ).toEqual([]);
+    expect(finished().filter((span) => span.name === 'launchdarkly.graph')).toHaveLength(1);
+  });
+
+  it('still records spans a tool handler starts itself', async () => {
+    const model = new StubModel([toolCall, answer]);
+    const handler = createGoogleAdkAgentsHandler({ model });
+    await handler(config as never, 'weather?', {
+      get_weather: async () => {
+        trace.getTracer('app').startSpan('inside-tool').end();
+        return { temp: 21 };
+      },
+    });
+    expect(finished().map((span) => span.name)).toContain('inside-tool');
+  });
+});

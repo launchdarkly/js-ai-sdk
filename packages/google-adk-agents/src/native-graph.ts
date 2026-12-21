@@ -17,6 +17,7 @@ import {
   type ToolHandlerFn,
 } from '@launchdarkly/ai-server';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
+import { withoutAdkSpans, withSpansRestored } from './adk-spans.js';
 import {
   configTurns,
   type GoogleAdkAgentsOptions,
@@ -348,7 +349,7 @@ function visit(
         name: toolName,
         description: spec.description ?? '',
         ...(parameters ? { parameters: parameters as never } : {}),
-        execute: async (input: unknown) => (fn as (input: unknown) => unknown)(input),
+        execute: async (input: unknown) => withSpansRestored(fn as (input: unknown) => unknown)(input),
       }),
     );
   }
@@ -424,12 +425,14 @@ async function runAgent(
   }
   let response = '';
   let usage = zeroUsage();
-  for await (const event of runner.runAsync({
-    userId: 'graph',
-    sessionId: session.id,
-    newMessage: { role: 'user', parts: [{ text: userInput ?? '' }] },
-    ...(abortSignal ? { abortSignal } : {}),
-  })) {
+  for await (const event of withoutAdkSpans(
+    runner.runAsync({
+      userId: 'graph',
+      sessionId: session.id,
+      newMessage: { role: 'user', parts: [{ text: userInput ?? '' }] },
+      ...(abortSignal ? { abortSignal } : {}),
+    }),
+  )) {
     if (event.partial) continue;
     const typed = event as { errorCode?: unknown; errorMessage?: unknown };
     if (typed.errorCode) {

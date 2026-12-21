@@ -43,6 +43,7 @@ import {
 } from '@launchdarkly/ai-server';
 import type { Context, Span } from '@opentelemetry/api';
 import { context, SpanStatusCode, trace } from '@opentelemetry/api';
+import { withoutAdkSpans, withSpansRestored } from './adk-spans.js';
 import { buildGenerateContentConfig } from './model-parameters.js';
 import {
   abandonOpenSpans as abandonToolSpans,
@@ -365,14 +366,16 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
         let output = '';
         let turnHadPartials = false;
         let usage = zeroUsage();
-        for await (const event of runner.runAsync({
-          userId: userId(variables),
-          sessionId: runner.sessionId,
-          newMessage: userMessage(userInput),
-          // ADK defaults to StreamingMode.NONE, which yields no partial events at all.
-          runConfig: { streamingMode: StreamingMode.SSE },
-          ...(signal ? { abortSignal: signal } : {}),
-        })) {
+        for await (const event of withoutAdkSpans(
+          runner.runAsync({
+            userId: userId(variables),
+            sessionId: runner.sessionId,
+            newMessage: userMessage(userInput),
+            // ADK defaults to StreamingMode.NONE, which yields no partial events at all.
+            runConfig: { streamingMode: StreamingMode.SSE },
+            ...(signal ? { abortSignal: signal } : {}),
+          }),
+        )) {
           const text = eventText(event);
           if (event.partial) {
             if (text) {
@@ -514,12 +517,14 @@ async function collect(
   );
   let output = '';
   let usage = zeroUsage();
-  for await (const event of runner.runAsync({
-    userId: userId(variables),
-    sessionId: runner.sessionId,
-    newMessage: userMessage(userInput),
-    ...(signal ? { abortSignal: signal } : {}),
-  })) {
+  for await (const event of withoutAdkSpans(
+    runner.runAsync({
+      userId: userId(variables),
+      sessionId: runner.sessionId,
+      newMessage: userMessage(userInput),
+      ...(signal ? { abortSignal: signal } : {}),
+    }),
+  )) {
     if (event.partial) continue;
     throwOnErrorEvent(event as { errorCode?: unknown; errorMessage?: unknown }, plugin);
     usage = addUsage(usage, event.usageMetadata);
@@ -646,7 +651,7 @@ function toolsOf(ldConfig: AiConfigRep, handlers: Record<string, ToolFn> | undef
         name: spec.name || key,
         description: spec.description ?? '',
         ...(parameters ? { parameters: parameters as never } : {}),
-        execute: async (input: unknown) => (fn as (input: unknown) => unknown)(input),
+        execute: async (input: unknown) => withSpansRestored(fn as (input: unknown) => unknown)(input),
       }),
     );
   }
