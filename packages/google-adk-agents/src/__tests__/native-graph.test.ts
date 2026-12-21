@@ -82,7 +82,7 @@ vi.mock('@google/adk', () => {
         final: true,
         partial: false,
         content: { parts: [{ text: 'leaf-answer' }] },
-        usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 3, totalTokenCount: 5 },
+        usageMetadata: created.usage ?? { promptTokenCount: 2, candidatesTokenCount: 3, totalTokenCount: 5 },
       };
     }
   }

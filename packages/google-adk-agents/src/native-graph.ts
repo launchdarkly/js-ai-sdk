@@ -380,7 +380,9 @@ function visit(
         name: transferName(targetKey),
         description: `Transfer to ${targetKey}`,
         execute: () => {
-          handoff.target = targetKey;
+          // The first handoff of the node run wins; later ones, in this turn or a later one, do not override it.
+          // The first call to run is the first in the response: ADK JS runs one response's function calls in order (handleFunctionCallList in @google/adk functions.js: for...of with await).
+          handoff.target ??= targetKey;
           return targetKey;
         },
       }),

@@ -206,6 +206,40 @@ describe('real ADK runner', () => {
       expect(graph?.status.code).toBe(SpanStatusCode.ERROR);
     });
 
+    it('follows the first handoff of a turn, not the last', async () => {
+      const twoTransfers: Turn = () => ({
+        content: {
+          role: 'model',
+          parts: [
+            { functionCall: { id: 'c1', name: 'transfer_to_a', args: {} } },
+            { functionCall: { id: 'c2', name: 'transfer_to_b', args: {} } },
+          ],
+        },
+        usageMetadata: usage,
+      });
+      const leaf = (key: string) => ({
+        key,
+        config: { ...config, tools: undefined },
+        edges: [],
+        isTerminal: () => true,
+      });
+      const nodes: Record<string, unknown> = {
+        root: {
+          key: 'root',
+          config: { ...config, tools: undefined },
+          edges: [{ targetKey: 'a' }, { targetKey: 'b' }],
+          isTerminal: () => false,
+        },
+        a: leaf('a'),
+        b: leaf('b'),
+      };
+      const definition = { key: 'graph', root: nodes.root, getNode: (key: string) => nodes[key] };
+      await toAdkAgents(definition as never, { model: new StubModel([twoTransfers, answer, answer]) }).call('hi');
+
+      const graph = finished().find((span) => span.name === 'launchdarkly.graph');
+      expect(graph?.attributes['launchdarkly.graph.path']).toBe('root->a');
+    });
+
     it('passes the abort signal to the runner', async () => {
       const controller = new AbortController();
       const spy = vi.spyOn(InMemoryRunner.prototype, 'runAsync');
@@ -263,6 +297,57 @@ describe('real ADK runner', () => {
 
     const tool = finished().find((span) => span.name === 'execute_tool get_weather');
     expect(tool?.attributes['error.type']).toBe('cancelled');
+  });
+
+  describe('tool-use prompt tokens', () => {
+    const toolUse: Turn = () => ({
+      content: { role: 'model', parts: [{ text: 'done' }] },
+      usageMetadata: {
+        promptTokenCount: 10,
+        toolUsePromptTokenCount: 7,
+        candidatesTokenCount: 5,
+        thoughtsTokenCount: 20,
+        totalTokenCount: 42,
+      },
+    });
+    const expected = { input: 17, output: 25, total: 42 };
+    const noTools = { ...config, tools: undefined };
+
+    it('counts them as input on the run and the chat span', async () => {
+      const result = await createGoogleAdkAgentsHandler({ model: new StubModel([toolUse]) })(noTools as never, 'hi');
+      expect(result.usage).toEqual(expected);
+      const chat = finished().find((span) => span.name.startsWith('chat '));
+      expect(chat?.attributes['gen_ai.usage.input_tokens']).toBe(17);
+      expect(chat?.attributes['gen_ai.usage.output_tokens']).toBe(25);
+    });
+
+    it('counts them as input when streaming', async () => {
+      const handler = createGoogleAdkAgentsHandler({ model: new StubModel([toolUse]) });
+      let done: { usage?: unknown } | undefined;
+      for await (const event of handler.stream(noTools as never, 'hi')) if (event.type === 'done') done = event;
+      expect(done?.usage).toEqual(expected);
+    });
+
+    it('counts them as input on a graph run, with total = input + output', async () => {
+      const definition = {
+        key: 'graph',
+        root: { key: 'solo', config: noTools, edges: [], isTerminal: () => true },
+        getNode: () => {
+          throw new Error('no other nodes');
+        },
+      };
+      const result = await toAdkAgents(definition as never, { model: new StubModel([toolUse]) }).call('hi');
+      expect(result.usage).toEqual(expected);
+    });
+
+    it('derives the total from input and output when the response carries none', async () => {
+      const noTotal: Turn = () => ({
+        content: { role: 'model', parts: [{ text: 'done' }] },
+        usageMetadata: { promptTokenCount: 10, toolUsePromptTokenCount: 7, candidatesTokenCount: 5 },
+      });
+      const result = await createGoogleAdkAgentsHandler({ model: new StubModel([noTotal]) })(noTools as never, 'hi');
+      expect(result.usage).toEqual({ input: 17, output: 5, total: 22 });
+    });
   });
 
   describe('thinking tokens', () => {

@@ -924,14 +924,14 @@ function addUsage(usage: Usage, metadata: unknown): Usage {
 }
 
 function readUsage(metadata: unknown): Usage {
-  const prompt = usageField(metadata, 'promptTokenCount', 'prompt_token_count');
-  // Thinking tokens are billed as output.
+  // Tokens the model read from tool results count as input; thinking tokens are billed as output.
+  const prompt =
+    usageField(metadata, 'promptTokenCount', 'prompt_token_count') +
+    usageField(metadata, 'toolUsePromptTokenCount', 'tool_use_prompt_token_count');
   const candidates =
     usageField(metadata, 'candidatesTokenCount', 'candidates_token_count') +
     usageField(metadata, 'thoughtsTokenCount', 'thoughts_token_count');
-  let total = usageField(metadata, 'totalTokenCount', 'total_token_count');
-  if (total === 0 && (prompt || candidates)) total = prompt + candidates;
-  return { input: prompt, output: candidates, total };
+  return { input: prompt, output: candidates, total: prompt + candidates };
 }
 
 function usageField(metadata: unknown, ...keys: string[]): number {

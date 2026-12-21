@@ -114,14 +114,14 @@ export function abandonOpenSpans(spans: Span[], ended: Set<Span>): void {
 }
 
 export function usageCounts(metadata: unknown): { input: number; output: number; total: number } {
-  const prompt = field(metadata, 'promptTokenCount', 'prompt_token_count');
-  // Thinking tokens are billed as output.
+  // Tokens the model read from tool results count as input; thinking tokens are billed as output.
+  const prompt =
+    field(metadata, 'promptTokenCount', 'prompt_token_count') +
+    field(metadata, 'toolUsePromptTokenCount', 'tool_use_prompt_token_count');
   const candidates =
     field(metadata, 'candidatesTokenCount', 'candidates_token_count') +
     field(metadata, 'thoughtsTokenCount', 'thoughts_token_count');
-  let total = field(metadata, 'totalTokenCount', 'total_token_count');
-  if (total === 0 && (prompt || candidates)) total = prompt + candidates;
-  return { input: prompt, output: candidates, total };
+  return { input: prompt, output: candidates, total: prompt + candidates };
 }
 
 function field(metadata: unknown, ...keys: string[]): number {
