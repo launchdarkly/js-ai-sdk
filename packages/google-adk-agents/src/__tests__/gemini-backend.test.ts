@@ -61,7 +61,7 @@ describe('Gemini backend', () => {
       try {
         const handler = createGoogleAdkAgentsHandler({ apiKey: 'an-api-key' });
         await expect(handler(withToolAndSchema as never, 'hi', { lookup: () => 'x' })).rejects.toThrow(
-          /GOOGLE_GENAI_USE_VERTEXAI/,
+          /GOOGLE_GENAI_USE_VERTEXAI.*Unset the variable, or pass useVertexai/s,
         );
         expect(fetchSpy).not.toHaveBeenCalled();
       } finally {
@@ -80,7 +80,7 @@ describe('Gemini backend', () => {
       };
       await expect(
         toAdkAgents(definition as never, { apiKey: 'an-api-key', toolHandlers: { lookup: () => 'x' } }).call('hi'),
-      ).rejects.toThrow(/GOOGLE_GENAI_USE_VERTEXAI/);
+      ).rejects.toThrow(/GOOGLE_GENAI_USE_VERTEXAI.*Unset the variable, or pass useVertexai/s);
     });
 
     it.each([

@@ -3,7 +3,7 @@
  * No network. Nothing is mocked except the model, so these tests see what ADK really does:
  * its own spans, how it reads seeded history, and what it yields on a model error.
  */
-import { BaseLlm, InMemoryRunner, LlmAgent } from '@google/adk';
+import { BaseLlm, FunctionTool, InMemoryRunner, LlmAgent } from '@google/adk';
 import { context, SpanStatusCode, trace } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
@@ -235,6 +235,53 @@ describe('real ADK runner', () => {
       };
       const definition = { key: 'graph', root: nodes.root, getNode: (key: string) => nodes[key] };
       await toAdkAgents(definition as never, { model: new StubModel([twoTransfers, answer, answer]) }).call('hi');
+
+      const graph = finished().find((span) => span.name === 'launchdarkly.graph');
+      expect(graph?.attributes['launchdarkly.graph.path']).toBe('root->a');
+    });
+
+    it('follows the first transfer call in the model response', async () => {
+      const twoTransfers: Turn = () => ({
+        content: {
+          role: 'model',
+          parts: [
+            { functionCall: { id: 'c1', name: 'transfer_to_a', args: {} } },
+            { functionCall: { id: 'c2', name: 'transfer_to_b', args: {} } },
+          ],
+        },
+        usageMetadata: usage,
+      });
+      const leaf = (key: string) => ({
+        key,
+        config: { ...config, tools: undefined },
+        edges: [],
+        isTerminal: () => true,
+      });
+      const nodes: Record<string, unknown> = {
+        root: {
+          key: 'root',
+          config: { ...config, tools: undefined },
+          edges: [{ targetKey: 'a' }, { targetKey: 'b' }],
+          isTerminal: () => false,
+        },
+        a: leaf('a'),
+        b: leaf('b'),
+      };
+      const definition = { key: 'graph', root: nodes.root, getNode: (key: string) => nodes[key] };
+      // Delay the first call's tool: ADK still runs a response's calls in order, so the first call decides.
+      const original = FunctionTool.prototype.runAsync;
+      const spy = vi.spyOn(FunctionTool.prototype, 'runAsync').mockImplementation(async function (
+        this: FunctionTool,
+        request,
+      ) {
+        if (this.name === 'transfer_to_a') await new Promise((resolve) => setTimeout(resolve, 30));
+        return original.call(this, request);
+      });
+      try {
+        await toAdkAgents(definition as never, { model: new StubModel([twoTransfers, answer, answer]) }).call('hi');
+      } finally {
+        spy.mockRestore();
+      }
 
       const graph = finished().find((span) => span.name === 'launchdarkly.graph');
       expect(graph?.attributes['launchdarkly.graph.path']).toBe('root->a');
