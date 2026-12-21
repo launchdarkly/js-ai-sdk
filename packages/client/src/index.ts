@@ -9,6 +9,8 @@ registerAiSdkPackage(LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
 
 export type { AiConfigRep } from './client.js';
 export { config, configInternal } from './client.js';
+export type { ResolvedSource, ResolveOptions } from './code-defined.js';
+export { resolveCodeDefinedInternal } from './code-defined.js';
 export type { ContentCaptureOptions, SpanMessage, SpanMessagePart, ToolDefinitionInput } from './content.js';
 export {
   langChainContentText,
@@ -27,6 +29,7 @@ export {
   setConversationIdIfAbsent,
   withConversationId,
 } from './conversation.js';
+export { failureErrorType, markSpanFailed } from './errors.js';
 export type {
   AIConfig,
   CriterionSummary,
@@ -67,9 +70,12 @@ export {
   waitForTelemetry,
 } from './lifecycle.js';
 export { compose, globalRegistry, Registry } from './registry.js';
+export type { ResolvedPrompt, ResolvePromptArgs } from './resolve-prompt.js';
+export { resolvePrompt } from './resolve-prompt.js';
 export { registerAiSdkPackage } from './sdk-info.js';
 export { configure, effectiveCaptureContent, noteAiInvocation } from './sdk-options.js';
 export { reportUsage } from './sdk-usage.js';
+export { runShadow } from './shadow-requests.js';
 export {
   allSkills,
   getSkill,
@@ -135,6 +141,8 @@ export type {
   RouteResult,
   RunNodeOptions,
   SDKOptions,
+  ShadowResult,
+  ShadowTask,
   Skill,
   SkillOutcome,
   SkillOutcomeReason,
@@ -175,8 +183,10 @@ export {
   parseJSONWithPossibleFences,
   parseTemplate,
   pickForwardedModelParameters,
+  reportSpentUsage,
   setLdSpanAttributes,
   setModelIdentityAttributes,
   setUsageSpanAttributes,
+  toHandlerUsage,
   validateMaxRetries,
 } from './utils.js';

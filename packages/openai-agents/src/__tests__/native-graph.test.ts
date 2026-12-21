@@ -125,6 +125,9 @@ function makeRunResult(finalOutput = 'final response', inputTokens = 5, outputTo
 
 const ldContext = { kind: 'user' as const, key: 'u1' };
 
+/** The node-level events, each of which must carry its node entry's own run id. */
+const NODE_EVENT = /^\$ld:ai:(generation:|duration:total$|tokens:|tool_call)/;
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 describe('toOpenAIAgents', () => {
@@ -341,6 +344,7 @@ describe('toOpenAIAgents', () => {
 
   it('agent_end callback emits $ld:ai:generation:success', async () => {
     mockRunnerRun.mockImplementation(async () => {
+      capturedEventHandlers.agent_start?.({}, { name: 'root-agent' });
       capturedEventHandlers.agent_end?.({}, { name: 'root-agent' }, 'output');
       return makeRunResult();
     });
@@ -461,6 +465,71 @@ describe('toOpenAIAgents', () => {
     for (const call of mockTrack.mock.calls) {
       expect(call[2]).toEqual(expect.objectContaining({ environmentId: 'env-123' }));
     }
+  });
+
+  it('tracks each node entry under its own run id and the graph-level events under the graph run id', async () => {
+    mockRunnerRun.mockImplementation(async () => {
+      // The SDK's real order: agent_end fires only for the agent that gives the final output.
+      capturedEventHandlers.agent_start?.({}, { name: 'root-agent' });
+      capturedEventHandlers.agent_handoff?.({}, { name: 'root-agent' }, { name: 'leaf-agent' });
+      capturedEventHandlers.agent_start?.({}, { name: 'leaf-agent' });
+      capturedEventHandlers.agent_end?.({}, { name: 'leaf-agent' }, 'output');
+      return makeRunResult();
+    });
+    const runner = toOpenAIAgents(Promise.resolve(makeTwoNodeGraph()), { context: ldContext });
+    await runner.invoke('hi');
+
+    const graphRunId = mockSpan.setAttribute.mock.calls.find((c: unknown[]) => c[0] === 'launchdarkly.run.id')?.[1];
+    expect(graphRunId).toEqual(expect.any(String));
+    const nodeCalls = mockTrack.mock.calls.filter((c: unknown[]) => NODE_EVENT.test(c[0] as string));
+    const runIdsByNode = new Map<string, Set<string>>();
+    for (const [, , data] of nodeCalls) {
+      expect(data.graphKey).toBe('test-graph');
+      expect(data.runId).not.toBe(graphRunId);
+      runIdsByNode.set(data.configKey, (runIdsByNode.get(data.configKey) ?? new Set()).add(data.runId));
+    }
+    expect([...runIdsByNode.keys()].sort()).toEqual(['leaf-agent', 'root-agent']);
+    expect(runIdsByNode.get('root-agent')?.size).toBe(1);
+    expect(runIdsByNode.get('leaf-agent')?.size).toBe(1);
+    expect(new Set(nodeCalls.map((c: any[]) => c[2].runId)).size).toBe(2);
+
+    const graphCalls = mockTrack.mock.calls.filter((c: unknown[]) => (c[0] as string).startsWith('$ld:ai:graph:'));
+    expect(graphCalls.map((c: unknown[]) => c[0])).toEqual(
+      expect.arrayContaining(['$ld:ai:graph:node', '$ld:ai:graph:handoff_success', '$ld:ai:graph:invocation_success']),
+    );
+    for (const call of graphCalls) expect(call[2].runId).toBe(graphRunId);
+
+    // A second invocation mints two new node run ids and a new graph run id.
+    await runner.invoke('again');
+    const allNodeRunIds = new Set(
+      mockTrack.mock.calls.filter((c: unknown[]) => NODE_EVENT.test(c[0] as string)).map((c: any[]) => c[2].runId),
+    );
+    const allGraphRunIds = new Set(
+      mockTrack.mock.calls
+        .filter((c: unknown[]) => (c[0] as string).startsWith('$ld:ai:graph:'))
+        .map((c: any[]) => c[2].runId),
+    );
+    expect(allNodeRunIds.size).toBe(4);
+    expect(allGraphRunIds.size).toBe(2);
+    for (const id of allGraphRunIds) expect(allNodeRunIds.has(id)).toBe(false);
+  });
+
+  it('gives root → leaf → root three distinct node run ids, the re-entry minted at the handoff without a start hook', async () => {
+    mockRunnerRun.mockImplementation(async () => {
+      // Each handoff ends the node it leaves; agent_end fires only for the final agent.
+      capturedEventHandlers.agent_start?.({}, { name: 'root-agent' });
+      capturedEventHandlers.agent_handoff?.({}, { name: 'root-agent' }, { name: 'leaf-agent' });
+      capturedEventHandlers.agent_start?.({}, { name: 'leaf-agent' });
+      // The root is entered a second time through a handoff, with no start hook.
+      capturedEventHandlers.agent_handoff?.({}, { name: 'leaf-agent' }, { name: 'root-agent' });
+      capturedEventHandlers.agent_end?.({}, { name: 'root-agent' }, 'output');
+      return makeRunResult();
+    });
+    await toOpenAIAgents(Promise.resolve(makeTwoNodeGraph()), { context: ldContext }).invoke('hi');
+
+    const successes = mockTrack.mock.calls.filter((c: unknown[]) => c[0] === '$ld:ai:generation:success');
+    expect(successes.map((c: any[]) => c[2].configKey)).toEqual(['root-agent', 'leaf-agent', 'root-agent']);
+    expect(new Set(successes.map((c: any[]) => c[2].runId)).size).toBe(3);
   });
 
   it('does not call track when no context is provided', async () => {
@@ -624,5 +693,90 @@ describe('toOpenAIAgents', () => {
     expect(mockAgentConstructor.mock.calls[0][0].handoffs ?? []).toHaveLength(0);
     expect(warn).toHaveBeenCalledWith('[LaunchDarkly] Dropping cyclic edge "B" -> "A"');
     warn.mockRestore();
+  });
+  describe('a node that fails or is cancelled', () => {
+    const nodeEvents = (key: string) =>
+      mockTrack.mock.calls
+        .filter((c: any[]) => c[2].configKey === key && NODE_EVENT.test(c[0]))
+        .map((c: any[]) => [c[0], c[3]]);
+
+    /** Root runs a turn (live usage 30/4) and hands off; the leaf then fails with `error`. */
+    const failInLeaf = (error: unknown, leafSpent = { inputTokens: 0, outputTokens: 0 }) => {
+      mockRunnerRun.mockImplementation(async () => {
+        const runCtx = { usage: { inputTokens: 0, outputTokens: 0 } };
+        capturedEventHandlers.agent_start?.(runCtx, { name: 'root-agent' });
+        runCtx.usage.inputTokens = 30;
+        runCtx.usage.outputTokens = 4;
+        capturedEventHandlers.agent_handoff?.(runCtx, { name: 'root-agent' }, { name: 'leaf-agent' });
+        runCtx.usage.inputTokens += leafSpent.inputTokens;
+        runCtx.usage.outputTokens += leafSpent.outputTokens;
+        throw error;
+      });
+    };
+
+    it('reports the failing node with what it spent since it was entered, and the graph failure', async () => {
+      failInLeaf(Object.assign(new Error('upstream'), { status: 500 }), { inputTokens: 10, outputTokens: 2 });
+
+      await expect(
+        toOpenAIAgents(Promise.resolve(makeTwoNodeGraph()), { context: ldContext }).invoke('hi'),
+      ).rejects.toThrow('upstream');
+
+      expect(nodeEvents('root-agent')).toEqual([['$ld:ai:generation:success', 1]]);
+      expect(nodeEvents('leaf-agent')).toEqual([
+        ['$ld:ai:duration:total', expect.any(Number)],
+        ['$ld:ai:generation:error', 1],
+        ['$ld:ai:tokens:total', 12],
+        ['$ld:ai:tokens:input', 10],
+        ['$ld:ai:tokens:output', 2],
+      ]);
+      const graphNames = mockTrack.mock.calls
+        .map((c: any[]) => c[0])
+        .filter((n: string) => n.startsWith('$ld:ai:graph:'));
+      expect(graphNames.slice(-2)).toEqual(['$ld:ai:graph:duration:total', '$ld:ai:graph:invocation_failure']);
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('error.type', 'Error');
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('http.response.status_code', 500);
+    });
+
+    it('prefers the run usage the Agents SDK attached to its error', async () => {
+      failInLeaf(
+        Object.assign(new Error('Max turns exceeded'), { state: { usage: { inputTokens: 100, outputTokens: 10 } } }),
+      );
+
+      await expect(
+        toOpenAIAgents(Promise.resolve(makeTwoNodeGraph()), { context: ldContext }).invoke('hi'),
+      ).rejects.toThrow();
+
+      expect(nodeEvents('leaf-agent')).toContainEqual(['$ld:ai:tokens:input', 70]);
+      expect(nodeEvents('leaf-agent')).toContainEqual(['$ld:ai:tokens:output', 6]);
+    });
+
+    it('sends no node token events for a node that failed before any usage', async () => {
+      failInLeaf(new TypeError('fetch failed'));
+
+      await expect(
+        toOpenAIAgents(Promise.resolve(makeTwoNodeGraph()), { context: ldContext }).invoke('hi'),
+      ).rejects.toThrow();
+
+      expect(nodeEvents('leaf-agent').map(([name]) => name)).toEqual([
+        '$ld:ai:duration:total',
+        '$ld:ai:generation:error',
+      ]);
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('error.type', 'TypeError');
+    });
+
+    it('reports a cancelled run on the graph span and the open node as a failure', async () => {
+      failInLeaf(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+
+      await expect(
+        toOpenAIAgents(Promise.resolve(makeTwoNodeGraph()), { context: ldContext }).invoke('hi'),
+      ).rejects.toThrow();
+
+      expect(nodeEvents('leaf-agent').map(([name]) => name)).toEqual([
+        '$ld:ai:duration:total',
+        '$ld:ai:generation:error',
+      ]);
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('error.type', 'cancelled');
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('launchdarkly.run.cancelled', true);
+    });
   });
 });

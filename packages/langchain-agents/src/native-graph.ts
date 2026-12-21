@@ -3,7 +3,6 @@ import { AIMessage, type BaseMessage, HumanMessage, SystemMessage, ToolMessage }
 import { tool } from '@langchain/core/tools';
 import { Annotation, addMessages, Command, END, START, StateGraph } from '@langchain/langgraph';
 import { ToolNode, toolsCondition } from '@langchain/langgraph/prebuilt';
-import { ChatOpenAI } from '@langchain/openai';
 import {
   composeHistory,
   type GraphDefinition,
@@ -14,6 +13,7 @@ import {
   type Message,
   makeGraphTrackData,
   makeNodeTrackData,
+  markSpanFailed,
   type NativeTool,
   type ProviderGraphResponse,
   parseTemplate,
@@ -24,8 +24,8 @@ import {
 } from '@launchdarkly/ai-server';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import { z } from 'zod';
+import { resolveBaseModel } from './handler.js';
 import { toLangChainMessages } from './messages.js';
-import { modelConstructorParameters } from './model-parameters.js';
 import { libraryToolKeys, novaToolAliases } from './tool-names.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
@@ -162,6 +162,20 @@ const trackNode = (
   if (usage.output > 0) getClient().track('$ld:ai:tokens:output', ldContext, trackData, usage.output);
 };
 
+/** A model call that failed or was cancelled: its duration and one `$ld:ai:generation:error`, under the visit's run id. */
+const trackNodeFailure = (
+  node: GraphNode,
+  startTime: number,
+  ldContext: LDContext | undefined,
+  def: GraphDefinition,
+  runId: string,
+) => {
+  if (!ldContext) return;
+  const trackData = makeNodeTrackData(node, def.key, runId);
+  getClient().track('$ld:ai:duration:total', ldContext, trackData, Date.now() - startTime);
+  getClient().track('$ld:ai:generation:error', ldContext, trackData, 1);
+};
+
 const extractUsage = (msg: AIMessage) => {
   // biome-ignore lint/suspicious/noExplicitAny: LangChain AIMessage does not expose usage_metadata in public types
   const meta = (msg as any).usage_metadata;
@@ -192,8 +206,14 @@ export const toLangGraph = (
   defPromise: Promise<GraphDefinition>,
   opts?: {
     toolHandlers?: Record<string, ToolHandlerFn | NativeTool>;
-    /** Factory to create the chat model for a node. Defaults to `ChatOpenAI`. */
-    modelFactory?: (node: GraphNode) => BaseChatModel;
+    /**
+     * Factory to create the chat model for a node. It may return the model or a promise of it.
+     * Defaults to the model that `createLangChainAgentsHandler()` builds for the node's config,
+     * picked by its `provider.name`: `ChatAnthropic` for `anthropic`, `ChatBedrockConverse` for
+     * `bedrock`, `ChatGoogleGenerativeAI` for `gemini`, and `ChatOpenAI` for any other name,
+     * including an empty one.
+     */
+    modelFactory?: (node: GraphNode) => BaseChatModel | Promise<BaseChatModel>;
     /** LaunchDarkly context used for tracking events. Required for LD telemetry. */
     context?: LDContext;
   },
@@ -216,13 +236,10 @@ export const toLangGraph = (
     }
 
     const toolHandlers = opts?.toolHandlers ?? {};
-    const modelFactory =
-      opts?.modelFactory ??
-      ((node) =>
-        new ChatOpenAI({
-          ...modelConstructorParameters(node.config.model.parameters, 'openai'),
-          model: node.config.model.name,
-        }));
+    // The same per-provider factory as the single-agent handler, so a node gets the model
+    // class, parameter mapping and missing-package error that a `config()` call would.
+    const modelFactory: (node: GraphNode) => BaseChatModel | Promise<BaseChatModel> =
+      opts?.modelFactory ?? ((node) => resolveBaseModel(node.config));
     const ldContext = opts?.context;
 
     return trace.getTracer('@launchdarkly/ai-langchain-agents').startActiveSpan('launchdarkly.graph', async (span) => {
@@ -246,7 +263,7 @@ export const toLangGraph = (
           const isTerminal = node.isTerminal();
           const isMultiChild = outgoing.length > 1;
 
-          const chatModel = modelFactory(node);
+          const chatModel = await modelFactory(node);
           const handoffKeys = outgoing.map((edge) => `transfer_to_${sanitizeName(edge.targetKey)}`);
           const handoffAliases = novaToolAliases(node.config, [], handoffKeys);
           const handoffNames = new Set(handoffKeys.map((key) => handoffAliases.get(key) ?? key));
@@ -258,10 +275,19 @@ export const toLangGraph = (
           // the tools step sets `handedOff` when that call routes.
           // `callIds` holds its last model call's tool call ids; `start` is where the
           // node's current visit began.
-          const routing: { first?: string; handedOff: boolean; callIds: Set<string | undefined>; start: number } = {
+          // `runId` is the current visit's own run id: each node is its own model call and is
+          // counted as its own run, so every visit gets a fresh one instead of the graph's.
+          const routing: {
+            first?: string;
+            handedOff: boolean;
+            callIds: Set<string | undefined>;
+            start: number;
+            runId: string;
+          } = {
             handedOff: false,
             callIds: new Set(),
             start: 0,
+            runId: '',
           };
 
           // Handoff tools for each child edge — returning Command routes the graph
@@ -323,6 +349,7 @@ export const toLangGraph = (
             // anything else means the node was just entered.
             if (!(last && ToolMessage.isInstance(last) && routing.callIds.has(last.tool_call_id))) {
               routing.start = state.messages.length;
+              routing.runId = crypto.randomUUID();
             }
             const conversationMessages = [
               ...toNeutralHistory(state.messages.slice(0, routing.start), toolKeysByCallId),
@@ -341,7 +368,14 @@ export const toLangGraph = (
                   (chatModel as any).bindTools(allTools)
                 : chatModel;
 
-            const result = (await boundModel.invoke(fullMessages)) as AIMessage;
+            let result: AIMessage;
+            try {
+              result = (await boundModel.invoke(fullMessages)) as AIMessage;
+            } catch (err) {
+              // The visit's earlier model calls already sent their tokens; this call reported none.
+              trackNodeFailure(node, nodeStartTime, ldContext, def, routing.runId);
+              throw err;
+            }
             for (const call of result.tool_calls ?? []) {
               if (!call.id) continue;
               const key = toolKeys.get(call.name);
@@ -356,7 +390,7 @@ export const toLangGraph = (
             totalUsage.output += usage.output;
             totalUsage.total += usage.total;
 
-            trackNode(node, nodeStartTime, usage, ldContext, def, runId);
+            trackNode(node, nodeStartTime, usage, ldContext, def, routing.runId);
 
             return { messages: [result] };
           };
@@ -429,11 +463,11 @@ export const toLangGraph = (
         span.setStatus({ code: SpanStatusCode.OK });
         return { response: finalOutput, usage: totalUsage };
       } catch (err) {
-        const exception = err instanceof Error ? err : new Error(String(err));
-        span.recordException(exception);
-        span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+        markSpanFailed(span, err);
         if (ldContext) {
-          getClient().track('$ld:ai:graph:invocation_failure', ldContext, makeGraphTrackData(def.key, runId), 1);
+          const graphTrackData = makeGraphTrackData(def.key, runId);
+          getClient().track('$ld:ai:graph:duration:total', ldContext, graphTrackData, Date.now() - startTime);
+          getClient().track('$ld:ai:graph:invocation_failure', ldContext, graphTrackData, 1);
         }
         throw err;
       } finally {

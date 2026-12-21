@@ -15,7 +15,9 @@
 
 const SHUTDOWN_HOOKS_KEY = Symbol.for('@launchdarkly/ai-server:shutdown-hooks');
 
-function getHooks(): Map<string, () => void> {
+type ShutdownHook = () => void | Promise<void>;
+
+function getHooks(): Map<string, ShutdownHook> {
   // biome-ignore lint/suspicious/noExplicitAny: symbol-keyed property on globalThis has no typed accessor
   const g = globalThis as any;
   if (!g[SHUTDOWN_HOOKS_KEY]) {
@@ -27,23 +29,31 @@ function getHooks(): Map<string, () => void> {
 /**
  * Registers `hook` to run on every `shutdown()`, including before a client
  * exists. Keyed by `name`, so a second module instance registering the same
- * feature replaces the first hook rather than adding another.
+ * feature replaces the first hook rather than adding another. A hook that
+ * returns a promise is awaited before `shutdown()` flushes the client.
  */
-export function registerShutdownHook(name: string, hook: () => void): void {
+export function registerShutdownHook(name: string, hook: ShutdownHook): void {
   getHooks().set(name, hook);
 }
 
 /**
- * Runs every registered hook. A feature's cleanup must not break `shutdown()`,
- * so a hook that throws is logged and the rest still run.
+ * Runs every registered hook, synchronously, and returns a promise for the
+ * ones that returned a promise. A feature's cleanup must not break
+ * `shutdown()`, so a hook that throws or rejects is logged and the rest still
+ * run.
  */
-export function runShutdownHooks(): void {
+export function runShutdownHooks(): Promise<void> {
+  const pending: Promise<unknown>[] = [];
+  const warn = (name: string, err: unknown) =>
+    // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction; a failed cleanup must be visible
+    console.warn(`[LaunchDarkly] Clearing ${name} state failed during shutdown; continuing.`, err);
   for (const [name, hook] of getHooks()) {
     try {
-      hook();
+      const result = hook();
+      if (result && typeof result.then === 'function') pending.push(result.catch((err) => warn(name, err)));
     } catch (err) {
-      // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction; a failed cleanup must be visible
-      console.warn(`[LaunchDarkly] Clearing ${name} state failed during shutdown; continuing.`, err);
+      warn(name, err);
     }
   }
+  return Promise.all(pending).then(() => undefined);
 }

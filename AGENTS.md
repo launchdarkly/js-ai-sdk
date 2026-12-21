@@ -142,7 +142,7 @@ Avoid them: weigh size, maintenance, security, platform support and conflicts wi
 
 PRs are squash-merged with the PR title as the commit message, and release-please builds each package's changelog from those messages.
 
-- **A change to an experimental feature uses that feature's scope.** `feat`, `fix` and `perf` commits with that scope are listed under **Experimental** (`changelog-sections` in `release-please-config.json`). No feature is experimental now. Any other scope, such as `client`, `skills` (Agent Skills) or `evaluations` (Evaluations from Code), lists the change as a core feature or fix.
+- **A change to an experimental feature uses that feature's scope.** `feat`, `fix` and `perf` commits with that scope are listed under **Experimental** once the feature has a row in `changelog-sections` (`release-please-config.json`). No feature is experimental now: there are no rows, and the `/experimental` subpath holds only the deprecated shadow wrappers, which delegate to core. Any other scope, such as `client`, `skills` (Agent Skills) or `evaluations` (Evaluations from Code), lists the change as a core feature or fix.
 - **Use exactly one scope.** `feat(beta,client):` matches no Experimental row, so it lands under Features.
 - **A PR that changes both core and experimental behaviour** should be split. If it can't be, add a `BEGIN_COMMIT_OVERRIDE` block to its description with one conventional-commit line per change. An override also corrects a merged PR's title, as long as the release PR hasn't merged yet.
 - **A breaking experimental change** uses `!` while the package is 0.x: `feat(beta)!:` bumps the minor version, which is what an experimental break is allowed. After 1.0, `!` would force a major release. Use `feat(beta):` without `!` instead, and say the change is breaking in the title.
@@ -203,9 +203,9 @@ graph TD
 
 ### Tiers
 
-- **Tier 0 — Core** (`@launchdarkly/ai-server`): The foundation. Owns all LaunchDarkly integration, telemetry orchestration, shared data types, and the primary entry points (`config()`, `graph()`, `resolveGraph()`). Has no dependency on any other `@launchdarkly/ai-server` package.
+- **Tier 0 — Core** (`@launchdarkly/ai-server`): The foundation. Owns all LaunchDarkly integration, telemetry orchestration, shared data types, and the primary entry points (`config()`, `graph()`, `resolveGraph()`, `resolvePrompt()`). Has no dependency on any other `@launchdarkly/ai-server` package.
 - **Tier 0 — Convenience wrapper** (`@launchdarkly/ai-node`): A pure barrel that re-exports everything from `@launchdarkly/ai-server` and carries `@launchdarkly/node-server-sdk` as a hard dependency. No new logic — intended as the default install for Node.js applications so consumers do not need to manage the `node-server-sdk` peer dependency themselves.
-- **Tier 1 — Handler packages** (`@launchdarkly/ai-claude-*`, `@launchdarkly/ai-openai-*`, `@launchdarkly/ai-langchain-*`, `@launchdarkly/ai-vercel-*`, `@launchdarkly/ai-litellm-*`, …): Each wraps a specific AI provider SDK. Depends on `@launchdarkly/ai-server` for shared types and utilities. Must not depend on other Tier 1 packages.
+- **Tier 1 — Handler packages** (`@launchdarkly/ai-claude-*`, `@launchdarkly/ai-openai-*`, `@launchdarkly/ai-langchain-*`, `@launchdarkly/ai-vercel-*`, `@launchdarkly/ai-litellm-*`, `@launchdarkly/ai-bedrock-*`, …): Each wraps a specific AI provider SDK. Depends on `@launchdarkly/ai-server` for shared types and utilities. Must not depend on other Tier 1 packages.
 - **Tier 2 — Consumer applications** (e.g. `main.ts`, downstream projects): Imports from one or more handler packages and either `@launchdarkly/ai-node` (standard Node.js) or `@launchdarkly/ai-server` (edge/custom runtime). Owns tool implementations and orchestration logic. No `@launchdarkly/ai` package should ever depend on Tier 2 code.
 
 ### Rules
@@ -468,7 +468,7 @@ Returns:
 1. Fetches and validates the `AiConfigRep` variation from LaunchDarkly using `args.key` and the supplied `context`. Throws if the variation is disabled or invalid.
 2. Selects the handler by matching on `[config.provider.name, normalized mode]`. Selection priority: (a) exact provider match, ignoring any `providers` list; (b) a wildcard `['*', mode]` whose `providers` list contains the name, shortest list first and earlier registration on a tie; (c) an unscoped wildcard `['*', mode]`. Throws if no matching handler is found.
 3. Invokes the selected handler with the config, user input, tool handlers, variables, and history. The `context` passed to `.invoke()` is automatically merged into `variables` under the key `ldContext`, so templates can reference `{{ldContext.key}}`, `{{ldContext.email}}`, etc. Any caller-supplied `ldContext` variable is silently overwritten. If `history` is provided, it is passed to the handler as the 5th positional argument — messages-mode handlers splice it into the messages array; agent-mode handlers append it to the system prompt.
-4. Emits LaunchDarkly telemetry events: duration (`$ld:ai:duration:total`), outcome (`$ld:ai:generation:success` / `$ld:ai:generation:error`), and token counts (`$ld:ai:tokens:*`).
+4. Emits LaunchDarkly telemetry events: duration (`$ld:ai:duration:total`), outcome (`$ld:ai:generation:success` / `$ld:ai:generation:error`), and token counts (`$ld:ai:tokens:*`). A cancelled call (an abort the handler raises, or a `.stream()` the app stops reading before `done`) is a failure: one error, one duration, and the handler's root span ends ERROR with `error.type` `cancelled` and `launchdarkly.run.cancelled: true`. A failed or cancelled call also sends the token events, once, for what it spent before it ended; a failure before any usage sends none. Every failed root span carries `error.type` (the error's class name) and `http.response.status_code` when the error has one. Graph nodes, in `graph()` and in the native runners, follow the same rules under their own run ids; a failed or cancelled graph run sends `$ld:ai:graph:duration:total` and `$ld:ai:graph:invocation_failure` once and its `launchdarkly.graph` span carries `error.type`.
 5. If `judgeConfiguration` is present:
    - **Default (`skipJudges: false`):** runs each configured judge inline at its `samplingRate`. Results are returned in `ProviderResponse.judgeResults`.
    - **`skipJudges: true`:** builds serialisable `JudgeTask` objects for each judge (no AI calls). Returns them in `ProviderResponse.judgeTasks`. Pass each task to a worker thread calling `runJudge(task, handlers)` for background evaluation.
@@ -645,7 +645,7 @@ be.
 not an OTel semantic convention goes under it — `launchdarkly.config.key`,
 `launchdarkly.variation.key`, `launchdarkly.run.id`, `launchdarkly.graph.key`,
 `launchdarkly.environment.id`, `launchdarkly.graph.path`, `launchdarkly.operation.type`,
-`launchdarkly.stream.abandoned` — and so do span names this SDK invents, such as
+`launchdarkly.stream.abandoned`, `launchdarkly.run.cancelled` — and so do span names this SDK invents, such as
 `launchdarkly.graph`.
 
 `ld.ai.` is a different namespace with a different job: LaunchDarkly **metric and
@@ -655,6 +655,15 @@ ended up with `ld.ai.graph.key` while the root carried `launchdarkly.graph.key` 
 two names for one concept. Don't reintroduce it: a reader filtering on
 `launchdarkly.` should see everything this SDK owns and nothing should hide
 elsewhere.
+
+**Failed tool spans.** An `execute_tool` span that ends ERROR also carries
+`error.type` = `tool_error`, beside the recorded exception and never in place of it,
+and writes no `gen_ai.tool.call.result` even with content capture on. `tool_error` is
+for a tool that failed on its own. A tool call a cancellation stopped (an `AbortError`
+or `APIUserAbortError`, a run whose signal aborted, a sibling still open when the run
+aborted, or a stream the consumer abandoned) ends ERROR with `error.type` `cancelled`
+and `launchdarkly.run.cancelled`, plus `launchdarkly.stream.abandoned` on abandonment;
+it is never left UNSET. When a tool failed and the run was cancelled, cancellation wins.
 
 **Content attributes** — written unless capture is off for the run. Each handler
 resolves its effective `captureContent` when it runs: an explicit `true` or
@@ -669,7 +678,10 @@ by default and read `handler.captureContent` at the start of each run, so a
 - `gen_ai.tool.definitions` — the catalog as offered to the model, not as
   configured
 - `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result` — on `execute_tool`
-  spans
+  spans. A string is written as is and anything else as JSON. A value that
+  encodes to nothing (`null`, `undefined`, or an object whose `toJSON()` returns
+  `null`) writes no attribute, and a value JSON cannot encode (a circular
+  object, a `BigInt`, a non-finite number) is written with `String(value)`
 - `gen_ai.prompt.{i}.role|content` / `gen_ai.completion.{i}.role|content` — the
   older flat shape, written alongside the canonical one because LaunchDarkly's
   trace view parses only this pair today

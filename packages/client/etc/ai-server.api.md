@@ -96,6 +96,8 @@ export type ConfigArgs = {
     toolHandlers?: Record<string, ToolHandlerFn | NativeTool>;
     registry?: RegistryInput;
     skipJudges?: boolean;
+    skipShadows?: boolean;
+    shadowTimeoutSeconds?: number;
 };
 
 // Warning: (ae-internal-missing-underscore) The name "configInternal" should be prefixed with an underscore because the declaration is marked as @internal
@@ -269,6 +271,11 @@ export class EvaluationsModule {
 
 // @public
 export type EvalVerdict = 'pass' | 'fail';
+
+// Warning: (ae-internal-missing-underscore) The name "failureErrorType" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function failureErrorType(err: unknown): string;
 
 // @public @deprecated (undocumented)
 export type FDv2Mode = LaunchDarklySkillStoreMode;
@@ -664,6 +671,7 @@ export type LDVariationMeta = {
     mode?: 'agent' | 'completion' | 'judge';
     modelKey?: string;
     modelVersion?: number;
+    managedInCode?: boolean;
 };
 
 // Warning: (ae-internal-missing-underscore) The name "makeGraphTrackData" should be prefixed with an underscore because the declaration is marked as @internal
@@ -687,6 +695,11 @@ export const MANIFEST_FILENAME = ".launchdarkly-skills.json";
 
 // @public
 export const MANIFEST_VERSION = 1;
+
+// Warning: (ae-internal-missing-underscore) The name "markSpanFailed" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function markSpanFailed(span: Span, error: unknown, type?: string): void;
 
 // @public
 export type Message = {
@@ -759,6 +772,7 @@ export type ProviderResponse<T = string> = {
     usage: TokenUsage;
     judgeResults?: Record<string, JudgeCallResult>;
     judgeTasks?: JudgeTask[];
+    shadowTasks?: ShadowTask[];
     trackData: TrackData;
 };
 
@@ -818,14 +832,69 @@ export class Registry {
 // @public (undocumented)
 export type RegistryInput = Registry;
 
+// Warning: (ae-internal-missing-underscore) The name "reportSpentUsage" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function reportSpentUsage(variables: Record<string, unknown> | undefined, spent: RunUsage | (() => SpanUsage | undefined)): AbortSignal | undefined;
+
 // @public
 export function reportUsage(helper: string): void;
 
 // @public (undocumented)
 export function reportUsage(helper: string, packageName: string, packageVersion: string): void;
 
+// Warning: (ae-forgotten-export) The symbol "CodeDefinedArgs" needs to be exported by the entry point index.d.ts
+// Warning: (ae-forgotten-export) The symbol "CodeResolution" needs to be exported by the entry point index.d.ts
+// Warning: (ae-internal-missing-underscore) The name "resolveCodeDefinedInternal" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function resolveCodeDefinedInternal(args: CodeDefinedArgs): Promise<CodeResolution>;
+
+// @public
+export type ResolvedPrompt<P extends string | Message[] = string | Message[]> = {
+    readonly prompt: P;
+    readonly model?: string;
+    readonly provider?: string;
+    readonly parameters: Record<string, unknown>;
+    readonly source: ResolvedSource;
+    readonly variationKey?: string;
+    track<R>(call: () => R | Promise<R>, options?: {
+        input?: string;
+        history?: Message[];
+    }): Promise<R>;
+};
+
+// @public
+export type ResolvedSource = 'linked' | 'variation' | 'fallback';
+
 // @public
 export const resolveGraph: (key: string, options: GraphArgs) => Promise<GraphDefinition>;
+
+// @public
+export interface ResolveOptions {
+    captureContent?: boolean;
+    context: LDContext;
+    handlers?: ProviderHandler[];
+    key: string;
+    linkedVariation: string;
+    onJudgeTask?: (task: JudgeTask) => void;
+    onShadowTask?: (task: ShadowTask) => void;
+    runTimeoutSeconds?: number;
+    shadowTimeoutSeconds?: number;
+    skipJudges?: boolean;
+    skipShadows?: boolean;
+    variables?: Record<string, unknown>;
+}
+
+// @public
+export function resolvePrompt<P extends string | Message[]>(prompt: P, args: ResolvePromptArgs): Promise<ResolvedPrompt<P>>;
+
+// @public
+export interface ResolvePromptArgs extends ResolveOptions {
+    model?: string;
+    parameters?: Record<string, unknown>;
+    provider?: string;
+}
 
 // @public
 export type RouteResult = ProviderResponse & {
@@ -852,6 +921,11 @@ export type RunOptions = {
     concurrency?: number;
     pollIntervalSeconds?: number;
     pollTimeoutSeconds?: number;
+    github?: {
+        repository?: string;
+        commitSha?: string;
+        pullRequestNumber?: number;
+    } | false;
 } & ({
     handler: ProviderHandler;
     handlers?: never;
@@ -865,6 +939,9 @@ export type RunOptions = {
     aiConfig: AIConfig;
     generation?: GenerationOverrides;
 });
+
+// @public
+export function runShadow(task: ShadowTask, handlers: ProviderHandler[]): Promise<ShadowResult>;
 
 // @public
 export type RunSummary = {
@@ -938,6 +1015,37 @@ export function setToolDefinitionAttributes(span: Span, capture: boolean, tools:
 
 // @public
 export function setUsageSpanAttributes(span: Span, usage: SpanUsage): void;
+
+// @public
+export type ShadowResult = {
+    usage: TokenUsage;
+    trackData: TrackData & ShadowTask['trackData'];
+    error?: string;
+    judgeResults?: ProviderResponse['judgeResults'];
+};
+
+// @public
+export type ShadowTask = {
+    configKey: string;
+    shadowRequestId: string;
+    config: AiConfigRep;
+    meta: LDVariationMeta;
+    userInput: string | undefined;
+    history: Message[] | undefined;
+    variables: Record<string, unknown> | undefined;
+    context: LDContext;
+    timeoutSeconds: number;
+    trackData: {
+        runId: string;
+        isShadow: true;
+        primaryVariationKey: string;
+        shadowRequestId: string;
+        ownerKind: string;
+        ownerId: string;
+    };
+    spanAttributes: Record<string, string | boolean>;
+    conversationId?: string;
+};
 
 // @public
 export function shutdown(): Promise<void>;
@@ -1069,6 +1177,7 @@ export type StreamEvent = {
     response: string;
     usage: TokenUsage;
     judgeResults?: ProviderResponse['judgeResults'];
+    shadowTasks?: ShadowTask[];
 };
 
 // @public
@@ -1079,6 +1188,9 @@ export type TextContentBlock = {
 
 // @public
 export const textMessage: (role: SpanMessage["role"], content: string) => SpanMessage;
+
+// @public (undocumented)
+export function toHandlerUsage(usage: SpanUsage): Record<string, number>;
 
 // @public (undocumented)
 export type TokenUsage = {
@@ -1177,9 +1289,9 @@ export type WriteSkillsOptions = {
 
 // Warnings were encountered during analysis:
 //
-// temp/dts/evaluations.d.ts:48:5 - (ae-forgotten-export) The symbol "Transport" needs to be exported by the entry point index.d.ts
+// temp/dts/evaluations.d.ts:49:5 - (ae-forgotten-export) The symbol "Transport" needs to be exported by the entry point index.d.ts
 // temp/dts/skills-fdv2.d.ts:460:5 - (ae-forgotten-export) The symbol "Requester" needs to be exported by the entry point index.d.ts
-// temp/dts/types.d.ts:425:5 - (ae-forgotten-export) The symbol "parseGraphTopology" needs to be exported by the entry point index.d.ts
+// temp/dts/types.d.ts:430:5 - (ae-forgotten-export) The symbol "parseGraphTopology" needs to be exported by the entry point index.d.ts
 // temp/dts/utils.d.ts:44:5 - (ae-forgotten-export) The symbol "StreamHandlerInput" needs to be exported by the entry point index.d.ts
 
 // (No @packageDocumentation comment for this package)

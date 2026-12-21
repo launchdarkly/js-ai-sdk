@@ -9,10 +9,23 @@ Pass `{ providers: ['Bedrock'] }` to `createLangChainMessagesHandler` (and to `l
 ## Installation
 
 ```bash
-yarn add @launchdarkly/ai-server @launchdarkly/ai-langchain-messages dotenv
+yarn add @launchdarkly/ai-server @launchdarkly/ai-langchain-messages @opentelemetry/api dotenv
 ```
 
 The default model is `ChatOpenAI`, so set `OPENAI_API_KEY` unless you pass a custom `BaseChatModel`.
+
+### Built-in models
+
+When you pass no model, the handler builds one from the lowercased `config.provider.name`:
+
+| `provider.name` | Model | Package | Credentials |
+|---|---|---|---|
+| `anthropic` | `ChatAnthropic` | `@langchain/anthropic` | `ANTHROPIC_API_KEY` |
+| `bedrock` | `ChatBedrockConverse`, with `model.region` prefixed onto the model id | `@langchain/aws` | the AWS credential chain |
+| `gemini` | `ChatGoogleGenerativeAI` (Gemini API) | `@langchain/google-genai` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` |
+| anything else | `ChatOpenAI` | `@langchain/openai` | `OPENAI_API_KEY` |
+
+The Anthropic, Bedrock, and Gemini packages are optional peer dependencies, so install the one a config needs, for example `yarn add @langchain/google-genai` for a Gemini config. Only an allowlist of generation settings from `config.model.parameters` reaches the constructor. For Gemini that is `temperature`, `top_p`, `top_k`, `max_output_tokens` (or `max_tokens`), `stop_sequences` (or `stop`), and the flat `thinking_budget` and `thinking_level` (`minimal`, `low`, `medium`, `high`, or `xhigh`; the level wins when both are set). A nested `thinking_config` and `include_thoughts` are not read, and `seed`, `frequency_penalty`, `presence_penalty`, and `media_resolution` are dropped because the TypeScript `ChatGoogleGenerativeAI` has no fields for them. `maxRetries`, when you pass it to the handler, reaches whichever model it builds.
 
 ## Usage
 
@@ -69,6 +82,8 @@ const result = await langchainMessages(
 );
 ```
 
+Like `config()`, `langchainMessages` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It brings only this package's handler, which serves any provider in messages mode, so a shadow in agent mode runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
+
 ## How It Works
 
 - Uses the system prompt and conversation history defined in your LaunchDarkly flag config.
@@ -83,6 +98,8 @@ const result = await langchainMessages(
 | Variable | Description |
 |---|---|
 | `OPENAI_API_KEY` | Required when using the default `ChatOpenAI` model |
+| `GOOGLE_API_KEY` | The Gemini API key when the handler builds `ChatGoogleGenerativeAI` for a Gemini config. One of this or `GEMINI_API_KEY` is required |
+| `GEMINI_API_KEY` | Used for a Gemini config when `GOOGLE_API_KEY` is unset or empty |
 | `LD_SDK_KEY` | LaunchDarkly server-side SDK key |
 | `LD_SERVICE_NAME` | OTel `service.name` resource attribute (default: `nodejs-sdk`) |
 | `LD_ENVIRONMENT` | `deployment.environment` attribute attached to telemetry |

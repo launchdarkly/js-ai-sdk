@@ -19,9 +19,11 @@ import {
   langChainSpanMessages,
   langChainSpanUsage,
   type Message,
+  markSpanFailed,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  reportSpentUsage,
   reportUsage,
   type SpanUsage,
   setInputContentAttributes,
@@ -33,10 +35,12 @@ import {
   type Tool,
   type ToolDefinitionInput,
   type ToolHandlerFn,
+  toHandlerUsage,
   toolResultString,
 } from '@launchdarkly/ai-server';
 import { type Context, context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
 import { createAgent } from 'langchain';
+import { adaptGeminiModel, geminiApiKey } from './gemini.js';
 import { toLangChainMessages } from './messages.js';
 import { type LangChainModelClass, modelConstructorParameters } from './model-parameters.js';
 import { libraryToolKeys, novaToolAliases } from './tool-names.js';
@@ -49,12 +53,19 @@ const TRACER_NAME = '@launchdarkly/ai-langchain-agents';
  *
  * `gen_ai.provider.name` names who served the request, and its semconv enum has no `langchain`
  * member — LangChain is the framework, not the provider. Empty or missing names fall back to
- * `openai`, and Bedrock is written `aws.bedrock`, its semconv value. `gen_ai.system` keeps the `langchain` value the handler shipped, so existing
+ * `openai`, and Bedrock and Gemini are written `aws.bedrock` and `gcp.gemini`, their semconv values. `gen_ai.system` keeps the `langchain` value the handler shipped, so existing
  * dashboards do not break.
  */
-function servingProvider(config: AiConfigRep): string {
+export function servingProvider(config: AiConfigRep): string {
   const provider = (config.provider?.name || 'openai').toLowerCase();
-  return provider === 'bedrock' ? 'aws.bedrock' : provider;
+  switch (provider) {
+    case 'bedrock':
+      return 'aws.bedrock';
+    case 'gemini':
+      return 'gcp.gemini';
+    default:
+      return provider;
+  }
 }
 
 function resolvedModelName(config: AiConfigRep, fallbackName = ''): string {
@@ -79,7 +90,7 @@ function configForModelCall(config: AiConfigRep): AiConfigRep {
  * ran, which matters most in exactly the case this span exists for: a multi-turn run that switches
  * models partway through.
  */
-function startModelSpan(config: AiConfigRep, parentContext: Context): Span {
+export function startModelSpan(config: AiConfigRep, parentContext: Context): Span {
   const span = trace.getTracer(TRACER_NAME).startSpan(`chat ${config.model.name}`, undefined, parentContext);
   span.setAttribute('gen_ai.operation.name', 'chat');
   setModelIdentityAttributes(span, servingProvider(config), config.model.name, 'langchain');
@@ -91,7 +102,7 @@ function finishRootSpan(span: Span, config: AiConfigRep, runUsage: SpanUsage): v
   setUsageSpanAttributes(span, runUsage);
 }
 
-function finishModelSpan(
+export function finishModelSpan(
   span: Span,
   config: AiConfigRep,
   usage: Record<string, unknown>,
@@ -107,7 +118,7 @@ function finishModelSpan(
   span.end();
 }
 
-function startToolSpan(toolName: string, toolCallId: string, parentContext: Context): Span {
+export function startToolSpan(toolName: string, toolCallId: string, parentContext: Context): Span {
   const span = trace.getTracer(TRACER_NAME).startSpan(`execute_tool ${toolName}`, undefined, parentContext);
   span.setAttribute('gen_ai.operation.name', 'execute_tool');
   span.setAttribute('gen_ai.tool.name', toolName);
@@ -116,13 +127,21 @@ function startToolSpan(toolName: string, toolCallId: string, parentContext: Cont
 }
 
 /**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
+/**
  * `endedSpans` is passed only from the streaming path, where a `finally` may race this to the same
  * span; elsewhere there is exactly one end and the tracker is unnecessary.
  */
-function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+export function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>, type?: string): void {
+  markSpanFailed(span, error, type);
   if (endedSpans) endSpanOnce(span, endedSpans);
   else span.end();
 }
@@ -130,7 +149,7 @@ function failSpan(span: Span, error: unknown, endedSpans?: Set<Span>): void {
 // LangChain's LLMResult carries usage either on each generation's message (`usage_metadata`) or,
 // for some providers, in `llmOutput.tokenUsage`. Prefer the former, fall back to the latter.
 // biome-ignore lint/suspicious/noExplicitAny: LangChain LLMResult usage fields are not fully typed
-function extractLLMUsage(output: any): Record<string, unknown> {
+export function extractLLMUsage(output: any): Record<string, unknown> {
   const generations = (output?.generations ?? []).flat?.() ?? [];
   for (const gen of generations) {
     const usageMetadata = gen?.message?.usage_metadata;
@@ -157,6 +176,8 @@ export function buildSpanCallbacks(
   captureContent = false,
   toolDefinitions: ReadonlyArray<ToolDefinitionInput> = [],
   toolKeys: ReadonlyMap<string, string> = new Map(),
+  /** The handler's variables, so a run that fails or is cancelled can report what its turns spent. */
+  variables?: Record<string, unknown>,
 ) {
   const modelSpans = new Map<string, Span>();
   const toolSpans = new Map<string, Span>();
@@ -178,6 +199,8 @@ export function buildSpanCallbacks(
    * place their usage was ever visible.
    */
   const runUsage = createRunUsage();
+  // Aborts when the caller cancels the run (a shadow's timeout), so the run fails as `cancelled`.
+  const signal = reportSpentUsage(variables, runUsage);
 
   const startModel = (runId: string, messages?: unknown) => {
     if (modelSpans.has(runId)) return;
@@ -262,17 +285,26 @@ export function buildSpanCallbacks(
           const span = toolSpans.get(runId);
           if (!span) return;
           toolSpans.delete(runId);
-          failSpan(span, err);
+          failToolSpan(span, err, signal?.aborted);
         },
       },
     ],
     closeOpenSpans(error: unknown) {
       for (const span of modelSpans.values()) failSpan(span, error);
-      for (const span of toolSpans.values()) failSpan(span, error);
+      for (const span of toolSpans.values()) {
+        failToolSpan(span, error, signal?.aborted);
+      }
+      modelSpans.clear();
+      toolSpans.clear();
+    },
+    // Abandoning the stream cancels the call: every open span ends ERROR `cancelled`, marked abandoned.
+    abandonOpenSpans() {
+      for (const span of [...modelSpans.values(), ...toolSpans.values()]) endSpanOnce(span, new Set(), true);
       modelSpans.clear();
       toolSpans.clear();
     },
     runUsage,
+    signal,
   };
 }
 
@@ -290,26 +322,58 @@ function modelConstructorArgs(
   };
 }
 
-async function resolveBaseModel(aiConfig: AiConfigRep, llm?: LangChainModelSource): Promise<BaseChatModel> {
+/**
+ * The chat model for one config: the caller's `llm` if given, otherwise the default model for
+ * `config.provider.name`, with its mapped parameters and the error that names a missing optional
+ * package. `toLangGraph` builds each node's default model through this too, so a graph node gets
+ * the same model a single-agent call on that config would. Package-internal; not exported from the
+ * package index.
+ */
+export async function resolveBaseModel(aiConfig: AiConfigRep, llm?: LangChainModelSource): Promise<BaseChatModel> {
   const invocation = configForModelCall(aiConfig);
   if (typeof llm === 'function') return llm(invocation);
   if (llm) return llm;
   const provider = (invocation.provider?.name ?? '').toLowerCase();
   if (provider === 'anthropic') {
-    const { ChatAnthropic } = await import('@langchain/anthropic');
+    let mod: typeof import('@langchain/anthropic');
+    try {
+      mod = await import('@langchain/anthropic');
+    } catch (cause) {
+      throw new Error(
+        'Using Anthropic models requires @langchain/anthropic. Install it with: npm install @langchain/anthropic',
+        { cause },
+      );
+    }
     // biome-ignore lint/suspicious/noExplicitAny: constructor fields are narrowed per model class in modelConstructorParameters
-    return new ChatAnthropic(modelConstructorArgs(invocation, 'claude-3-5-sonnet-20241022', 'anthropic') as any);
+    return new mod.ChatAnthropic(modelConstructorArgs(invocation, 'claude-3-5-sonnet-20241022', 'anthropic') as any);
   }
   if (provider === 'bedrock') {
     // biome-ignore lint/suspicious/noExplicitAny: @langchain/aws loaded via dynamic import with no static types
     let mod: any;
     try {
       mod = await import('@langchain/aws');
-    } catch {
-      throw new Error('Using Bedrock models requires @langchain/aws. Install it with: npm install @langchain/aws');
+    } catch (cause) {
+      throw new Error('Using Bedrock models requires @langchain/aws. Install it with: npm install @langchain/aws', {
+        cause,
+      });
     }
     // biome-ignore lint/suspicious/noExplicitAny: constructor fields are narrowed per model class in modelConstructorParameters
     return new mod.ChatBedrockConverse(modelConstructorArgs(invocation, '', 'bedrock') as any);
+  }
+  if (provider === 'gemini') {
+    // biome-ignore lint/suspicious/noExplicitAny: @langchain/google-genai loaded via dynamic import with no static types
+    let mod: any;
+    try {
+      mod = await import('@langchain/google-genai');
+    } catch (cause) {
+      throw new Error(
+        'Using Gemini models requires @langchain/google-genai. Install it with: npm install @langchain/google-genai',
+        { cause },
+      );
+    }
+    const apiKey = geminiApiKey();
+    const fields = { ...modelConstructorArgs(invocation, 'gemini-2.5-flash', 'gemini'), ...(apiKey ? { apiKey } : {}) };
+    return adaptGeminiModel(new mod.ChatGoogleGenerativeAI(fields));
   }
   // biome-ignore lint/suspicious/noExplicitAny: constructor fields are narrowed per model class in modelConstructorParameters
   return new ChatOpenAI(modelConstructorArgs(invocation, 'gpt-4o', 'openai') as any);
@@ -434,7 +498,6 @@ export function createLangChainAgentsHandlerInternal(
         // TracerProvider without one would otherwise get a flat trace.
         const parentContext = trace.setSpan(context.active(), span);
 
-        const baseModel = await resolveBaseModel(config, llm);
         let systemPrompt = extractSystemPrompt(config, variables);
         if (config.outputFormat) {
           const schemaInstruction = `Respond with valid JSON matching this schema:\n${JSON.stringify(config.outputFormat)}`;
@@ -455,11 +518,17 @@ export function createLangChainAgentsHandlerInternal(
           captureContent,
           toToolDefinitions(config.tools),
           libraryToolKeys(aliases),
+          variables,
         );
         try {
+          // Inside the try so a missing provider package or key fails and ends the root span.
+          const baseModel = await resolveBaseModel(config, llm);
           const tools = config.tools ? buildAgentTools(config.tools, toolHandlers, aliases) : [];
           const agent = createAgent({ model: baseModel, tools, ...(systemPrompt ? { systemPrompt } : {}) });
-          const result = await agent.invoke({ messages: initialMessages }, { callbacks: spanCallbacks.callbacks });
+          const result = await agent.invoke(
+            { messages: initialMessages },
+            { callbacks: spanCallbacks.callbacks, ...(spanCallbacks.signal && { signal: spanCallbacks.signal }) },
+          );
 
           const runUsage = createRunUsage();
           for (const msg of result.messages as BaseMessage[]) {
@@ -479,7 +548,7 @@ export function createLangChainAgentsHandlerInternal(
           finishRootSpan(span, config, runUsage.total);
           span.setStatus({ code: SpanStatusCode.OK });
           span.end();
-          return { output, usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output } };
+          return { output, usage: toHandlerUsage(runUsage.total) };
         } catch (err) {
           spanCallbacks.closeOpenSpans(err);
           // There is no `result` to sum, so the run total comes from the callbacks, which saw every
@@ -513,7 +582,6 @@ export function createLangChainAgentsHandlerInternal(
       // Monitoring along with the `feature_flag` event it carries.
       const endedSpans = new Set<Span>();
 
-      const baseModel = await resolveBaseModel(config, llm);
       const systemPrompt = extractSystemPrompt(config, variables);
       const initialMessages = buildInitialMessages(config, userInput, variables, history);
       if (captureContent) {
@@ -530,8 +598,10 @@ export function createLangChainAgentsHandlerInternal(
         captureContent,
         toToolDefinitions(config.tools),
         libraryToolKeys(aliases),
+        variables,
       );
       try {
+        const baseModel = await resolveBaseModel(config, llm);
         const tools = config.tools ? buildAgentTools(config.tools, toolHandlers, aliases) : [];
         const agent = createAgent({ model: baseModel, tools, ...(systemPrompt ? { systemPrompt } : {}) });
 
@@ -573,7 +643,7 @@ export function createLangChainAgentsHandlerInternal(
         yield {
           type: 'done' as const,
           output: fullOutput,
-          usage: { input_tokens: runUsage.total.input, output_tokens: runUsage.total.output },
+          usage: toHandlerUsage(runUsage.total),
         };
       } catch (err) {
         spanCallbacks.closeOpenSpans(err);
@@ -585,7 +655,7 @@ export function createLangChainAgentsHandlerInternal(
         // the tree, including any chat span whose LangChain end-callback never fired. An abandoned
         // stream still spent whatever its completed turns cost, and nothing else will report it.
         if (!endedSpans.has(span)) {
-          spanCallbacks.closeOpenSpans(new Error('stream abandoned before completion'));
+          spanCallbacks.abandonOpenSpans();
           if (spanCallbacks.runUsage.reported) finishRootSpan(span, config, spanCallbacks.runUsage.total);
         }
         endSpanOnce(span, endedSpans, true);

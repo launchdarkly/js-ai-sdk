@@ -49,8 +49,11 @@ No other `@launchdarkly/ai-*` package may define or duplicate these. They import
 | `src/trajectory.ts` | Tool-call trajectory capture and rendering — `TrajectoryRecorder` (one per online invocation in `tracking.ts`, one per evaluation row offline), `exposedToolKeys`, and `renderTrajectory`, the text a judge reads in `message_history`. `HANDOFF_TOOL_PREFIX` is defined here once and used by `tracking.ts` and `graph.ts` |
 | `src/safe-fs.ts` | Symlink-refusing filesystem primitives. Knows nothing about skills; owns the single interceptable rename and unlink call sites |
 | `src/index.ts` | Public barrel — the package root, and the only surface handler packages import from |
-| `src/shadow-requests.ts` | Shadow requests (experimental) — `shadowConfig`, `runShadow`, the `$ld:ai-shadow:*` key mapping, sampling, timeouts, and judges on the shadow |
-| `src/experimental.ts` | Experimental barrel — `@launchdarkly/ai-server/experimental`. Exports shadow requests (`shadowConfig`, `runShadow`) |
+| `src/shadow-requests.ts` | Shadow requests — `runShadow`, the evaluation that keeps `shadowConfiguration`, the `$ld:ai-shadow:*` key mapping, sampling, timeouts, and judges on the shadow. `config()` (`client.ts`) runs them |
+| `src/shadow-requests-deprecated.ts` | The deprecated experimental `shadowConfig` and `runShadow`, which delegate to `config()` and the core `runShadow` |
+| `src/code-defined.ts` | Code-defined prompts and agents: `ResolveOptions`, `ResolvedSource`, and `resolveCodeDefinedInternal`, the internal entry point the framework packages share: the one evaluation (`variationDetail`), the linked-variation decision (including `_ldMeta.managedInCode`: only `false` makes the linked variation LaunchDarkly's, which then runs like any other variation), the fallback rows and their once-per-process logging, the drift signal, and one `CodeRun` per run (events, the `invoke_agent` root, judges and shadows in the background (a macrotask after success, or after `releaseAfterSuccess` when the package called `holdAfterSuccess`, bounded by `runTimeoutSeconds`), `CodeRun.fail(error, { type?, cancelled? })`, which a package calls the moment it observes a failure and which tracks the usage accumulated so far as the normal token events, once (skipped when 0), unlike `config()`, with `error.type` from `failureErrorType` and `http.response.status_code` from `markSpanFailed`, the same helpers `config()` uses, and the end-of-run fallback for a run that reports nothing more: `runTimeoutSeconds`, default 600, `FinalizationRegistry`, `shutdown()`, and `beforeExit`, which also flushes the client). A package's `onUnfinished` cleanup may return a promise, which the fallback awaits for at most `UNFINISHED_CLEANUP_MS` (2 seconds) before it sends the run's events; `shutdown()` awaits what its hooks return before telemetry shuts down and the client flushes, and a run's events go to the client it started on. Time options are in seconds and converted to milliseconds only at the timer |
+| `src/resolve-prompt.ts` | `resolvePrompt`, `ResolvedPrompt`, `ResolvePromptArgs` — the prompt form, and the response readers its `track` uses |
+| `src/experimental.ts` | Experimental barrel — `@launchdarkly/ai-server/experimental`. Exports only the deprecated shadow request names (`shadowConfig`, `runShadow`) |
 
 The Agent Skills module dependencies run **one way only**:
 
@@ -168,6 +171,8 @@ summary. Regenerate it rather than hand-editing, or it drifts from `index.ts`.
 ```ts
 export type { AiConfigRep } from './client.js';
 export { config, configInternal } from './client.js';
+export type { ResolvedSource, ResolveOptions } from './code-defined.js';
+export { resolveCodeDefinedInternal } from './code-defined.js';
 export type { ContentCaptureOptions, SpanMessage, SpanMessagePart, ToolDefinitionInput } from './content.js';
 export {
   langChainContentText,
@@ -226,9 +231,12 @@ export {
   waitForTelemetry,
 } from './lifecycle.js';
 export { compose, globalRegistry, Registry } from './registry.js';
+export type { ResolvedPrompt, ResolvePromptArgs } from './resolve-prompt.js';
+export { resolvePrompt } from './resolve-prompt.js';
 export { registerAiSdkPackage } from './sdk-info.js';
-export { configure } from './sdk-options.js';
+export { configure, effectiveCaptureContent, noteAiInvocation } from './sdk-options.js';
 export { reportUsage } from './sdk-usage.js';
+export { runShadow } from './shadow-requests.js';
 export {
   allSkills,
   getSkill,
@@ -294,6 +302,8 @@ export type {
   RouteResult,
   RunNodeOptions,
   SDKOptions,
+  ShadowResult,
+  ShadowTask,
   Skill,
   SkillOutcome,
   SkillOutcomeReason,
@@ -327,6 +337,7 @@ export {
   createHandlerInternal,
   createRunUsage,
   endSpanOnce,
+  isFunctionTool,
   langChainSpanUsage,
   normalizeModelParameters,
   omitModelStamps,
@@ -336,6 +347,7 @@ export {
   setLdSpanAttributes,
   setModelIdentityAttributes,
   setUsageSpanAttributes,
+  validateMaxRetries,
 } from './utils.js';
 ```
 
@@ -343,8 +355,9 @@ export {
 
 Published as `@launchdarkly/ai-server/experimental` (a subpath in `package.json` `exports`, built
 alongside the root by `tsup.config.ts`). Names here may change in a minor release and are **absent
-from the package root**. Shadow requests (`shadowConfig`, `runShadow`) are experimental. Agent Skills
-and Evaluations from Code were promoted to core and are exported from the root only.
+from the package root**. No feature is experimental now. Agent Skills, Evaluations from Code and
+shadow requests were promoted to core. The experimental shadow request names are deprecated and
+kept until the next major release.
 `@launchdarkly/ai-node/experimental` re-exports this entry point. Generated from
 `src/experimental.ts` the same way as the block above.
 
@@ -355,18 +368,27 @@ export {
   type ShadowResult,
   type ShadowTask,
   shadowConfig,
-} from './shadow-requests.js';
+} from './shadow-requests-deprecated.js';
 ```
 
 ### Shadow requests (`src/shadow-requests.ts`)
 
-`shadowConfig()` takes the same arguments as `config()` and returns what `config()` would. After the
-served variation succeeds, it runs each sampled shadow variation in the background on the same input.
+`config()` evaluates the served variation with its reason and keeps its `shadowConfiguration` apart.
+After the served variation succeeds, it runs each sampled shadow variation of the matched rule or
+fallthrough in the background on the same input, or, with `skipShadows: true`, returns them as
+`shadowTasks` (on the `done` event for `stream()`). `shadowTimeoutSeconds` (default 30) and a
+task's `timeoutSeconds` are in seconds; they become milliseconds only at the `setTimeout` in
+`withDeadline`. The deprecated `shadowConfig` keeps `shadowTimeoutMs` and divides it by 1000.
+A timeout is a cancellation: `withDeadline` aborts the `signal` on the run report, which each
+handler gets back from `reportSpentUsage` and passes to its provider calls, then, when the handler
+called `reportSpentUsage`, waits up to two seconds for it to settle before it rejects with
+`timeout`, so the shadow's spans end `cancelled` and its spent tokens are known. A handler package
+must pass that signal on.
 A shadow's events use the `$ld:ai-shadow:*` keys instead of `$ld:ai:*` (a key already under
 `$ld:ai-shadow:` is unchanged), and they carry `isShadow: true` plus the served call's `runId`. The
 shadow variation's judges score the shadow's answer, and their scores and judge model calls are also
-sent under `$ld:ai-shadow:*`. `runShadow()` runs a `ShadowTask` from `onTask` on a worker. User docs:
-[Shadow requests](README.md#shadow-requests-experimental).
+sent under `$ld:ai-shadow:*`. `runShadow()` (package root) runs a `ShadowTask` on a worker. User docs:
+[Shadow requests](README.md#shadow-requests).
 
 The stage rules, which every change here must keep:
 
@@ -378,7 +400,7 @@ The stage rules, which every change here must keep:
   registers its cleanup with `registerShutdownHook` (`src/shutdown-hooks.ts`) when it loads, and
   `shutdown()` runs whatever is registered. Agent Skills registers one from `skills-core.ts` under the
   name `Agent Skills` (the root loads it, and a test asserts so), and shadow requests register
-  `Shadow requests` from `shadow-requests.ts` when the experimental entry point loads.
+  `Shadow requests` from `shadow-requests.ts`, which the root loads too.
 - **Both entry points are in the API report.** `etc/ai-server.api.md` (root) and
   `etc/ai-server-experimental.api.md` are checked in; CI runs
   `yarn api:check` for every package. After an intended surface change run
@@ -450,7 +472,10 @@ Handlers may return any of these — the client normalizes them before emitting 
       - Records wall-clock duration, emits `$ld:ai:duration:total`
       - Calls `handler(config, userInput, toolHandlers, variables, history)`
       - On success: emits `$ld:ai:generation:success` + token tracks
-      - On error: emits `$ld:ai:generation:error` then re-throws
+      - On error, a cancellation (an abort the handler raised) included: emits `$ld:ai:generation:error`, then the token tracks for what the handler spent before it failed (read from the `RunReport` the handler fills through `reportSpentUsage(variables, runUsage)`; none when nothing was reported), then re-throws. `trackSpentOnFailure` turns this on; judges leave it off.
+   d. On `.stream()`, `executeAndStream(..., { reportCancellation: true })` does the same for a stream that throws, and treats a stream the app stops reading before `done` as a cancelled call: one `$ld:ai:duration:total`, one `$ld:ai:generation:error`, and the token tracks for what it spent. The handler ends its abandoned spans with `endSpanOnce(span, tracker, true)`, which marks them ERROR with `error.type` `cancelled`, `launchdarkly.run.cancelled` and `launchdarkly.stream.abandoned`. That holds for a handler called directly too, which sends no events.
+   f. `graph()` runs each node through `executeAndStream` with `reportCancellation`, so a node follows the same rules under its own run id. The graph run sends `$ld:ai:graph:duration:total` then `$ld:ai:graph:invocation_failure` once for a failure and for a stream the app stops reading before `done`, and `launchdarkly.graph` ends ERROR through `markSpanFailed` (`cancelled` and `launchdarkly.run.cancelled` for a cancellation). The native graph runners (`toOpenAIAgents`, `toLiteLLMAgents`, `toClaudeAgents`, `toLangGraph`, `toVercelAgents`) report a failed node the same way and send the same graph events.
+   e. Every handler fails its spans with `markSpanFailed`: `error.type` is `failureErrorType(err)` (the class name, or `cancelled` for `AbortError` / `APIUserAbortError`), plus `http.response.status_code` when the error carries one.
 3. If `judgeConfiguration.judges` is present, runs each judge handler (its `message_history` carries the invocation's rendered tool-call trajectory, recorded inside the `$ld:ai:tool_call` wrapper) (sampled by `samplingRate`) against the primary response, tracks `evaluationMetricKey`, and emits a `gen_ai.evaluation.result` span event on the judge's `invoke_agent` span (`gen_ai.evaluation.name` / `.score.value` / `.explanation`).
 4. Returns `ProviderResponse`: `{ response: string, usage: { input, output, total }, trackData: TrackData, judgeResults?: Record<string, JudgeCallResult>, judgeTasks?: JudgeTask[] }`. `judgeResults` is populated when `skipJudges` is `false` (default) and judges ran; `judgeTasks` is populated when `skipJudges: true`.
 
@@ -632,6 +657,10 @@ It is in **seconds**, defaulting to `10`. The signature is a cross-language cont
 ### 4a. Passing `debounceMs` and `timeout` in the same unit
 
 `WatchSkillsOptions` is `WriteSkillsOptions` plus two fields, so one options bag carries `debounceMs` in **milliseconds** (the TypeScript convention) beside `timeout` in **seconds** (the cross-language contract from pitfall 4). `{ debounceMs: 500, timeout: 10 }` is the sane pair; `{ debounceMs: 0.5, timeout: 10_000 }` is a 1 ms coalescing window and a nearly three-hour reconcile budget. Both are guarded for sign and finiteness, not for plausibility.
+
+### 4a2. Assuming `shadowTimeoutSeconds` is in milliseconds
+
+It is in **seconds**, defaulting to `30`, and so is `ShadowTask.timeoutSeconds`. This is the cross-language name, so `shadowTimeoutSeconds: 30000` is more than eight hours, not 30 seconds. Convert to milliseconds only at the timer. Only the deprecated experimental `shadowConfig` takes `shadowTimeoutMs`.
 
 ### 4b. Reading "no `removed` action" as "nothing is stale"
 

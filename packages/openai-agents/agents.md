@@ -23,6 +23,8 @@ That means the LaunchDarkly flag variation must have `provider.name === "OpenAI"
 | `src/handler.ts` | All implementation — tool wiring, agent construction, run invocation, telemetry |
 | `src/graph.ts` | `openaiGraph()` convenience wrapper around `graph()` |
 | `src/native-graph.ts` | `toOpenAIAgents()` native graph adapter |
+| `src/agent-mapping.ts` | `mapVariationOntoAgent()` — the one mapping of a variation onto a code-defined `Agent`, used by `resolveOpenAIAgent`, the handler's `agent` option and the native graph's `agents` |
+| `src/resolve.ts` | `resolveOpenAIAgent()` — code-defined agents: the copy, its listeners and `SpanningModel`, and per-run tracking keyed on the `RunContext` |
 | `src/index.ts` | Barrel: re-exports all public symbols |
 
 ---
@@ -44,8 +46,12 @@ export const openaiAgents: (
 // Graph convenience wrapper — identical to graph(key, { ...options, handlers: [createOpenAIAgentsHandler()] })
 export function openaiGraph(key: string, options: Omit<GraphOptions, 'handlers'>): { invoke(input, context, variables?): Promise<ProviderGraphResponse> }
 
-// Native graph adapter — builds an OpenAI Agents SDK swarm from a resolved GraphDefinition
+// Native graph adapter — builds an OpenAI Agents SDK swarm from a resolved GraphDefinition.
+// opts.agents / opts.linkedVariations: code-defined agents per node key.
 export function toOpenAIAgents(def: Promise<GraphDefinition>, opts?: object): { invoke(input?, variables?): Promise<ProviderGraphResponse> }
+
+// Code-defined agents — returns a tracked copy of the app's agent, or the agent itself on a fallback
+export async function resolveOpenAIAgent(agent: Agent, options: ResolveOptions & { toolHandlers?; modelProvider? }): Promise<Agent>
 ```
 
 ---
@@ -141,7 +147,7 @@ Span attributes set after the run:
 - `gen_ai.usage.output_tokens`
 - `gen_ai.usage.total_tokens`
 
-On error: `span.recordException(err)`, status ERROR, span ended, error re-thrown.
+On error: `span.recordException(err)`, status ERROR, span ended, error re-thrown. The span also carries `error.type` (the error's class name, or `cancelled` with `launchdarkly.run.cancelled: true` for an abort or a stream the app stops reading) and `http.response.status_code` when the error has one.
 
 ---
 
@@ -190,6 +196,22 @@ Span names and attributes are described in [Implementation Details → Telemetry
 | `@opentelemetry/api` | `SpanStatusCode`, `trace.getTracer().startActiveSpan()` for span creation |
 
 ---
+
+## Code-defined agents (`src/resolve.ts`)
+
+`resolveOpenAIAgent` calls the core's `resolveCodeDefinedInternal`, which evaluates the config and decides the row, then `agent.clone(changes)`. `changes` is empty on the code-owned linked row and `mapVariationOntoAgent()` otherwise, including the linked variation when `_ldMeta.managedInCode` is `false`. The native graph applies the same rule per node.
+
+- **Tracking seams.** Listeners on the copy (`agent_start`, `agent_tool_start` / `agent_tool_end`, `agent_handoff`, `agent_end`) and the copy's `model` wrapped in `SpanningModel`, whose parent is a function so each turn's `chat` span goes under the run it belongs to. A run's state is keyed on the `RunContext` the listeners receive. With several open runs, the turn is matched to its run by the Agents SDK trace (`getCurrentTrace()`), which each `Runner.run` creates.
+- **Judges and shadows wait for `Runner.run`.** `watchRunnerCalls` wraps `Runner.prototype.run` once, process-wide, and gives each call an `AsyncLocalStorage` scope. A run that starts in a scope calls `holdAfterSuccess`, and the scope calls `releaseAfterSuccess` when the call resolves or rejects, or when a streamed result's `completed` settles. A handoff away ends the copy's run while the Runner goes on with another agent, so the run's end is too early on its own. Inside a scope the hold lasts until the call settles, however long that takes; only a run outside any scope is bounded by `runTimeoutSeconds`. The scope also carries the Runner's `config.modelProvider`, which resolves a copy's string model when `resolveOpenAIAgent` got no `modelProvider`, so the copy's turns go where the Runner's would. A copy run by a `Runner` this package did not wrap (another copy of `@openai/agents`) gives no return signal, so its judges and shadows start, best effort, at `runTimeoutSeconds` or when the call returns if that is sooner: the copy's final output (`agent_end`) releases them, since the Runner returns its result straight after it, and after a handoff away they wait for `runTimeoutSeconds`. `shutdown()` drops them first. A later rejection of the call does not drop a copy's shadows after a handoff: they start when the call settles. Judges after a handoff are skipped, since the copy has no output to judge.
+- **Usage** is the run context's `usage` at the run's end minus its value at the start, so it is right whether or not the model could be wrapped.
+- **Failures, at once.** A run that throws fires no listener, so failures are taken from three seams, each idempotent through `CodeRun.fail`:
+  - **`SpanningModel`'s observer.** Each failed call marks its `chat` span ERROR with `error.type` (the class name, `cancelled` for an abort) and `http.response.status_code`. A call the Runner cannot retry (no `modelSettings.retry`, an abort, or a streamed call that already sent events) fails the run at once. A cancelled streamed call that the Runner stops reading (`request.signal` aborted) is the only signal of a streaming cancellation, because the Runner then returns without an error.
+  - **The run's Agents SDK agent span.** At `agent_start` the Runner has made the copy's agent span current (a `NoopSpan` when tracing is disabled), and the copy hooks its `setError`. The Runner calls it with `Error in agent run` and the error's text just before it rejects with an error no `errorHandlers` entry took, so max turns, guardrail tripwires, retries that ran out and errors in the Runner's own loop fail the run exactly. The type is the model error's class when the text matches it, else the class name in the text. The hook is removed when the entry ends.
+  - **The copy's function tools.** Each is a copy whose `invoke` records the call's outcome by call id: thrown (the Runner rejects with `ToolCallError`, so the run fails at `agent_tool_end`), the default error function's message (the span is `tool_error`, the run goes on), or still pending at `agent_tool_end` (the Runner timed it out; `raise_exception` fails the run as `ToolTimeoutError`).
+  - Anything else ends through the core's fallback (`run_unfinished`).
+- **`getRetryAdvice` is delegated** by `SpanningModel`, so the Runner's retry policies see the provider's advice.
+- **Implicit model settings.** The Runner computes its default settings (the GPT-5 reasoning effort and `verbosity: 'low'`) only for a model it resolves from a name. For a wrapped string model, `SpanningModel` merges `getDefaultModelSettings(name)` under the request's settings when the agent has no explicit settings, and exposes `model` so the Runner's GPT-5-only settings check sees the name.
+- **`clone()` does not copy listeners.** The user's are copied from the agent's event emitter first, so they fire before the SDK's.
 
 ## Common Pitfalls
 

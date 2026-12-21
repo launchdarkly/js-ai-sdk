@@ -163,6 +163,40 @@ describe('createVercelAgentsHandler', () => {
     expect(aiMocks.agentArguments[0].model).toBe('openai/gpt-5.6-sol');
   });
 
+  it('maps a full Bedrock id and pins its model.region to Bedrock on the Gateway', async () => {
+    await createVercelAgentsHandler()(
+      {
+        ...baseConfig,
+        model: { name: 'anthropic.claude-sonnet-4-5-20250929-v1:0', region: 'us' },
+        provider: { name: 'Bedrock' },
+      } as any,
+      'hello',
+    );
+    expect(aiMocks.agentArguments[0]).toMatchObject({
+      model: 'anthropic/claude-sonnet-4-5-20250929',
+      providerOptions: { gateway: { inferenceRegion: { providers: { bedrock: { scope: 'zone', geoRegion: 'us' } } } } },
+    });
+  });
+
+  it('sends no providerOptions when there is no region to pin', async () => {
+    await createVercelAgentsHandler()(baseConfig as any, 'hello');
+    expect(aiMocks.agentArguments[0]).not.toHaveProperty('providerOptions');
+  });
+
+  it('fails the run for a Bedrock region the Gateway cannot pin', async () => {
+    await expect(
+      createVercelAgentsHandler()(
+        {
+          ...baseConfig,
+          model: { name: 'anthropic.claude-sonnet-4-5-20250929-v1:0', region: 'apac' },
+          provider: { name: 'Bedrock' },
+        } as any,
+        'hello',
+      ),
+    ).rejects.toThrow('has no Vercel AI Gateway inference region');
+    expect(aiMocks.agentArguments).toHaveLength(0);
+  });
+
   it('passes the gateway model name unchanged and supports model instances', async () => {
     const model = { modelId: 'injected' };
     await createVercelAgentsHandler({ model } as any)(baseConfig as any, 'hello');
@@ -303,6 +337,7 @@ describe('createVercelAgentsHandler', () => {
         { role: 'assistant', content: 'earlier answer' },
         { role: 'user', content: 'follow up' },
       ],
+      onStepEnd: expect.any(Function),
     });
     expect(JSON.stringify(aiMocks.agentArguments[0].instructions)).not.toContain('Conversation History');
   });
@@ -444,6 +479,27 @@ describe('createVercelAgentsHandler', () => {
     });
   });
 
+  it('sums cache tokens across steps beside the inclusive input', async () => {
+    const step = {
+      usage: {
+        inputTokens: 500,
+        outputTokens: 5,
+        inputTokenDetails: { cacheReadTokens: 400, cacheWriteTokens: 50 },
+      },
+    };
+    aiMocks.generate.mockResolvedValue({ text: 'done', steps: [step, step] });
+    const result = await createVercelAgentsHandler()(baseConfig, 'q');
+    expect(result.usage).toEqual({
+      input_tokens: 100,
+      output_tokens: 10,
+      cache_read_input_tokens: 800,
+      cache_creation_input_tokens: 100,
+      total_tokens: 1010,
+    });
+    expect(spanMocks.root.setAttribute).toHaveBeenCalledWith('gen_ai.usage.cache_read.input_tokens', 800);
+    expect(spanMocks.root.setAttribute).toHaveBeenCalledWith('gen_ai.usage.cache_creation.input_tokens', 100);
+  });
+
   it('normalizes aggregate agent usage', async () => {
     aiMocks.generate.mockResolvedValue({
       text: 'done',
@@ -457,6 +513,7 @@ describe('createVercelAgentsHandler', () => {
   it.each([
     ['Bedrock', 'aws.bedrock'],
     ['bedrock', 'aws.bedrock'],
+    ['Gemini', 'gcp.gemini'],
     ['Azure', 'azure'],
   ] as const)('writes provider %s as %s on both keys of the root and chat spans', async (providerName, expected) => {
     const cfg = {
@@ -492,7 +549,10 @@ describe('createVercelAgentsHandler', () => {
     const events = await collect(
       createVercelAgentsHandler().stream?.(baseConfig as any, 'q', {}, {}) as AsyncIterable<any>,
     );
-    expect(aiMocks.stream).toHaveBeenCalledWith({ messages: [{ role: 'user', content: 'q' }] });
+    expect(aiMocks.stream).toHaveBeenCalledWith({
+      messages: [{ role: 'user', content: 'q' }],
+      onStepEnd: expect.any(Function),
+    });
     expect(events).toEqual([
       { type: 'chunk', text: 'agent ' },
       { type: 'chunk', text: 'answer' },

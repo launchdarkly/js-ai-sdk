@@ -1,7 +1,5 @@
 # `@launchdarkly/ai-litellm-agents`
 
-**Experimental.** This package stays on 0.x until the Python and JavaScript LiteLLM integrations match.
-
 LiteLLM integration for `@launchdarkly/ai-server` using the OpenAI Agents SDK.
 Every evaluated model is explicitly bound to an OpenAI-compatible client owned
 by the caller, so requests cannot fall back to the default OpenAI endpoint.
@@ -34,6 +32,8 @@ const result = await config({
   handler: createLiteLLMAgentsHandler(),
 }).invoke('Research this', { kind: 'user', key: 'user-123' });
 ```
+
+Like `config()`, `litellmAgents` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It brings only this package's handler, which serves any provider in agent mode, so a shadow in messages mode runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
 
 The package exports `litellmAgents`, `litellmGraph`, and `toLiteLLMAgents`
 convenience adapters. The handler advertises `['*', 'agent']`. `baseURL` (or

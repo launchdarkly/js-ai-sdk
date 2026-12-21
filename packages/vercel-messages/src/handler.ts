@@ -7,14 +7,19 @@ import {
   type config,
   configInternal,
   createHandlerInternal,
+  createRunUsage,
+  endSpanOnce,
   isFunctionTool,
   type LDContext,
   type Message,
   type MessageContent,
+  markSpanFailed,
   type NativeTool,
   type ProviderHandler,
   parseTemplate,
+  reportSpentUsage,
   reportUsage,
+  type SpanUsage,
   setInputContentAttributes,
   setLdSpanAttributes,
   setModelIdentityAttributes,
@@ -25,6 +30,7 @@ import {
   type ToolDefinitionInput,
   type ToolHandlerFn,
   textMessage,
+  toHandlerUsage,
   validateMaxRetries,
 } from '@launchdarkly/ai-server';
 import { context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
@@ -39,6 +45,7 @@ import {
   type ToolSet,
   tool,
 } from 'ai';
+import { gatewayProviderOptions } from './inference-region.js';
 import { gatewayModelId } from './model-id.js';
 import { buildModelParameterOptions } from './model-parameters.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
@@ -62,7 +69,7 @@ export interface VercelMessagesOptions extends ContentCaptureOptions {
   maxRetries?: number;
 }
 
-type Usage = { input: number; output: number; total: number };
+type Usage = SpanUsage & { total: number };
 
 function numberOrZero(value: unknown): number {
   const parsed = Number(value ?? 0);
@@ -73,21 +80,60 @@ function normalizeUsage(usage: unknown): Usage {
   const raw = (usage ?? {}) as Record<string, unknown>;
   const input = numberOrZero(raw.inputTokens ?? raw.input_tokens ?? raw.input);
   const output = numberOrZero(raw.outputTokens ?? raw.output_tokens ?? raw.output);
-  return { input, output, total: numberOrZero(raw.totalTokens ?? raw.total_tokens) || input + output };
-}
-
-function returnedUsage(usage: Usage): Record<string, number> {
+  const details = raw.inputTokenDetails;
+  const detail = (key: string) =>
+    typeof details === 'object' && details !== null && key in details
+      ? numberOrZero(Object.getOwnPropertyDescriptor(details, key)?.value)
+      : 0;
   return {
-    input_tokens: usage.input,
-    output_tokens: usage.output,
-    total_tokens: usage.total,
+    input,
+    output,
+    cacheRead: detail('cacheReadTokens'),
+    cacheCreation: detail('cacheWriteTokens'),
+    total: numberOrZero(raw.totalTokens ?? raw.total_tokens) || input + output,
   };
 }
 
-/** The configured provider, lower-cased, with Bedrock as its semconv value `aws.bedrock`. */
+/**
+ * Sums each model step as it ends, so a run that fails or is cancelled after a step completed can
+ * still report what it spent: on its root span, and through `reportSpentUsage` into its token
+ * events. The AI SDK only reports a run total once the whole run succeeds.
+ */
+function trackStepSpend(variables: Record<string, unknown>) {
+  const runUsage = createRunUsage();
+  // Aborts when the caller cancels the run (a shadow's timeout), so the run fails as `cancelled`.
+  const signal = reportSpentUsage(variables, runUsage);
+  return {
+    runUsage,
+    signal,
+    onStepEnd(step: { usage?: unknown }) {
+      // A step that reported no usage adds nothing: zeros would claim it cost nothing.
+      if (step.usage == null) return;
+      const usage = normalizeUsage(step.usage);
+      runUsage.add(usage);
+    },
+    /** Writes the spend on a failed or abandoned root, when any step reported it. */
+    writeTo(span: Span) {
+      if (runUsage.reported) setUsageSpanAttributes(span, runUsage.total);
+    },
+  };
+}
+
+function returnedUsage(usage: Usage): Record<string, number> {
+  return { ...toHandlerUsage(usage), total_tokens: usage.total };
+}
+
+/** The configured provider, lower-cased, with Bedrock and Gemini as their semconv values `aws.bedrock` and `gcp.gemini`. */
 function servingProvider(config: AiConfigRep): string {
   const provider = (config.provider?.name || 'unknown').toLowerCase();
-  return provider === 'bedrock' ? 'aws.bedrock' : provider;
+  switch (provider) {
+    case 'bedrock':
+      return 'aws.bedrock';
+    case 'gemini':
+      return 'gcp.gemini';
+    default:
+      return provider;
+  }
 }
 
 async function resolveModel(config: AiConfigRep, options: VercelMessagesOptions): Promise<LanguageModel | string> {
@@ -169,10 +215,18 @@ function messageText(message: ModelMessage): string {
     .join('');
 }
 
+/**
+ * Ends a failed tool call's span ERROR. A tool that failed on its own is `tool_error`; one the call's
+ * cancellation stopped (an abort error, or any failure once the run's signal has aborted) is
+ * `cancelled`, which wins when both apply. The recorded exception stays beside the label.
+ */
+function failToolSpan(span: Span, error: unknown, runAborted = false): void {
+  markSpanFailed(span, error, runAborted ? 'cancelled' : 'tool_error');
+  span.end();
+}
+
 function failSpan(span: Span, error: unknown): void {
-  const exception = error instanceof Error ? error : new Error(String(error));
-  span.recordException(exception);
-  span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
+  markSpanFailed(span, error);
   span.end();
 }
 
@@ -185,7 +239,7 @@ function startChatSpan(config: AiConfigRep, parentSpan: Span): Span {
 }
 
 function finishChatSpan(span: Span, usage: Usage): void {
-  setUsageSpanAttributes(span, { input: usage.input, output: usage.output, cacheRead: 0, cacheCreation: 0 });
+  setUsageSpanAttributes(span, usage);
   span.setStatus({ code: SpanStatusCode.OK });
   span.end();
 }
@@ -201,6 +255,7 @@ function buildTools(
   handlers: Record<string, ToolHandlerFn | NativeTool>,
   parentSpan: Span,
   captureContent: boolean,
+  signal: AbortSignal | undefined,
 ): { tools: ToolSet; definitions: ToolDefinitionInput[] } {
   const available = toolDefinitions(configTools ?? {}, handlers);
   const tools = Object.fromEntries(
@@ -225,7 +280,7 @@ function buildTools(
             toolSpan.end();
             return result;
           } catch (error) {
-            failSpan(toolSpan, error);
+            failToolSpan(toolSpan, error, signal?.aborted);
             throw error;
           }
         },
@@ -265,11 +320,13 @@ function requestOutput(schema: Record<string, unknown> | undefined) {
 
 function resultUsage(result: { usage?: unknown; steps?: Array<{ usage?: unknown }> }): Usage {
   if (result.usage) return normalizeUsage(result.usage);
-  const total = { input: 0, output: 0, total: 0 };
+  const total = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0, total: 0 };
   for (const step of result.steps ?? []) {
     const usage = normalizeUsage(step.usage);
     total.input += usage.input;
     total.output += usage.output;
+    total.cacheRead += usage.cacheRead;
+    total.cacheCreation += usage.cacheCreation;
     total.total += usage.total;
   }
   return total;
@@ -293,10 +350,17 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
         setModelIdentityAttributes(rootSpan, servingProvider(configRep), configRep.model.name);
         setLdSpanAttributes(rootSpan, variables);
         let chatSpan: Span | undefined;
+        const spend = trackStepSpend(variables);
         try {
           const system = systemInstructions(configRep, variables);
           const messages = buildMessages(configRep, userInput, variables, history);
-          const { tools, definitions } = buildTools(configRep.tools, toolHandlers, rootSpan, captureContent);
+          const { tools, definitions } = buildTools(
+            configRep.tools,
+            toolHandlers,
+            rootSpan,
+            captureContent,
+            spend.signal,
+          );
           setInputContentAttributes(rootSpan, captureContent, {
             systemInstructions: system,
             messages: spanMessages(messages),
@@ -309,31 +373,32 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
             toolDefinitions: definitions,
           });
           const output = requestOutput(configRep.outputFormat);
+          const model = await resolveModel(configRep, options);
+          const providerOptions = gatewayProviderOptions(configRep, model);
           const result = await generateText({
             ...buildModelParameterOptions(configRep.model.parameters),
             ...retryOptions(options),
-            model: await resolveModel(configRep, options),
+            model,
+            ...(providerOptions ? { providerOptions } : {}),
             messages,
             ...(system ? { system } : {}),
             ...(Object.keys(tools).length > 0 ? { tools, stopWhen: stepCountIs(MAX_STEPS) } : {}),
             ...(output ? { output } : {}),
+            onStepEnd: spend.onStepEnd,
+            ...(spend.signal && { abortSignal: spend.signal }),
           });
           const usage = resultUsage(result);
           const resultOutput = output ? JSON.stringify(result.output) : result.text;
           setOutputContentAttributes(chatSpan, captureContent, [textMessage('assistant', resultOutput)]);
           setOutputContentAttributes(rootSpan, captureContent, [textMessage('assistant', resultOutput)]);
           finishChatSpan(chatSpan, usage);
-          setUsageSpanAttributes(rootSpan, {
-            input: usage.input,
-            output: usage.output,
-            cacheRead: 0,
-            cacheCreation: 0,
-          });
+          setUsageSpanAttributes(rootSpan, usage);
           rootSpan.setStatus({ code: SpanStatusCode.OK });
           rootSpan.end();
           return { output: resultOutput, usage: returnedUsage(usage) };
         } catch (error) {
           if (chatSpan) failSpan(chatSpan, error);
+          spend.writeTo(rootSpan);
           failSpan(rootSpan, error);
           throw error;
         }
@@ -344,6 +409,7 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
       rootSpan.setAttribute('gen_ai.operation.name', 'invoke_agent');
       setModelIdentityAttributes(rootSpan, servingProvider(configRep), configRep.model.name);
       setLdSpanAttributes(rootSpan, variables);
+      const spend = trackStepSpend(variables);
       let chatSpan: Span | undefined;
       let chatEnded = false;
       let rootEnded = false;
@@ -353,20 +419,30 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
       try {
         const system = systemInstructions(configRep, variables);
         const messages = buildMessages(configRep, userInput, variables, history);
-        const { tools, definitions } = buildTools(configRep.tools, toolHandlers, rootSpan, captureContent);
+        const { tools, definitions } = buildTools(
+          configRep.tools,
+          toolHandlers,
+          rootSpan,
+          captureContent,
+          spend.signal,
+        );
         setInputContentAttributes(rootSpan, captureContent, {
           systemInstructions: system,
           messages: spanMessages(messages),
           toolDefinitions: definitions,
         });
         chatSpan = startChatSpan(configRep, rootSpan);
+        const model = await resolveModel(configRep, options);
+        const providerOptions = gatewayProviderOptions(configRep, model);
         const result = streamText({
           ...buildModelParameterOptions(configRep.model.parameters),
           ...retryOptions(options),
-          model: await resolveModel(configRep, options),
+          model,
+          ...(providerOptions ? { providerOptions } : {}),
           messages,
           ...(system ? { system } : {}),
           ...(Object.keys(tools).length > 0 ? { tools, stopWhen: stepCountIs(MAX_STEPS) } : {}),
+          onStepEnd: spend.onStepEnd,
         });
         iterator = result.textStream[Symbol.asyncIterator]();
         while (true) {
@@ -383,7 +459,7 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
         setOutputContentAttributes(rootSpan, captureContent, [textMessage('assistant', fullOutput)]);
         finishChatSpan(chatSpan, usage);
         chatEnded = true;
-        setUsageSpanAttributes(rootSpan, { input: usage.input, output: usage.output, cacheRead: 0, cacheCreation: 0 });
+        setUsageSpanAttributes(rootSpan, usage);
         rootSpan.setStatus({ code: SpanStatusCode.OK });
         rootSpan.end();
         rootEnded = true;
@@ -394,14 +470,19 @@ function createVercelMessagesHandlerInternal(options: VercelMessagesOptions = {}
           chatEnded = true;
         }
         if (!rootEnded) {
+          spend.writeTo(rootSpan);
           failSpan(rootSpan, error);
           rootEnded = true;
         }
         throw error;
       } finally {
         if (!completed) await iterator?.return?.();
-        if (chatSpan && !chatEnded) chatSpan.end();
-        if (!rootEnded) rootSpan.end();
+        if (chatSpan && !chatEnded) endSpanOnce(chatSpan, new Set(), true);
+        if (!rootEnded) {
+          // Abandoned: the steps that completed before the stop were billed.
+          spend.writeTo(rootSpan);
+          endSpanOnce(rootSpan, new Set(), true);
+        }
       }
     },
     options.captureContent,

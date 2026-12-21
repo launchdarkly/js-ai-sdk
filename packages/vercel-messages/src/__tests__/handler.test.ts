@@ -158,6 +158,65 @@ describe('createVercelMessagesHandler', () => {
     expect(aiMocks.generateText).toHaveBeenCalledWith(expect.objectContaining({ model: 'openai/gpt-5.6-sol' }));
   });
 
+  describe('Bedrock model.region', () => {
+    const bedrockConfig = (region?: string) => ({
+      ...baseConfig,
+      provider: { name: 'Bedrock' },
+      model: { name: 'eu.anthropic.claude-sonnet-4-5-20250929-v1:0', ...(region ? { region } : {}) },
+    });
+    const pinned = { gateway: { inferenceRegion: { providers: { bedrock: { scope: 'zone', geoRegion: 'eu' } } } } };
+
+    it('sends the Gateway id and a Bedrock-scoped inferenceRegion to generateText', async () => {
+      await createVercelMessagesHandler()(bedrockConfig('eu') as any, 'hello');
+      expect(aiMocks.generateText).toHaveBeenCalledWith(
+        expect.objectContaining({ model: 'anthropic/claude-sonnet-4-5-20250929', providerOptions: pinned }),
+      );
+    });
+
+    it('sends the same inferenceRegion to streamText', async () => {
+      aiMocks.streamText.mockReturnValue({
+        textStream: (async function* () {
+          yield 'ok';
+        })(),
+        usage: Promise.resolve({ inputTokens: 1, outputTokens: 1, totalTokens: 2 }),
+      });
+      await collect(
+        createVercelMessagesHandler().stream?.(bedrockConfig('eu') as any, 'q', {}, {}) as AsyncIterable<any>,
+      );
+      expect(aiMocks.streamText).toHaveBeenCalledWith(expect.objectContaining({ providerOptions: pinned }));
+    });
+
+    it('sends no providerOptions without a region', async () => {
+      await createVercelMessagesHandler()(bedrockConfig() as any, 'hello');
+      expect(aiMocks.generateText.mock.calls[0][0]).not.toHaveProperty('providerOptions');
+    });
+
+    it('fails the run, and its spans, for a region the Gateway cannot express', async () => {
+      await expect(createVercelMessagesHandler()(bedrockConfig('apac') as any, 'hello')).rejects.toThrow(
+        'Bedrock model.region "apac" has no Vercel AI Gateway inference region',
+      );
+      expect(aiMocks.generateText).not.toHaveBeenCalled();
+      expect(spanMocks.root.setStatus).toHaveBeenCalledWith(expect.objectContaining({ code: 2 }));
+    });
+
+    it('cannot be replaced by providerOptions in model.parameters', async () => {
+      const config = bedrockConfig('us');
+      await createVercelMessagesHandler()(
+        {
+          ...config,
+          model: {
+            ...config.model,
+            parameters: { providerOptions: { gateway: { inferenceRegion: { scope: 'global' } } } },
+          },
+        } as any,
+        'hello',
+      );
+      expect(aiMocks.generateText.mock.calls[0][0].providerOptions).toEqual({
+        gateway: { inferenceRegion: { providers: { bedrock: { scope: 'zone', geoRegion: 'us' } } } },
+      });
+    });
+  });
+
   it('uses a supplied model instance instead of resolving a gateway model', async () => {
     const model = { specificationVersion: 'v3', provider: 'test', modelId: 'injected' };
     await createVercelMessagesHandler({ model } as any)(baseConfig as any, 'hello');
@@ -526,6 +585,28 @@ describe('createVercelMessagesHandler', () => {
     });
   });
 
+  it('returns cache tokens beside the inclusive input', async () => {
+    aiMocks.generateText.mockResolvedValue({
+      text: 'done',
+      usage: {
+        inputTokens: 1000,
+        outputTokens: 7,
+        totalTokens: 1007,
+        inputTokenDetails: { cacheReadTokens: 900, cacheWriteTokens: 88 },
+      },
+    });
+    const result = await createVercelMessagesHandler()(baseConfig, 'q');
+    expect(result.usage).toEqual({
+      input_tokens: 12,
+      output_tokens: 7,
+      cache_read_input_tokens: 900,
+      cache_creation_input_tokens: 88,
+      total_tokens: 1007,
+    });
+    expect(spanMocks.root.setAttribute).toHaveBeenCalledWith('gen_ai.usage.cache_read.input_tokens', 900);
+    expect(spanMocks.root.setAttribute).toHaveBeenCalledWith('gen_ai.usage.cache_creation.input_tokens', 88);
+  });
+
   it('normalizes and accumulates usage across model steps', async () => {
     aiMocks.generateText.mockResolvedValue({
       text: 'done',
@@ -623,6 +704,7 @@ describe('createVercelMessagesHandler', () => {
   it.each([
     ['Bedrock', 'aws.bedrock'],
     ['bedrock', 'aws.bedrock'],
+    ['Gemini', 'gcp.gemini'],
     ['Azure', 'azure'],
   ] as const)('writes provider %s as %s on both keys of the root and chat spans', async (providerName, expected) => {
     const cfg = {

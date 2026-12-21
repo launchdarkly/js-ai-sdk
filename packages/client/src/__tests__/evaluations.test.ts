@@ -11,6 +11,7 @@ import {
   FakeApi,
   makeModule,
   PROJECT,
+  RUN_PATH,
   routeHostedRun,
   servedJudge,
   stubClient,
@@ -119,6 +120,14 @@ describe('initEvaluations', () => {
   describe('hosts', () => {
     const keys = { projectKey: PROJECT, apiKey: 't', sdkKey: 's' };
 
+    // initEvaluations() reads process.env for GitHub detection, and CI itself runs in
+    // GitHub Actions: clear those variables so the run is created the same way everywhere.
+    beforeEach(() => {
+      for (const name of ['GITHUB_ACTIONS', 'GITHUB_REPOSITORY', 'GITHUB_SHA', 'GITHUB_REF', 'GITHUB_EVENT_PATH']) {
+        vi.stubEnv(name, '');
+      }
+    });
+
     async function hostsUsed(options: Parameters<typeof initEvaluations>[0] = {}) {
       lifecycle.client = stubClient();
       const api = routeHostedRun(new FakeApi());
@@ -130,6 +139,8 @@ describe('initEvaluations', () => {
         generation: completion(),
         pollIntervalSeconds: 0,
       });
+      // Exact, so a GITHUB_* variable leaking past the beforeEach above fails every hosts test.
+      expect(api.calls.find((call) => call.path === RUN_PATH)?.body).toEqual({ source: 'api', datasetId: 'ds-id' });
       return { apiUrls: api.calls.map((call) => call.url), runUrl: result.url, evals };
     }
 

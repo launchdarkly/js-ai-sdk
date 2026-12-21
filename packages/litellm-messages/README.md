@@ -1,7 +1,5 @@
 # `@launchdarkly/ai-litellm-messages`
 
-**Experimental.** This package stays on 0.x until the Python and JavaScript LiteLLM integrations match.
-
 LiteLLM messages integration for `@launchdarkly/ai-server`. It uses the OpenAI
 chat-completions client while requiring a user-owned OpenAI-compatible LiteLLM
 proxy. Evaluated LaunchDarkly model names are passed through unchanged, except that a Bedrock model
@@ -35,6 +33,8 @@ const result = await config({
   handler: createLiteLLMMessagesHandler(),
 }).invoke('Hello', { kind: 'user', key: 'user-123' });
 ```
+
+Like `config()`, `litellmMessages` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It brings only this package's handler, which serves any provider in messages mode, so a shadow in agent mode runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
 
 The handler advertises `['*', 'messages']`, supports tools, structured output,
 multimodal history, streaming, and `captureContent` (unset follows the `configure()`

@@ -72,6 +72,9 @@ const fire = (call: () => unknown): Promise<void> => {
  * function the package exports under the name the list gives.
  */
 const CALLS: Record<string, Call[]> = {
+  'claude-agents.resolveClaudeAgentOptions': [
+    (fn) => settle(fn({ systemPrompt: 'code' }, { key: 'k', context: ctx, linkedVariation: 'code' })),
+  ],
   'claude-agents.claudeAgents': [(fn) => settle(fn('k', 'q', ctx))],
   'claude-agents.createClaudeAgentsHandler': [(fn) => fire(() => fn())],
   // Reports its own ID and not the core factory's.

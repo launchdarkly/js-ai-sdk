@@ -101,6 +101,7 @@ describe('vercelEvaluate', () => {
   it.each([
     ['Bedrock', 'aws.bedrock'],
     ['bedrock', 'aws.bedrock'],
+    ['Gemini', 'gcp.gemini'],
     ['Azure', 'azure'],
   ] as const)('writes provider %s as %s on both keys of the evaluate span', async (providerName, expected) => {
     serverMocks.inspectConfig.mockResolvedValue({
@@ -180,6 +181,33 @@ describe('vercelEvaluate', () => {
         abortSignal,
         headers: { 'x-test': '1' },
         providerOptions: { openai: { reasoningEffort: 'high' } },
+      }),
+    );
+  });
+
+  it('merges a Bedrock model.region into the caller providerOptions', async () => {
+    serverMocks.inspectConfig.mockResolvedValue({
+      enabled: true,
+      config: {
+        model: { name: 'anthropic.claude-sonnet-4-5-20250929-v1:0', region: 'us' },
+        provider: { name: 'Bedrock' },
+      },
+      meta,
+    });
+    await vercelEvaluate('flag', 'state', context, {
+      questions,
+      providerOptions: { gateway: { order: ['bedrock'] }, bedrock: { reasoningConfig: { type: 'enabled' } } },
+    });
+    expect(aiMocks.experimental_evaluate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: 'anthropic/claude-sonnet-4-5-20250929',
+        providerOptions: {
+          gateway: {
+            order: ['bedrock'],
+            inferenceRegion: { providers: { bedrock: { scope: 'zone', geoRegion: 'us' } } },
+          },
+          bedrock: { reasoningConfig: { type: 'enabled' } },
+        },
       }),
     );
   });

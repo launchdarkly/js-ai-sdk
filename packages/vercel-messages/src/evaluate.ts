@@ -18,6 +18,7 @@ import {
 } from '@launchdarkly/ai-server';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import { type Experimental_EvaluationModel, type Experimental_EvaluationQuestion, experimental_evaluate } from 'ai';
+import { gatewayProviderOptions } from './inference-region.js';
 import { gatewayModelId } from './model-id.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
@@ -60,10 +61,17 @@ function normalizeUsage(usage: unknown): { input: number; output: number; total:
   return { input, output, total: numberOrZero(raw.totalTokens ?? raw.total_tokens) || input + output };
 }
 
-/** The configured provider, lower-cased, with Bedrock as its semconv value `aws.bedrock`. */
+/** The configured provider, lower-cased, with Bedrock and Gemini as their semconv values `aws.bedrock` and `gcp.gemini`. */
 function servingProvider(config: AiConfigRep): string {
   const provider = (config.provider?.name || 'unknown').toLowerCase();
-  return provider === 'bedrock' ? 'aws.bedrock' : provider;
+  switch (provider) {
+    case 'bedrock':
+      return 'aws.bedrock';
+    case 'gemini':
+      return 'gcp.gemini';
+    default:
+      return provider;
+  }
 }
 
 function assertQuestions(
@@ -111,6 +119,7 @@ export async function vercelEvaluate<const QUESTIONS extends Record<string, Expe
   const captureContent = effectiveCaptureContent(options.captureContent);
   const trackData = makeRunTrackData({ configKey, config, meta });
   const model = await resolveModel(config, options);
+  const providerOptions = gatewayProviderOptions(config, model, options.providerOptions);
   const startTime = Date.now();
 
   return trace.getTracer(TRACER_NAME).startActiveSpan('evaluate', async (span) => {
@@ -132,7 +141,7 @@ export async function vercelEvaluate<const QUESTIONS extends Record<string, Expe
         ...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
         ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
         ...(options.headers ? { headers: options.headers } : {}),
-        ...(options.providerOptions ? { providerOptions: options.providerOptions } : {}),
+        ...(providerOptions ? { providerOptions } : {}),
       });
       const usage = normalizeUsage(result.usage);
       setOutputContentAttributes(span, captureContent, [textMessage('assistant', JSON.stringify(result.answers))]);

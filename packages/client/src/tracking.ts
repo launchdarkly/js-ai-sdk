@@ -4,6 +4,7 @@ import { exposedToolKeys, HANDOFF_TOOL_PREFIX, renderTrajectory, TrajectoryRecor
 import type {
   AiConfigRep,
   GraphNode,
+  LDClientInterface,
   LDContext,
   Message,
   ProviderHandler,
@@ -13,7 +14,14 @@ import type {
   VariationMeta,
 } from './types.js';
 import { NATIVE_TOOL_KEY, NativeTool } from './types.js';
-import { NO_FEATURE_FLAG_EVENT_KEY, parseUsage, SPAN_ATTRIBUTES_KEY } from './utils.js';
+import {
+  NO_FEATURE_FLAG_EVENT_KEY,
+  parseUsage,
+  RUN_REPORT_KEY,
+  type RunReport,
+  SPAN_ATTRIBUTES_KEY,
+  type SpanUsage,
+} from './utils.js';
 
 /**
  * Internal done event yielded by `executeAndStream`. Carries `trackData` so
@@ -253,12 +261,40 @@ const handlerVariables = (
   evaluatedValue: unknown,
 ): Record<string, unknown> => {
   const merged: Record<string, unknown> = { ...variables, ldContext: { ...userContext }, __ld: trackData };
+  // The run report is the client's own: one the caller put in `variables` is never passed on.
+  delete (merged as Record<symbol, unknown>)[RUN_REPORT_KEY];
   if (evaluatedValue !== undefined && captureContentFor(handler)) {
     merged.__ldValue = evaluatedValue;
   } else {
     delete merged.__ldValue;
   }
   return merged;
+};
+
+/**
+ * Sends the token events for what a run spent, each skipped when 0. Used for a success, and for a
+ * failure or cancellation that spent tokens before it ended: those were billed either way.
+ */
+const trackTokens = (track: (key: string, value: number) => void, usage: TokenUsage | undefined): void => {
+  if (!usage) return;
+  if (usage.total > 0) track('$ld:ai:tokens:total', usage.total);
+  if (usage.input > 0) track('$ld:ai:tokens:input', usage.input);
+  if (usage.output > 0) track('$ld:ai:tokens:output', usage.output);
+};
+
+/** What a handler reported spending before its run ended, as token counts. `undefined` when it reported nothing. */
+const spentTokens = (report: RunReport | undefined): TokenUsage | undefined => {
+  let spent: SpanUsage | undefined;
+  try {
+    spent = report?.spentUsage?.();
+  } catch {
+    return undefined;
+  }
+  if (!spent) return undefined;
+  // `SpanUsage.input` already includes the cache buckets, so it is not folded again here.
+  const input = Number(spent.input) || 0;
+  const output = Number(spent.output) || 0;
+  return { input, output, total: input + output };
 };
 
 export const executeAndTrack = async ({
@@ -278,6 +314,8 @@ export const executeAndTrack = async ({
   spanAttributes,
   featureFlagEvent = true,
   mapEventKey = (key) => key,
+  trackSpentOnFailure = false,
+  clientFor,
 }: {
   configKey: string;
   config: AiConfigRep;
@@ -303,6 +341,17 @@ export const executeAndTrack = async ({
   featureFlagEvent?: boolean;
   /** Maps each generation, duration, token and tool-call event key before it is tracked. Identity by default. */
   mapEventKey?: (key: string) => string;
+  /**
+   * `true` sends, on a failure, the token events for what the handler spent before it failed, as
+   * `config()` and shadow requests do. Off for judges, whose failures send no token events.
+   */
+  trackSpentOnFailure?: boolean;
+  /**
+   * Names the client each event goes to, from `liveClientScope()`. Shadow requests pass it so a run
+   * that outlives `shutdown()` drops its events rather than sending them to a later client. The
+   * current client by default.
+   */
+  clientFor?: () => LDClientInterface | undefined;
 }): Promise<{ usage: TokenUsage; response: unknown; trackData: TrackData; trajectory: string }> => {
   const trackData = {
     ...makeRunTrackData({ configKey, config, meta, graphKey }),
@@ -317,13 +366,17 @@ export const executeAndTrack = async ({
     trackData,
     mapEventKey,
   );
+  const report: RunReport | undefined = trackSpentOnFailure ? {} : undefined;
   const mergedVariables = {
     ...handlerVariables(variables, userContext, trackData, handler, evaluatedValue),
     ...(spanAttributes && { [SPAN_ATTRIBUTES_KEY]: spanAttributes }),
     ...(!featureFlagEvent && { [NO_FEATURE_FLAG_EVENT_KEY]: true }),
+    ...(report && { [RUN_REPORT_KEY]: report }),
   };
 
-  const track = (key: string, value: number) => getClient().track(mapEventKey(key), userContext, trackData, value);
+  // A `clientFor` that names no client drops the event: the run's client is gone or was replaced.
+  const track = (key: string, value: number) =>
+    (clientFor ? clientFor() : getClient())?.track(mapEventKey(key), userContext, trackData, value);
   const startTime = Date.now();
   let response: Awaited<ReturnType<ProviderHandler>>;
 
@@ -331,8 +384,11 @@ export const executeAndTrack = async ({
     noteAiInvocation();
     response = await handler(config, userInput, trackedToolHandlers, mergedVariables, history);
   } catch (err) {
+    // A cancellation (an abort the handler raised) is a failure too, reported the same way.
     track('$ld:ai:duration:total', Date.now() - startTime);
     track('$ld:ai:generation:error', 1);
+    // The tokens a failed call spent before it failed were billed, so they are tracked once.
+    trackTokens(track, spentTokens(report));
     throw err;
   }
 
@@ -340,10 +396,7 @@ export const executeAndTrack = async ({
   track('$ld:ai:generation:success', 1);
 
   const usage = response.usage ? parseUsage(response.usage) : { total: 0, input: 0, output: 0 };
-
-  if (usage.total > 0) track('$ld:ai:tokens:total', usage.total);
-  if (usage.input > 0) track('$ld:ai:tokens:input', usage.input);
-  if (usage.output > 0) track('$ld:ai:tokens:output', usage.output);
+  trackTokens(track, usage);
 
   const rawOutput = response.output;
   return {
@@ -379,6 +432,7 @@ export async function* executeAndStream({
   history,
   evaluatedValue,
   runId,
+  reportCancellation = false,
 }: {
   configKey: string;
   config: AiConfigRep;
@@ -398,15 +452,37 @@ export async function* executeAndStream({
    */
   evaluatedValue?: unknown;
   runId?: string;
+  /**
+   * `true` reports a stream the app abandons before it finishes as a cancelled call: the
+   * duration and `$ld:ai:generation:error`, once, with the token events for what it spent, and the
+   * handler's root span ends ERROR with `error.type` `cancelled`. A failure also sends the tokens
+   * it spent. `config().stream()` and `graph()` nodes pass it.
+   */
+  reportCancellation?: boolean;
 }): AsyncGenerator<ExecuteStreamEvent> {
   const trackData = { ...makeRunTrackData({ configKey, config, meta, graphKey }), ...(runId && { runId }) };
 
   const { tools: trackedToolHandlers, recorder } = instrumentTools(config, toolHandlers, userContext, trackData);
-  const mergedVariables = handlerVariables(variables, userContext, trackData, handler, evaluatedValue);
+  const report: RunReport | undefined = reportCancellation ? {} : undefined;
+  const mergedVariables = {
+    ...handlerVariables(variables, userContext, trackData, handler, evaluatedValue),
+    ...(report && { [RUN_REPORT_KEY]: report }),
+  };
 
+  const track = (key: string, value: number) => getClient().track(key, userContext, trackData, value);
   const startTime = Date.now();
   let fullText = '';
   let rawUsage: Record<string, unknown> = {};
+  // Usage the handler has handed back in full: its `done` event, or the blocking handler's result.
+  let finalUsage: TokenUsage | undefined;
+  // `running` until the handler finishes or throws. Still `running` in `finally` means the app
+  // stopped reading: the generator was returned at a `yield`, which runs `finally` and skips `catch`.
+  let state: 'running' | 'finished' | 'failed' = 'running';
+  const trackFailure = () => {
+    track('$ld:ai:duration:total', Date.now() - startTime);
+    track('$ld:ai:generation:error', 1);
+    if (report) trackTokens(track, finalUsage ?? spentTokens(report));
+  };
 
   try {
     noteAiInvocation();
@@ -421,6 +497,7 @@ export async function* executeAndStream({
             fullText = typeof out === 'string' ? out : out != null ? JSON.stringify(out) : '';
           }
           rawUsage = event.usage;
+          finalUsage = parseUsage(rawUsage);
         }
       }
     } else {
@@ -429,21 +506,24 @@ export async function* executeAndStream({
       // Streaming ignores outputFormat — always produce a string chunk.
       fullText = typeof out === 'string' ? out : out != null ? JSON.stringify(out) : '';
       rawUsage = result.usage ?? {};
+      finalUsage = parseUsage(rawUsage);
       if (fullText) yield { type: 'chunk', text: fullText };
     }
+    state = 'finished';
   } catch (err) {
-    getClient().track('$ld:ai:duration:total', userContext, trackData, Date.now() - startTime);
-    getClient().track('$ld:ai:generation:error', userContext, trackData, 1);
+    state = 'failed';
+    trackFailure();
     throw err;
+  } finally {
+    // Abandoned: a cancelled call, reported as a failure once, with what it spent.
+    if (state === 'running' && report) trackFailure();
   }
 
-  getClient().track('$ld:ai:duration:total', userContext, trackData, Date.now() - startTime);
-  getClient().track('$ld:ai:generation:success', userContext, trackData, 1);
+  track('$ld:ai:duration:total', Date.now() - startTime);
+  track('$ld:ai:generation:success', 1);
 
   const usage = parseUsage(rawUsage);
-  if (usage.total > 0) getClient().track('$ld:ai:tokens:total', userContext, trackData, usage.total);
-  if (usage.input > 0) getClient().track('$ld:ai:tokens:input', userContext, trackData, usage.input);
-  if (usage.output > 0) getClient().track('$ld:ai:tokens:output', userContext, trackData, usage.output);
+  trackTokens(track, usage);
 
   yield { type: 'done', response: fullText, usage, trackData, trajectory: renderTrajectory(recorder) };
 }

@@ -6,6 +6,7 @@
 
 import { AiConfigRep } from '@launchdarkly/ai-server';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
+import type { CallbackHandlerMethods } from '@langchain/core/callbacks/base';
 import { config } from '@launchdarkly/ai-server';
 import { ContentCaptureOptions } from '@launchdarkly/ai-server';
 import { GraphDefinition } from '@launchdarkly/ai-server';
@@ -18,6 +19,8 @@ import { NativeTool } from '@launchdarkly/ai-server';
 import { ProviderGraphResponse } from '@launchdarkly/ai-server';
 import { ProviderHandler } from '@launchdarkly/ai-server';
 import { ProviderResponse } from '@launchdarkly/ai-server';
+import { ResolvedSource } from '@launchdarkly/ai-server';
+import { ResolveOptions } from '@launchdarkly/ai-server';
 import { ToolHandlerFn } from '@launchdarkly/ai-server';
 
 // @public
@@ -43,9 +46,23 @@ export const langchainGraph: (key: string, options?: Omit<GraphOptions, "handler
 export type LangChainModelSource = BaseChatModel | ((config: AiConfigRep) => BaseChatModel | Promise<BaseChatModel>);
 
 // @public
+export type LangChainResolvedPrompt = {
+    readonly prompt: string;
+    readonly model?: BaseChatModel;
+    readonly callbacks: CallbackHandlerMethods[];
+    readonly source: ResolvedSource;
+    readonly variationKey?: string;
+};
+
+// @public
+export function resolveLangChainPrompt(prompt: string, args: ResolveOptions & {
+    model?: BaseChatModel;
+}): Promise<LangChainResolvedPrompt>;
+
+// @public
 export const toLangGraph: (defPromise: Promise<GraphDefinition>, opts?: {
     toolHandlers?: Record<string, ToolHandlerFn | NativeTool>;
-    modelFactory?: (node: GraphNode) => BaseChatModel;
+    modelFactory?: (node: GraphNode) => BaseChatModel | Promise<BaseChatModel>;
     context?: LDContext;
 }) => {
     invoke: (input?: string, variables?: Record<string, unknown>, history?: Message[]) => Promise<ProviderGraphResponse>;

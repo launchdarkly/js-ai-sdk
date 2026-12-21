@@ -7,7 +7,7 @@ Anthropic Claude handler for `@launchdarkly/ai-server` using the **Anthropic Mes
 ## Installation
 
 ```bash
-yarn add @launchdarkly/ai-server @launchdarkly/ai-claude-messages dotenv
+yarn add @launchdarkly/ai-server @launchdarkly/ai-claude-messages @opentelemetry/api dotenv
 ```
 
 Set `ANTHROPIC_API_KEY` in your environment (the Anthropic SDK reads it automatically).
@@ -44,6 +44,8 @@ const result = await claudeMessages(
   { key: 'my-ai-config-flag', variables: { topic: 'feature flagging' } },
 );
 ```
+
+Like `config()`, `claudeMessages` runs the [shadow requests](../client/README.md#shadow-requests) on the rule that served the call, and it accepts `skipShadows` and `shadowTimeoutSeconds`. It brings only this package's Anthropic messages handler, so a shadow on another provider or in agent mode runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
 
 ## How It Works
 

@@ -25,7 +25,6 @@ vi.mock('@opentelemetry/exporter-trace-otlp-http', () => ({
 
 import { usageRows } from '../../../../scripts/api-surface.mjs';
 import { config } from '../client.js';
-import type { ShadowTask } from '../experimental.js';
 import * as experimentalEntry from '../experimental.js';
 import { graph } from '../graph.js';
 import * as rootEntry from '../index.js';
@@ -43,6 +42,7 @@ import type {
   ProviderHandler,
   RawSkillObject,
   ReconcileReport,
+  ShadowTask,
   TrackData,
 } from '../types.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from '../version.js';
@@ -212,7 +212,7 @@ function shadowTask(): ShadowTask {
     history: undefined,
     variables: undefined,
     context: ctx,
-    timeoutMs: 1000,
+    timeoutSeconds: 1,
     trackData: {
       runId: 'r',
       isShadow: true,
@@ -231,11 +231,14 @@ const CALLS: Record<string, Call> = {
   'client.graph.invoke': (graph) => settle(graph('k', {}).invoke('q', ctx)),
   'client.graph.stream': (graph) => fire(() => graph('k', {}).stream('q', ctx)),
   'client.resolveGraph': (resolveGraph) => settle(resolveGraph('k', { context: ctx })),
+  'client.resolvePrompt': (resolvePrompt) =>
+    settle(
+      resolvePrompt('p', { key: 'k', context: ctx, linkedVariation: 'code' }).then((r: any) => r.track(() => 'x')),
+    ),
   'client.inspectConfig': (inspectConfig) => settle(inspectConfig('k', ctx)),
   'client.runJudge': (runJudge) => settle(runJudge({} as JudgeTask, [])),
   'client.buildJudgeTasks': (buildJudgeTasks) => settle(buildJudgeTasks(judgeArgs())),
-  'experimental.shadowConfig': (shadowConfig) => fire(() => shadowConfig({ key: 'k' })),
-  'experimental.runShadow': (runShadow) => settle(runShadow(shadowTask(), [])),
+  'client.runShadow': (runShadow) => settle(runShadow(shadowTask(), [])),
   'client.createHandler': (createHandler) =>
     fire(() => createHandler(['OpenAI', 'messages'], async () => ({ output: '' }))),
   // Throws on missing credentials; the report is the first statement, so it still lands.
