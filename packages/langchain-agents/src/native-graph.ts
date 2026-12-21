@@ -54,10 +54,11 @@ const contentText = (content: unknown): string =>
  */
 export const toNeutralHistory = (
   messages: BaseMessage[],
-  toolKeysByCallId: ReadonlyMap<string, string> = new Map(),
+  toolKeysByMessageId: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map(),
 ): BaseMessage[] => {
   const out: BaseMessage[] = [];
   let calls: { name: string; id?: string }[] = [];
+  let toolKeys: ReadonlyMap<string, string> | undefined;
   let results: ToolMessage[] = [];
   const flush = () => {
     if (results.length === 0) return;
@@ -67,10 +68,10 @@ export const toNeutralHistory = (
     };
     const lines = [...results]
       .sort((a, b) => order(a) - order(b))
-      .map(
-        (r) =>
-          `[Tool result] ${toolKeysByCallId.get(r.tool_call_id) ?? calls[order(r)]?.name ?? r.name ?? ''}: ${contentText(r.content)}`,
-      );
+      .map((r) => {
+        const name = calls[order(r)]?.name ?? r.name ?? '';
+        return `[Tool result] ${toolKeys?.get(name) ?? name}: ${contentText(r.content)}`;
+      });
     out.push(new HumanMessage(lines.join('\n')));
     results = [];
   };
@@ -81,16 +82,18 @@ export const toNeutralHistory = (
     }
     flush();
     if (!AIMessage.isInstance(m)) {
+      calls = [];
+      toolKeys = undefined;
       out.push(m);
       continue;
     }
     calls = m.tool_calls ?? [];
+    toolKeys = toolKeysByMessageId.get(m.id ?? '');
     const text = contentText(m.content);
     const lines = [
       ...(text ? [text] : []),
       ...calls.map(
-        (c) =>
-          `[Tool call] ${toolKeysByCallId.get(c.id ?? '') ?? c.name} ${JSON.stringify((c as { args?: unknown }).args ?? {})}`,
+        (c) => `[Tool call] ${toolKeys?.get(c.name) ?? c.name} ${JSON.stringify((c as { args?: unknown }).args ?? {})}`,
       ),
     ];
     if (lines.length > 0) out.push(new AIMessage(lines.join('\n')));
@@ -251,7 +254,7 @@ export const toLangGraph = (
         setLdSpanAttributes(span, { __ld: makeGraphTrackData(def.key, runId), ldContext });
 
         const path: string[] = [];
-        const toolKeysByCallId = new Map<string, string>();
+        const toolKeysByMessageId = new Map<string, ReadonlyMap<string, string>>();
         const totalUsage = { input: 0, output: 0, total: 0 };
 
         const builder = new StateGraph(StateAnnotation);
@@ -352,7 +355,7 @@ export const toLangGraph = (
               routing.runId = crypto.randomUUID();
             }
             const conversationMessages = [
-              ...toNeutralHistory(state.messages.slice(0, routing.start), toolKeysByCallId),
+              ...toNeutralHistory(state.messages.slice(0, routing.start), toolKeysByMessageId),
               ...state.messages.slice(routing.start),
             ];
             const fullMessages: BaseMessage[] = [
@@ -376,11 +379,13 @@ export const toLangGraph = (
               trackNodeFailure(node, nodeStartTime, ldContext, def, routing.runId);
               throw err;
             }
-            for (const call of result.tool_calls ?? []) {
-              if (!call.id) continue;
-              const key = toolKeys.get(call.name);
-              if (key === undefined) toolKeysByCallId.delete(call.id);
-              else toolKeysByCallId.set(call.id, key);
+            const aliasedCalls = result.tool_calls?.filter((call) => toolKeys.has(call.name)) ?? [];
+            if (aliasedCalls.length > 0) {
+              result.id ||= crypto.randomUUID();
+              toolKeysByMessageId.set(result.id, toolKeys);
+              for (const call of aliasedCalls) call.id ||= crypto.randomUUID();
+            } else if (result.id) {
+              toolKeysByMessageId.delete(result.id);
             }
             routing.first = result.tool_calls?.find((tc) => handoffNames.has(tc.name))?.id;
             routing.handedOff = false;
@@ -399,9 +404,16 @@ export const toLangGraph = (
 
           if (allTools.length > 0) {
             // `ends` declares where a hand-off Command may go; LangGraph rejects other targets.
-            builder.addNode(`${nodeKey}_tools`, new ToolNode(allTools), {
-              ends: outgoing.map((edge) => sanitizeName(edge.targetKey)),
-            });
+            const toolNode = new ToolNode(allTools);
+            builder.addNode(
+              `${nodeKey}_tools`,
+              (state, config) => {
+                return toolNode.invoke({ messages: state.messages.slice(-1) }, config);
+              },
+              {
+                ends: outgoing.map((edge) => sanitizeName(edge.targetKey)),
+              },
+            );
           }
 
           // Edge wiring

@@ -343,7 +343,11 @@ describe('toLangGraph — hand-offs through a real StateGraph', () => {
     expectNeutral(models.butler);
   });
 
-  it('dispatches Nova aliases without colliding with a handoff and preserves the Library key in history', async () => {
+  it.each([
+    'lookup',
+    'handoff',
+    undefined,
+  ])('preserves Nova Library keys in handoff history with tool id %s', async (id) => {
     const key = 'transfer-to-butler';
     const alias = 'transfer_to_butler_2';
     const def = makeHandoffDef(['butler'], {
@@ -352,7 +356,10 @@ describe('toLangGraph — hand-offs through a real StateGraph', () => {
     def.root.config.model = { name: 'us.amazon.nova-pro-v1:0' };
     def.root.config.provider = { name: 'Bedrock' };
     const { modelFactory, models } = scriptedModels({
-      router: [toolCallMsg([[alias, 'lookup']]), toolCallMsg([['transfer_to_butler', 'handoff']])],
+      router: [
+        new AIMessage({ content: '', tool_calls: [{ name: alias, args: {}, id }] }),
+        toolCallMsg([['transfer_to_butler', 'handoff']]),
+      ],
       butler: [new AIMessage('answer')],
     });
     const lookup = vi.fn().mockResolvedValue('clue');
@@ -369,6 +376,8 @@ describe('toLangGraph — hand-offs through a real StateGraph', () => {
     ]);
     expect(sent(models.butler)).toContainEqual(['ai', `[Tool call] ${key} {}`]);
     expect(sent(models.butler)).toContainEqual(['human', `[Tool result] ${key}: clue`]);
+    expect(sent(models.butler)).toContainEqual(['ai', '[Tool call] transfer_to_butler {}']);
+    expect(sent(models.butler)).toContainEqual(['human', '[Tool result] transfer_to_butler: Handed off to butler.']);
   });
 
   it("keeps a node's own tool loop native", async () => {
