@@ -616,8 +616,30 @@ export function resolveModel(
   if (vertex) {
     return new Gemini({ model: name, vertexai: true, project: vertex.project, location: vertex.location });
   }
-  if (options.apiKey) return new Gemini({ model: name, apiKey: options.apiKey });
-  return new Gemini({ model: name });
+  return developerApiGemini(options.apiKey ? { model: name, apiKey: options.apiKey } : { model: name });
+}
+
+const VERTEX_ENV_VARS = ['GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_GENAI_USE_ENTERPRISE'];
+
+/**
+ * A `Gemini` that talks to the Developer API whatever the environment says. Passing
+ * `vertexai: false` is not enough: ADK treats it like "unset" and reads the environment, and the
+ * `@google/genai` client it builds later reads the environment again. So the variables are hidden
+ * while the model and its client are built (synchronously, so nothing else sees the change); the
+ * client is then cached on the model and never rebuilt. Vertex is only reached through `useVertexai`.
+ */
+function developerApiGemini(params: { model: string; apiKey?: string }): Gemini {
+  const saved = VERTEX_ENV_VARS.map((name) => process.env[name]);
+  for (const name of VERTEX_ENV_VARS) delete process.env[name];
+  try {
+    const model = new Gemini(params);
+    void model.apiClient;
+    return model;
+  } finally {
+    VERTEX_ENV_VARS.forEach((name, index) => {
+      if (saved[index] !== undefined) process.env[name] = saved[index];
+    });
+  }
 }
 
 export function instructionOf(ldConfig: AiConfigRep, variables: Record<string, unknown> | undefined): string {
