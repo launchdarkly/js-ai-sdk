@@ -19,6 +19,7 @@ import {
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import { withoutAdkSpans, withSpansRestored } from './adk-spans.js';
 import {
+  assertStructuredOutputFits,
   authorOf,
   configTurns,
   type GoogleAdkAgentsOptions,
@@ -394,6 +395,7 @@ function visit(
     targets.length === 0 && node.config?.outputFormat
       ? geminiSchema(node.config.outputFormat as Record<string, unknown>)
       : undefined;
+  assertStructuredOutputFits(options, vertex, !!outputSchema, tools.length, node.config?.model?.name);
   agents.set(
     node.key,
     new LlmAgent({

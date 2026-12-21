@@ -8,7 +8,7 @@
  * from the active context, as ADK's do. This package's own spans pass an explicit parent, so they
  * are unaffected, and tool handlers run with the key cleared so a user's own spans still record.
  *
- * ponytail: needs a context manager that stores values (the LaunchDarkly SDK's init registers
+ * Needs a context manager that stores values (the LaunchDarkly SDK's init registers
  * one); without one `context.with` does nothing and ADK's spans are exported again.
  */
 import { context, createContextKey } from '@opentelemetry/api';

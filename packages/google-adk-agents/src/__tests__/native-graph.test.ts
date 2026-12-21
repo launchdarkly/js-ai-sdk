@@ -15,6 +15,7 @@ const created = vi.hoisted(() => ({
   explode: null as Error | null,
   errorEvent: null as { errorCode: string; errorMessage?: string } | null,
   callTool: null as string | null,
+  usage: null as Record<string, number> | null,
 }));
 
 const track = vi.hoisted(() => vi.fn());
@@ -97,6 +98,7 @@ vi.mock('@google/adk', () => {
     Workflow,
     createEvent: (event: unknown) => event,
     isFinalResponse: (event: { final?: boolean }) => Boolean(event.final),
+    isGemini2OrAbove: (name: string) => name.startsWith('gemini-2'),
   };
 });
 
@@ -133,6 +135,7 @@ beforeEach(() => {
   created.explode = null;
   created.errorEvent = null;
   created.callTool = null;
+  created.usage = null;
   track.mockClear();
 });
 
@@ -154,6 +157,24 @@ describe('graph tool calls', () => {
     expect(calls[0][2]).toMatchObject({ toolKey: 'lookup', configKey: 'root', graphKey: 'graph-flag' });
     const nodeSuccess = track.mock.calls.find((c) => c[0] === '$ld:ai:generation:success');
     expect(calls[0][2].runId).toBe(nodeSuccess?.[2].runId);
+  });
+});
+
+describe('graph usage events', () => {
+  it('reports tool-use prompt and thinking tokens, with total = input + output, on the node and the graph', async () => {
+    created.usage = {
+      promptTokenCount: 10,
+      toolUsePromptTokenCount: 7,
+      candidatesTokenCount: 5,
+      thoughtsTokenCount: 20,
+    };
+    await toAdkAgents(graphDef() as never).call('hi', { context: { kind: 'user', key: 'user-1' } });
+
+    const value = (event: string) => track.mock.calls.find((c) => c[0] === event)?.[3];
+    expect(value('$ld:ai:tokens:input')).toBe(17);
+    expect(value('$ld:ai:tokens:output')).toBe(25);
+    expect(value('$ld:ai:tokens:total')).toBe(42);
+    expect(value('$ld:ai:graph:total_tokens')).toBe(42);
   });
 });
 

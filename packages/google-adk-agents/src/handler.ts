@@ -14,6 +14,7 @@ import {
   Gemini,
   InMemoryRunner,
   isFinalResponse,
+  isGemini2OrAbove,
   LlmAgent,
   StreamingMode,
 } from '@google/adk';
@@ -555,6 +556,7 @@ async function openRun(
 ) {
   const generateContentConfig = buildGenerateContentConfig(ldConfig.model?.parameters);
   const tools = toolsOf(ldConfig, toolHandlers);
+  assertStructuredOutputFits(options, vertex, !!outputSchema, tools.length, ldConfig.model?.name);
   const agent = new LlmAgent({
     name: 'agent',
     model: resolveModel(ldConfig, options, vertex) as string,
@@ -620,6 +622,33 @@ export function resolveModel(
 }
 
 const VERTEX_ENV_VARS = ['GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_GENAI_USE_ENTERPRISE'];
+
+/**
+ * ADK reads the Vertex variable again on every run to decide whether structured output can sit
+ * next to tools, and the environment cannot be hidden across a run (other work shares it). For a
+ * Gemini 2 or later model that would send both to the Developer API, which rejects them, so refuse
+ * up front. Other models take ADK's own fallback (a `set_model_response` tool), so they run.
+ */
+export function assertStructuredOutputFits(
+  options: GoogleAdkAgentsOptions,
+  vertex: Vertex | undefined,
+  hasOutputSchema: boolean,
+  toolCount: number,
+  modelName: string | undefined,
+): void {
+  if (options.model !== undefined || vertex || !hasOutputSchema || toolCount === 0) return;
+  // ADK's own rule for putting schema and tools on the wire together (`canUseOutputSchemaWithTools`).
+  if (!modelName || !isGemini2OrAbove(modelName)) return;
+  const set = (name: string) => ['true', '1'].includes((process.env[name] ?? '').toLowerCase());
+  const enterprise = process.env.GOOGLE_GENAI_USE_ENTERPRISE !== undefined;
+  if (enterprise ? set('GOOGLE_GENAI_USE_ENTERPRISE') : set('GOOGLE_GENAI_USE_VERTEXAI')) {
+    throw new Error(
+      'GOOGLE_GENAI_USE_VERTEXAI (or GOOGLE_GENAI_USE_ENTERPRISE) is set, but this handler uses the Gemini ' +
+        'Developer API, where structured output cannot be combined with tools under that setting. Unset the ' +
+        'variable, or pass useVertexai to run on Vertex.',
+    );
+  }
+}
 
 /**
  * A `Gemini` that talks to the Developer API whatever the environment says. Passing

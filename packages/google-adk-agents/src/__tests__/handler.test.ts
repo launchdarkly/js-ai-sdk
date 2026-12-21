@@ -102,6 +102,7 @@ vi.mock('@google/adk', () => {
     LlmAgent,
     StreamingMode: { NONE: 'none', SSE: 'sse', BIDI: 'bidi' },
     isFinalResponse: (event: { final?: boolean; partial?: boolean }) => Boolean(event.final) && !event.partial,
+    isGemini2OrAbove: (name: string) => name.startsWith('gemini-2'),
     google_search: { kind: 'builtin' },
   };
 });
@@ -229,6 +230,13 @@ describe('factory and auth', () => {
       maxOutputTokens: 128,
       topP: 0.8,
     });
+  });
+
+  it('routes a provider/model name with a slash to the no-LiteLLM error, even for a Google provider', async () => {
+    await expect(
+      createGoogleAdkAgentsHandler()({ ...baseConfig, model: { name: 'vertex_ai/gemini-2.5-flash' } }, 'hello'),
+    ).rejects.toThrow(/no LiteLLM adapter/);
+    expect(created.gems).toHaveLength(0);
   });
 
   it('refuses a non-Gemini provider when no model is injected', async () => {
