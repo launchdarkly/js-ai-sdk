@@ -5,7 +5,7 @@
 ## Install
 
 ```sh
-npm install @launchdarkly/ai-google-adk-agents @google/adk
+npm install @launchdarkly/ai-google-adk-agents
 ```
 
 ## Environment variables

@@ -761,7 +761,7 @@ export function geminiSchema(schema: Record<string, unknown>): Record<string, un
   if (properties && typeof properties === 'object') {
     const entries = Object.entries(properties as Record<string, Record<string, unknown>>);
     result.properties = Object.fromEntries(entries.map(([key, value]) => [key, geminiSchema(value)]));
-    // Every property is required; an authored partial list does not survive (Python normalize_output_schema).
+    // Every property is required; an authored partial `required` list is replaced.
     result.required = entries.map(([key]) => key);
   }
 

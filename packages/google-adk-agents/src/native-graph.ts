@@ -87,8 +87,8 @@ export function toAdkAgents(
   reportUsage('google-adk-agents.toAdkAgents', LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION);
   const vertex = resolveVertex(options);
   return {
-    // `.call` matches A.30; peers use `.invoke`. Accepts a resolved definition or
-    // the Promise from `resolveGraph`, like Python's awaitable `definition`.
+    // Named `call`, not `invoke` as on the other graph runners. Accepts a resolved
+    // definition or the Promise `resolveGraph` returns.
     async call(
       userInput: string,
       callOptions: AdkGraphCallOptions = {},
