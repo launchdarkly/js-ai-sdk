@@ -141,6 +141,40 @@ describe('real ADK runner', () => {
     expect(finished().map((span) => span.name)).toContain('inside-tool');
   });
 
+  it('seeds an earlier assistant turn as a model turn, not "For context:" user text', async () => {
+    const model = new StubModel([answer]);
+    const handler = createGoogleAdkAgentsHandler({ model });
+    await handler({ ...config, tools: undefined } as never, 'weather?', undefined, undefined, [
+      { role: 'user', content: 'what about London?' },
+      { role: 'assistant', content: 'It rained in London.' },
+    ]);
+
+    const contents = model.requests[0].contents;
+    expect(JSON.stringify(contents)).not.toContain('For context:');
+    expect(contents.find((c) => c.parts?.some((p) => p.text === 'It rained in London.'))?.role).toBe('model');
+  });
+
+  it('seeds an earlier assistant turn as a model turn in a graph run too', async () => {
+    const model = new StubModel([answer]);
+    const definition = {
+      key: 'graph',
+      root: { key: 'solo', config: { ...config, tools: undefined }, edges: [], isTerminal: () => true },
+      getNode: () => {
+        throw new Error('no other nodes');
+      },
+    };
+    await toAdkAgents(definition as never, { model }).call('weather?', {
+      history: [
+        { role: 'user', content: 'what about London?' },
+        { role: 'assistant', content: 'It rained in London.' },
+      ],
+    });
+
+    const contents = model.requests[0].contents;
+    expect(JSON.stringify(contents)).not.toContain('For context:');
+    expect(contents.find((c) => c.parts?.some((p) => p.text === 'It rained in London.'))?.role).toBe('model');
+  });
+
   it('ends the chat span in error when the model responds with an errorCode', async () => {
     const model = new StubModel([
       () => ({ errorCode: 'UNKNOWN_ERROR', errorMessage: 'rate limited', usageMetadata: usage }),

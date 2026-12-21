@@ -19,6 +19,7 @@ import {
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import { withoutAdkSpans, withSpansRestored } from './adk-spans.js';
 import {
+  authorOf,
   configTurns,
   type GoogleAdkAgentsOptions,
   geminiSchema,
@@ -419,7 +420,7 @@ async function runAgent(
     for (const content of historyContents(history)) {
       await runner.sessionService.appendEvent({
         session,
-        event: createEvent({ author: content.role, content: content as never }),
+        event: createEvent({ author: authorOf(content, agent), content: content as never }),
       });
     }
   }

@@ -577,10 +577,18 @@ async function openRun(
   for (const content of historyContents(turns)) {
     await runner.sessionService.appendEvent({
       session,
-      event: createEvent({ author: content.role, content: content as never }),
+      event: createEvent({ author: authorOf(content, agent), content: content as never }),
     });
   }
   return { runAsync: runner.runAsync.bind(runner), sessionId: session.id };
+}
+
+/**
+ * ADK rewrites a session event whose author is neither the agent nor `user` into quoted
+ * "For context:" user text, so a seeded assistant turn has to carry the agent's own name.
+ */
+export function authorOf(content: AdkContent, agent: { name: string }): string {
+  return content.role === 'model' ? agent.name : 'user';
 }
 
 /** Variation user/assistant turns, templated, seeded ahead of runtime history. */
