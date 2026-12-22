@@ -926,6 +926,11 @@ export type TrackData = {
   /** Pinned model config version (from `_ldMeta.modelVersion`). Omitted when absent. */
   modelVersion?: number;
   graphKey?: string;
+  /**
+   * Present only on a code-defined run (`resolvePrompt()` or a package's code-defined form): the
+   * run's `source`, `linked` or `variation`. A `config()` run's events never carry it.
+   */
+  resolveSource?: 'linked' | 'variation';
   toolKey?: string;
   judgeConfigKey?: string;
   /** LD environment MongoDB ObjectId — used to set feature_flag.set.id on OTel spans. */

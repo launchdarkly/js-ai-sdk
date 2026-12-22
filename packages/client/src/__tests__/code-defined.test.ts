@@ -585,6 +585,56 @@ describe('ResolvedPrompt.track', () => {
   });
 });
 
+describe('resolveSource on the run events', () => {
+  it('marks every event of a linked run linked', async () => {
+    const client = makeClient({ 'prompt-key': variation('code') });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(resolved.source).toBe('linked');
+    await resolved.track(() => chatResponse(), { input: 'hi' });
+    await waitForCodeRunsForTesting();
+    expect(events(client).length).toBeGreaterThan(0);
+    expect(new Set(events(client).map(([, d]) => d.resolveSource))).toEqual(new Set(['linked']));
+  });
+
+  it('marks every event of another variation variation', async () => {
+    const client = makeClient({ 'prompt-key': variation('other') });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, ARGS);
+    expect(resolved.source).toBe('variation');
+    await resolved.track(() => chatResponse(), { input: 'hi' });
+    await waitForCodeRunsForTesting();
+    expect(events(client).length).toBeGreaterThan(0);
+    expect(new Set(events(client).map(([, d]) => d.resolveSource))).toEqual(new Set(['variation']));
+  });
+
+  it("carries it on the run's judge scores but not on its shadow's events", async () => {
+    const judge = recordingHandler('OpenAI', 'messages', '{"score": 0.9, "reasoning": "fine"}');
+    const shadow = recordingHandler('ShadowProvider', 'messages', 'shadow');
+    const client = makeClient({
+      'prompt-key': {
+        ...variation('code', { judgeConfiguration: { judges: [{ key: 'judge', samplingRate: 1 }] } }),
+        shadowConfiguration: {
+          shadows: { fallthrough: [{ id: 's1', variationKey: 'b', samplingRate: 1, endsAt: Date.now() + 3_600_000 }] },
+          variations: { b: variation('b', { provider: { name: 'ShadowProvider' } }) },
+        },
+      },
+      judge: judgeVariation(),
+    });
+    await initClient(client);
+    const resolved = await resolvePrompt(CODE_PROMPT, { ...ARGS, handlers: [judge, shadow] });
+    await resolved.track(() => chatResponse(), { input: 'hi' });
+    await waitForCodeRunsForTesting();
+    await waitForShadowsForTesting();
+    const scores = events(client).filter(([n]) => n === '$ld:ai:judge:accuracy');
+    expect(scores).toHaveLength(1);
+    expect(scores[0][1].resolveSource).toBe('linked');
+    const shadowed = events(client).filter(([n]) => n.startsWith('$ld:ai-shadow:'));
+    expect(shadowed.length).toBeGreaterThan(0);
+    expect(shadowed.every(([, d]) => !('resolveSource' in d))).toBe(true);
+  });
+});
+
 describe('content capture', () => {
   const capturedRoot = async (captureContent: boolean | undefined, processDefault?: boolean) => {
     if (processDefault !== undefined) configure({ options: { captureContent: processDefault } });

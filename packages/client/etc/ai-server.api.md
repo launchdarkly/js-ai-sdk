@@ -1243,6 +1243,7 @@ export type TrackData = {
     modelKey?: string;
     modelVersion?: number;
     graphKey?: string;
+    resolveSource?: 'linked' | 'variation';
     toolKey?: string;
     judgeConfigKey?: string;
     environmentId?: string;
