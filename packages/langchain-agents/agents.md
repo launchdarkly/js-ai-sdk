@@ -24,9 +24,11 @@ The handler is model-agnostic and accepts any `BaseChatModel`. Without one, `res
 
 | File | Responsibility |
 |---|---|
-| `src/handler.ts` | All implementation — message building, LangGraph tool wiring, agent invocation, telemetry |
+| `src/handler.ts` | Message building, agent invocation, telemetry |
 | `src/graph.ts` | `langchainGraph()` convenience wrapper around `graph()` |
 | `src/native-graph.ts` | `toLangGraph()` native graph adapter |
+| `src/tool-names.ts` | Bedrock Nova tool and handoff aliases and reverse lookup |
+| `src/tools.ts` | Callable tool selection and LangGraph tool definitions |
 | `src/index.ts` | Barrel: re-exports all public symbols |
 | `src/resolve.ts` | `resolveLangChainPrompt()` and `LangChainResolvedPrompt` — code-defined prompts, and the callbacks that track each root run |
 
@@ -76,7 +78,7 @@ neither?
 
 ### 2. Tool Wiring (`buildAgentTools`)
 
-Each `Tool` in `config.tools` is converted using LangGraph's `tool()` function from `@langchain/core/tools`:
+Each `Tool` in `config.tools` with a callable handler is converted using LangGraph's `tool()` function from `@langchain/core/tools`:
 
 ```ts
 tool(
@@ -93,6 +95,8 @@ tool(
 ```
 
 The `schema` field accepts a JSON Schema object directly (no Zod conversion needed for newer `@langchain/core` versions).
+
+On Bedrock Nova, the model sees an underscore alias for incompatible tool and handoff names; dispatch, spans, captured content, and `gen_ai.tool.definitions` use the configured key.
 
 ### 3. Agent Construction and Invocation
 

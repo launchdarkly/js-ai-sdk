@@ -1,6 +1,5 @@
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { AIMessage, type BaseMessage, HumanMessage } from '@langchain/core/messages';
-import { tool } from '@langchain/core/tools';
 import { ChatOpenAI } from '@langchain/openai';
 import {
   type AiConfigRep,
@@ -12,7 +11,6 @@ import {
   createHandlerInternal,
   createRunUsage,
   endSpanOnce,
-  isFunctionTool,
   type LDContext,
   langChainContentText,
   langChainFinishReasons,
@@ -36,13 +34,14 @@ import {
   type ToolDefinitionInput,
   type ToolHandlerFn,
   toHandlerUsage,
-  toolResultString,
 } from '@launchdarkly/ai-server';
 import { type Context, context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
 import { createAgent } from 'langchain';
 import { adaptGeminiModel, geminiApiKey } from './gemini.js';
 import { toLangChainMessages } from './messages.js';
 import { type LangChainModelClass, modelConstructorParameters } from './model-parameters.js';
+import { libraryToolKeys, novaToolAliases } from './tool-names.js';
+import { buildAgentTools, offeredToolEntries } from './tools.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
 const TRACER_NAME = '@launchdarkly/ai-langchain-agents';
@@ -174,11 +173,21 @@ export function buildSpanCallbacks(
   parentContext: Context,
   captureContent = false,
   toolDefinitions: ReadonlyArray<ToolDefinitionInput> = [],
+  toolKeys: ReadonlyMap<string, string> = new Map(),
   /** The handler's variables, so a run that fails or is cancelled can report what its turns spent. */
   variables?: Record<string, unknown>,
 ) {
   const modelSpans = new Map<string, Span>();
   const toolSpans = new Map<string, Span>();
+  const spanMessages = (messages: unknown[]) => {
+    const converted = langChainSpanMessages(messages);
+    for (const message of converted.messages) {
+      for (const part of message.parts) {
+        if (part.type === 'tool_call') part.name = toolKeys.get(part.name) ?? part.name;
+      }
+    }
+    return converted;
+  };
   /**
    * The run total, accumulated per completed model turn.
    *
@@ -198,7 +207,7 @@ export function buildSpanCallbacks(
       // `handleChatModelStart` hands over `BaseMessage[][]` — one list per generation. The agent
       // graph sends a single list, and flattening keeps a multi-generation caller from losing turns.
       const flat = Array.isArray(messages) ? (messages as unknown[]).flat() : [];
-      const turnInput = langChainSpanMessages(flat);
+      const turnInput = spanMessages(flat);
       setInputContentAttributes(span, captureContent, {
         systemInstructions: turnInput.systemInstructions,
         messages: turnInput.messages,
@@ -235,7 +244,7 @@ export function buildSpanCallbacks(
           if (!span) return;
           modelSpans.delete(runId);
           if (captureContent) {
-            setOutputContentAttributes(span, captureContent, langChainSpanMessages(generatedMessages(output)).messages);
+            setOutputContentAttributes(span, captureContent, spanMessages(generatedMessages(output)).messages);
           }
           const turnUsage = extractLLMUsage(output);
           runUsage.add(langChainSpanUsage(turnUsage));
@@ -258,7 +267,7 @@ export function buildSpanCallbacks(
           toolCallId?: string,
         ) => {
           const toolName = runName ?? tool?.name ?? tool?.id?.at(-1) ?? 'tool';
-          const span = startToolSpan(toolName, toolCallId ?? runId, parentContext);
+          const span = startToolSpan(toolKeys.get(toolName) ?? toolName, toolCallId ?? runId, parentContext);
           setToolCallContentAttributes(span, captureContent, { arguments: input });
           toolSpans.set(runId, span);
         },
@@ -367,24 +376,6 @@ export async function resolveBaseModel(aiConfig: AiConfigRep, llm?: LangChainMod
   // biome-ignore lint/suspicious/noExplicitAny: constructor fields are narrowed per model class in modelConstructorParameters
   return new ChatOpenAI(modelConstructorArgs(invocation, 'gpt-4o', 'openai') as any);
 }
-
-const buildAgentTools = (configTools: Record<string, Tool>, toolHandlers: Record<string, ToolHandlerFn | NativeTool>) =>
-  Object.entries(configTools)
-    .filter(([name]) => Object.hasOwn(toolHandlers, name) && isFunctionTool(name, toolHandlers[name]))
-    .map(([name, toolConfig]) =>
-      tool(
-        async (args: Record<string, unknown>) => {
-          const result = await (toolHandlers[name] as (...args: unknown[]) => unknown)(args);
-          return toolResultString(result);
-        },
-        {
-          name,
-          description: toolConfig.description ?? '',
-          // biome-ignore lint/suspicious/noExplicitAny: LangChain tool schema type does not accept Record<string, unknown>
-          schema: toolConfig.parameters as any,
-        },
-      ),
-    );
 
 const extractSystemPrompt = (config: AiConfigRep, variables: Record<string, unknown>): string | undefined => {
   if (config.instructions) {
@@ -496,17 +487,24 @@ export function createLangChainAgentsHandlerInternal(
           });
         }
 
+        const offered = offeredToolEntries(config.tools, toolHandlers);
+        const aliases = novaToolAliases(
+          config,
+          [],
+          offered.map(([name]) => name),
+        );
         const spanCallbacks = buildSpanCallbacks(
           config,
           parentContext,
           captureContent,
           toToolDefinitions(config.tools),
+          libraryToolKeys(aliases),
           variables,
         );
         try {
           // Inside the try so a missing provider package or key fails and ends the root span.
           const baseModel = await resolveBaseModel(config, llm);
-          const tools = config.tools ? buildAgentTools(config.tools, toolHandlers) : [];
+          const tools = buildAgentTools(offered, toolHandlers, aliases);
           const agent = createAgent({ model: baseModel, tools, ...(systemPrompt ? { systemPrompt } : {}) });
           const result = await agent.invoke(
             { messages: initialMessages },
@@ -574,16 +572,23 @@ export function createLangChainAgentsHandlerInternal(
         });
       }
 
+      const offered = offeredToolEntries(config.tools, toolHandlers);
+      const aliases = novaToolAliases(
+        config,
+        [],
+        offered.map(([name]) => name),
+      );
       const spanCallbacks = buildSpanCallbacks(
         config,
         parentContext,
         captureContent,
         toToolDefinitions(config.tools),
+        libraryToolKeys(aliases),
         variables,
       );
       try {
         const baseModel = await resolveBaseModel(config, llm);
-        const tools = config.tools ? buildAgentTools(config.tools, toolHandlers) : [];
+        const tools = buildAgentTools(offered, toolHandlers, aliases);
         const agent = createAgent({ model: baseModel, tools, ...(systemPrompt ? { systemPrompt } : {}) });
 
         const runUsage = createRunUsage();

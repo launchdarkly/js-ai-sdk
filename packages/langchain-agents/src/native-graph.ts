@@ -8,7 +8,6 @@ import {
   type GraphDefinition,
   type GraphNode,
   getClient,
-  isFunctionTool,
   type LDContext,
   type Message,
   makeGraphTrackData,
@@ -20,17 +19,18 @@ import {
   reportUsage,
   setLdSpanAttributes,
   type ToolHandlerFn,
-  toolResultString,
 } from '@launchdarkly/ai-server';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import { z } from 'zod';
 import { resolveBaseModel } from './handler.js';
 import { toLangChainMessages } from './messages.js';
+import { libraryToolKeys, novaToolAliases } from './tool-names.js';
+import { buildAgentTools, offeredToolEntries } from './tools.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
-const sanitizeName = (key: string) => key.replace(/[^a-z0-9_-]/gi, '_');
+const sanitizeName = (key: string) => key.replace(/[^a-z0-9_-]/giu, '_');
 
 const HANDOFF_IGNORED = 'Ignored: only the first transfer in a turn routes.';
 
@@ -51,9 +51,13 @@ const contentText = (content: unknown): string =>
  * (spec §2.x.3). Human and system messages pass through. Exported for tests only; the
  * package index does not re-export it.
  */
-export const toNeutralHistory = (messages: BaseMessage[]): BaseMessage[] => {
+export const toNeutralHistory = (
+  messages: BaseMessage[],
+  toolKeysByMessageId: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map(),
+): BaseMessage[] => {
   const out: BaseMessage[] = [];
   let calls: { name: string; id?: string }[] = [];
+  let toolKeys: ReadonlyMap<string, string> | undefined;
   let results: ToolMessage[] = [];
   const flush = () => {
     if (results.length === 0) return;
@@ -63,7 +67,10 @@ export const toNeutralHistory = (messages: BaseMessage[]): BaseMessage[] => {
     };
     const lines = [...results]
       .sort((a, b) => order(a) - order(b))
-      .map((r) => `[Tool result] ${calls[order(r)]?.name ?? r.name ?? ''}: ${contentText(r.content)}`);
+      .map((r) => {
+        const name = calls[order(r)]?.name ?? r.name ?? '';
+        return `[Tool result] ${toolKeys?.get(name) ?? name}: ${contentText(r.content)}`;
+      });
     out.push(new HumanMessage(lines.join('\n')));
     results = [];
   };
@@ -74,14 +81,19 @@ export const toNeutralHistory = (messages: BaseMessage[]): BaseMessage[] => {
     }
     flush();
     if (!AIMessage.isInstance(m)) {
+      calls = [];
+      toolKeys = undefined;
       out.push(m);
       continue;
     }
     calls = m.tool_calls ?? [];
+    toolKeys = toolKeysByMessageId.get(m.id ?? '');
     const text = contentText(m.content);
     const lines = [
       ...(text ? [text] : []),
-      ...calls.map((c) => `[Tool call] ${c.name} ${JSON.stringify((c as { args?: unknown }).args ?? {})}`),
+      ...calls.map(
+        (c) => `[Tool call] ${toolKeys?.get(c.name) ?? c.name} ${JSON.stringify((c as { args?: unknown }).args ?? {})}`,
+      ),
     ];
     if (lines.length > 0) out.push(new AIMessage(lines.join('\n')));
   }
@@ -108,26 +120,6 @@ const buildSystemPrompt = (node: GraphNode, variables: Record<string, unknown>):
     }
   }
   return undefined;
-};
-
-const buildNodeTools = (node: GraphNode, toolHandlers: Record<string, ToolHandlerFn | NativeTool>) => {
-  if (!node.config.tools) return [];
-  return Object.entries(node.config.tools)
-    .filter(([name]) => Object.hasOwn(toolHandlers, name) && isFunctionTool(name, toolHandlers[name]))
-    .map(([name, toolConfig]) =>
-      tool(
-        async (args: Record<string, unknown>) => {
-          const result = await (toolHandlers[name] as (...args: unknown[]) => unknown)(args);
-          return toolResultString(result);
-        },
-        {
-          name,
-          description: toolConfig.description ?? '',
-          // biome-ignore lint/suspicious/noExplicitAny: LangChain tool schema type does not accept Record<string, unknown>
-          schema: toolConfig.parameters as any,
-        },
-      ),
-    );
 };
 
 const trackNode = (
@@ -237,6 +229,7 @@ export const toLangGraph = (
         setLdSpanAttributes(span, { __ld: makeGraphTrackData(def.key, runId), ldContext });
 
         const path: string[] = [];
+        const toolKeysByMessageId = new Map<string, ReadonlyMap<string, string>>();
         const totalUsage = { input: 0, output: 0, total: 0 };
 
         const builder = new StateGraph(StateAnnotation);
@@ -249,7 +242,17 @@ export const toLangGraph = (
           const isMultiChild = outgoing.length > 1;
 
           const chatModel = await modelFactory(node);
-          const regularTools = buildNodeTools(node, toolHandlers);
+          const handoffKeys = outgoing.map((edge) => `transfer_to_${sanitizeName(edge.targetKey)}`);
+          const handoffAliases = novaToolAliases(node.config, [], handoffKeys);
+          const handoffNames = new Set(handoffKeys.map((key) => handoffAliases.get(key) ?? key));
+          const offered = offeredToolEntries(node.config.tools, toolHandlers);
+          const aliases = novaToolAliases(
+            node.config,
+            handoffNames,
+            offered.map(([name]) => name),
+          );
+          const toolKeys = new Map([...libraryToolKeys(aliases), ...libraryToolKeys(handoffAliases)]);
+          const regularTools = buildAgentTools(offered, toolHandlers, aliases);
 
           // The node's last model call sets `first` (its first hand-off call id);
           // the tools step sets `handedOff` when that call routes.
@@ -271,8 +274,10 @@ export const toLangGraph = (
           };
 
           // Handoff tools for each child edge — returning Command routes the graph
-          const handoffTools = outgoing.map((edge) =>
-            tool(
+          const handoffTools = outgoing.map((edge, index) => {
+            const key = handoffKeys[index];
+            const name = handoffAliases.get(key) ?? key;
+            return tool(
               async (_input, config): Promise<Command | string> => {
                 const toolCallId = config.toolCall?.id;
                 // Only the first hand-off in a model message routes, as in graph().
@@ -293,19 +298,19 @@ export const toLangGraph = (
                       new ToolMessage({
                         content: `Handed off to ${edge.targetKey}.`,
                         tool_call_id: toolCallId ?? '',
-                        name: `transfer_to_${targetKey}`,
+                        name,
                       }),
                     ],
                   },
                 });
               },
               {
-                name: `transfer_to_${sanitizeName(edge.targetKey)}`,
+                name,
                 description: `Transfer control to the ${edge.targetKey} agent`,
                 schema: z.object({}),
               },
-            ),
-          );
+            );
+          });
 
           const allTools = [...regularTools, ...handoffTools];
 
@@ -330,7 +335,7 @@ export const toLangGraph = (
               routing.runId = crypto.randomUUID();
             }
             const conversationMessages = [
-              ...toNeutralHistory(state.messages.slice(0, routing.start)),
+              ...toNeutralHistory(state.messages.slice(0, routing.start), toolKeysByMessageId),
               ...state.messages.slice(routing.start),
             ];
             const fullMessages: BaseMessage[] = [
@@ -354,7 +359,15 @@ export const toLangGraph = (
               trackNodeFailure(node, nodeStartTime, ldContext, def, routing.runId);
               throw err;
             }
-            routing.first = result.tool_calls?.find((tc) => tc.name.startsWith('transfer_to_'))?.id;
+            const aliasedCalls = result.tool_calls?.filter((call) => toolKeys.has(call.name)) ?? [];
+            if (aliasedCalls.length > 0) {
+              result.id ||= crypto.randomUUID();
+              toolKeysByMessageId.set(result.id, toolKeys);
+              for (const call of aliasedCalls) call.id ||= crypto.randomUUID();
+            } else if (result.id) {
+              toolKeysByMessageId.delete(result.id);
+            }
+            routing.first = result.tool_calls?.find((tc) => handoffNames.has(tc.name))?.id;
             routing.handedOff = false;
             routing.callIds = new Set(result.tool_calls?.map((tc) => tc.id));
             const usage = extractUsage(result);
@@ -371,9 +384,16 @@ export const toLangGraph = (
 
           if (allTools.length > 0) {
             // `ends` declares where a hand-off Command may go; LangGraph rejects other targets.
-            builder.addNode(`${nodeKey}_tools`, new ToolNode(allTools), {
-              ends: outgoing.map((edge) => sanitizeName(edge.targetKey)),
-            });
+            const toolNode = new ToolNode(allTools);
+            builder.addNode(
+              `${nodeKey}_tools`,
+              (state, config) => {
+                return toolNode.invoke({ messages: state.messages.slice(-1) }, config);
+              },
+              {
+                ends: outgoing.map((edge) => sanitizeName(edge.targetKey)),
+              },
+            );
           }
 
           // Edge wiring
