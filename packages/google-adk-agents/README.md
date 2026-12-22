@@ -181,7 +181,7 @@ const result = await toAdkAgents(definition, { toolHandlers, context }).call('I 
 
 ## Requirements
 
-- `@google/adk` 2.1.0 (installed with this package), `@launchdarkly/ai-server` `^1.3.0`, peer `@opentelemetry/api` `^1.9.0`.
+- `@google/adk` 2.1.0 (installed with this package), `@launchdarkly/ai-server` `^1.4.0`, peer `@opentelemetry/api` `^1.9.0`.
 - A Gemini API key, Vertex project and location, or an injected `model`.
 
 ## Limitations
