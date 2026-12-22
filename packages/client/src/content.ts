@@ -191,6 +191,8 @@ const SEMCONV_FINISH_REASONS: Record<string, string> = {
   prohibited_content: 'content_filter',
   spii: 'content_filter',
   image_safety: 'content_filter',
+  image_prohibited_content: 'content_filter',
+  image_recitation: 'content_filter',
 };
 
 /**
