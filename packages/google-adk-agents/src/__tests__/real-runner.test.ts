@@ -392,6 +392,67 @@ describe('real ADK runner', () => {
     });
   });
 
+  describe('concurrent graph runs where the model throws', () => {
+    /** A model that waits until `parties` calls are inside it, then throws its own error. */
+    const barrier = (parties: number) => {
+      let arrived = 0;
+      let release: () => void = () => {};
+      const open = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return async () => {
+        if (++arrived === parties) release();
+        await open;
+      };
+    };
+    class ThrowingModel extends BaseLlm {
+      constructor(
+        private readonly error: Error,
+        private readonly arrive: () => Promise<void>,
+      ) {
+        super({ model: 'stub-model' });
+      }
+      async *generateContentAsync(): AsyncGenerator<never, void> {
+        await this.arrive();
+        throw this.error;
+      }
+      async connect(): Promise<never> {
+        throw new Error('live connections are not used in these tests');
+      }
+    }
+    const graphOf = (key: string) => ({
+      key,
+      root: { key: 'solo', config: { ...config, tools: undefined }, edges: [], isTerminal: () => true },
+      getNode: () => {
+        throw new Error('no other nodes');
+      },
+    });
+    const spanOf = (key: string) =>
+      finished().find(
+        (span) => span.name === 'launchdarkly.graph' && span.attributes['launchdarkly.graph.key'] === key,
+      );
+
+    it('gives each call its own model error and its own span outcome', async () => {
+      const stop = Object.assign(new DOMException('stop', 'AbortError'), { marker: 'abort-call' });
+      const limited = Object.assign(new Error('rate limited'), { status: 429, marker: 'limit-call' });
+      const arrive = barrier(2);
+
+      const [aborted, failed] = await Promise.allSettled([
+        toAdkAgents(graphOf('graph-abort') as never, { model: new ThrowingModel(stop, arrive) }).call('hi'),
+        toAdkAgents(graphOf('graph-limit') as never, { model: new ThrowingModel(limited, arrive) }).call('hi'),
+      ]);
+
+      expect(aborted).toMatchObject({ status: 'rejected', reason: stop });
+      expect(failed).toMatchObject({ status: 'rejected', reason: limited });
+      expect((aborted as PromiseRejectedResult).reason).toBe(stop);
+      expect((failed as PromiseRejectedResult).reason).toBe(limited);
+      expect(spanOf('graph-abort')?.attributes['error.type']).toBe('cancelled');
+      expect(spanOf('graph-abort')?.attributes['launchdarkly.run.cancelled']).toBe(true);
+      expect(spanOf('graph-limit')?.status.code).toBe(SpanStatusCode.ERROR);
+      expect(spanOf('graph-limit')?.attributes['error.type']).not.toBe('cancelled');
+    });
+  });
+
   it('marks a tool span cancelled, not tool_error, when the run is aborted during the tool', async () => {
     const RUN_REPORT_KEY = Symbol.for('@launchdarkly/ai-server:run-report');
     const controller = new AbortController();
