@@ -231,6 +231,10 @@ const CALLS: Record<string, Call> = {
   'client.graph.invoke': (graph) => settle(graph('k', {}).invoke('q', ctx)),
   'client.graph.stream': (graph) => fire(() => graph('k', {}).stream('q', ctx)),
   'client.resolveGraph': (resolveGraph) => settle(resolveGraph('k', { context: ctx })),
+  'client.resolvePrompt': (resolvePrompt) =>
+    settle(
+      resolvePrompt('p', { key: 'k', context: ctx, linkedVariation: 'code' }).then((r: any) => r.track(() => 'x')),
+    ),
   'client.inspectConfig': (inspectConfig) => settle(inspectConfig('k', ctx)),
   'client.runJudge': (runJudge) => settle(runJudge({} as JudgeTask, [])),
   'client.buildJudgeTasks': (buildJudgeTasks) => settle(buildJudgeTasks(judgeArgs())),

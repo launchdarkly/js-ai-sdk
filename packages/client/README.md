@@ -900,6 +900,54 @@ A timeout almost always means LaunchDarkly did not receive some events, not that
 
 ---
 
+### Code-defined prompts: `resolvePrompt`
+
+When you keep a prompt in code and publish it to an AI Config variation with `ldcli sync prompts link`, pass it through `resolvePrompt` to get runtime control over it. Without that call, a synced prompt gets offline evaluations and visibility only. The code's prompt is the default, and LaunchDarkly decides per request, as with a feature flag. You keep calling your provider yourself. For an OpenAI Agents agent, Claude Agent SDK options or a LangChain prompt, use `resolveOpenAIAgent`, `resolveClaudeAgentOptions` or `resolveLangChainPrompt` from that framework's package instead.
+
+```ts
+import { resolvePrompt } from '@launchdarkly/ai-server';
+
+const resolved = await resolvePrompt(SYSTEM_PROMPT, {
+  key: 'support-prompt',
+  context,
+  linkedVariation: 'code', // the variation ldcli sync prompts link publishes this prompt to
+  model: 'gpt-4o',
+  provider: 'OpenAI',
+});
+const completion = await resolved.track(
+  () =>
+    openai.chat.completions.create({
+      model: resolved.model ?? 'gpt-4o',
+      messages: [
+        { role: 'system', content: resolved.prompt },
+        { role: 'user', content: question },
+      ],
+      ...resolved.parameters,
+    }),
+  { input: question },
+);
+```
+
+| LaunchDarkly serves | `resolvePrompt` returns | Tracked |
+| --- | --- | --- |
+| `linkedVariation`, owned by code (`_ldMeta.managedInCode` is `true` or absent) | The code's prompt, unchanged, with `source: 'linked'`. LaunchDarkly's copy is never applied to it, even when the two differ | Yes, under the linked variation |
+| `linkedVariation`, owned by LaunchDarkly (`_ldMeta.managedInCode` is `false`, for example after `ldcli sync prompts detach`) | LaunchDarkly's content, exactly as for another variation, with `source: 'variation'`. Logged once at info per variation version | Yes, under the linked variation |
+| Another variation, such as an experiment arm or a guarded rollout's candidate | That variation's prompt, rendered with `variables` and `ldContext`, in the shape you passed, with its model, provider and parameters merged over yours, and `source: 'variation'`. Only the config's model settings (temperature, token limits, stop sequences, reasoning and the like) are returned as parameters; credentials, endpoints and headers in the config never are | Yes, under that variation |
+| Nothing the code can run: the config is off, missing, invalid, or the client is unreachable | Your own values, with `source: 'fallback'` | No. The condition is logged once |
+
+- **`linkedVariation` is required.** An empty value rejects, as a programming error. The only other arguments that reject are `skipJudges` or `skipShadows` without their callback, and `skipShadows` without `handlers`. A served variation whose key differs only by case is another variation.
+- **Who owns the linked variation** is read from `_ldMeta.managedInCode` on every evaluation. Only an explicit `false` hands it to LaunchDarkly; a missing field or a value that is not a boolean means the code owns it, so payloads from older servers and caches keep running the code. A detach therefore needs no app change: the same call starts running LaunchDarkly's content, and later edits to it reach production with no deploy.
+- **No kill switch.** A turned-off config runs your code. To stop it from LaunchDarkly, check `inspectConfig` yourself.
+- **Drift.** When the code-owned linked variation is served and its prompt or model differs from yours, the root span carries `launchdarkly.code.drift = true`, and the SDK logs at info once per variation version. Your prompt still runs. A linked run's events and root span name your model, the one that ran, not the variation's, and leave out the variation's model-config key.
+- **`track(call, { input, history })`** runs your provider call as one run: one `runId`, the `$ld:ai:*` events `config().invoke()` sends, and an `invoke_agent` span with one `chat` child, under the span that is current. It returns the call's response unchanged, or rejects with its error. Usage and output are read from OpenAI Chat Completions and Responses, Anthropic Messages, Bedrock Converse and LangChain `AIMessage` responses. A call that rejects has no response to read usage from, so its failed run sends no token events. On `fallback`, `track` runs the call and records nothing. Tracking never fails the call.
+- **Shadows run on `input` and `history`.** A shadow runs the candidate variation on the `input` you pass to `track`, plus `history`, the conversation's earlier turns, when you pass it. It never gets the resolved prompt's messages, which on another variation are its template turns, not conversation.
+- **A variation with no prompt keeps yours.** When the served variation defines no prompt (no instructions or messages, as a classifiers-only variation has, empty instructions, or no system text for an instruction string), `resolvePrompt` returns your prompt, still tracked under that variation with its model and parameters. A variation that is invalid for any other reason falls back.
+- **Judges and shadows** of the served variation run in the background once the call succeeds, after `track` has returned. They need `handlers`, and shadows need `input` too. `skipJudges` with `onJudgeTask`, and `skipShadows` with `onShadowTask`, hand you each task for `runJudge` / `runShadow` instead. A judge task needs no `handlers`, since you pass them to `runJudge`. `skipShadows` needs `handlers` (`resolvePrompt` rejects without them), so a shadow task you're handed always has something to run on; a framework package's own handler counts, and shadows are checked only against the handlers you pass.
+- **Content capture** follows `captureContent`, or the process setting (`configure()`) when it is not set.
+- **Timeouts are in seconds.** `shadowTimeoutSeconds` (default 30) is how long each shadow may run. `runTimeoutSeconds` (default 600) is how long a framework run may go without reporting anything (a model turn, a tool call or its result) before it is ended as a failure, so it counts from the run's last signal, not its start, and a long run that keeps reporting stays open. `track` and LangChain's root chain report every end exactly, so the prompt and LangChain forms accept it and ignore it: a provider call that runs longer is never ended early. Each must be a finite number greater than 0 and at most 2147483.647, or the call rejects with a `RangeError`.
+
+---
+
 ### Shadow requests
 
 > **Requires `@launchdarkly/ai-server` 1.3.0 or later** (or `@launchdarkly/ai-node` 1.1.0 or later). Earlier versions do not run shadow requests from `config()`.

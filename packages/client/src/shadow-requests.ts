@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 
 import { currentConversationId, withExactConversationId } from './conversation.js';
 import { runJudges } from './judges.js';
-import { existingClient, extractVariation } from './lifecycle.js';
+import { extractVariation, liveClientScope } from './lifecycle.js';
 import { findHandler } from './registry.js';
 import { reportUsage } from './sdk-usage.js';
 import { registerShutdownHook } from './shutdown-hooks.js';
@@ -110,13 +110,15 @@ export async function evaluateWithShadows(key: string, context: LDContext): Prom
 
 /**
  * @internal The sampled shadows of the matched rule or fallthrough. Never throws: shadows that
- * cannot be prepared are logged and skipped, so the served response is unaffected.
+ * cannot be prepared are logged and skipped, so the served response is unaffected. A shadow no
+ * handler in `handlers` covers is skipped; with `handlers` undefined (tasks the app runs later,
+ * with its own handlers), none is.
  */
 export function prepareShadowTasks(
   configKey: string,
   evaluation: ShadowEvaluation,
   request: ShadowRequest,
-  handlers: ProviderHandler[],
+  handlers: ProviderHandler[] | undefined,
   timeoutSeconds: number,
 ): ShadowTask[] {
   try {
@@ -184,7 +186,7 @@ function buildTasks(
   configKey: string,
   evaluation: ShadowEvaluation,
   request: ShadowRequest,
-  handlers: ProviderHandler[],
+  handlers: ProviderHandler[] | undefined,
   timeoutSeconds: number,
 ): ShadowTask[] {
   const configuration = asRecord(evaluation.shadowConfiguration);
@@ -206,7 +208,7 @@ function buildTasks(
     if (!shadow) {
       continue;
     }
-    if (!handlerFor(shadow.config, shadow.meta, handlers)) {
+    if (handlers && !handlerFor(shadow.config, shadow.meta, handlers)) {
       // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction
       console.debug(`[LaunchDarkly] Skipping shadow request ${entry.id}: no handler for its provider.`);
       continue;
@@ -244,6 +246,8 @@ function buildTasks(
 export async function runShadowInternal(task: ShadowTask, handlers: ProviderHandler[]): Promise<ShadowResult> {
   // Everything that reads `task` is inside the try, so a null or malformed task resolves with an error.
   let trackData = {} as ShadowResult['trackData'];
+  // The client now live is the only one this run, and its judges, may track on.
+  const clientFor = liveClientScope();
   try {
     trackData = { ...task.trackData } as ShadowResult['trackData'];
     const { runId, ...extraTrackData } = task.trackData;
@@ -271,10 +275,11 @@ export async function runShadowInternal(task: ShadowTask, handlers: ProviderHand
         featureFlagEvent: false,
         mapEventKey: shadowEventKey,
         trackSpentOnFailure: true,
+        clientFor,
       }),
     );
     trackData = { ...result.trackData, ...task.trackData };
-    const judgeResults = await judge(task, handler, handlers, result, trackData, extraTrackData);
+    const judgeResults = await judge(task, handler, handlers, result, trackData, extraTrackData, clientFor);
     return { usage: result.usage, trackData, ...(judgeResults && { judgeResults }) };
   } catch (err) {
     return { usage: NO_USAGE, trackData, error: errorText(err) };
@@ -297,11 +302,12 @@ async function judge(
   result: { response: unknown; trajectory: string },
   trackData: ShadowResult['trackData'],
   shadowFields: Omit<ShadowTask['trackData'], 'runId'>,
+  clientFor: ReturnType<typeof liveClientScope>,
 ): Promise<ShadowResult['judgeResults']> {
   if (!task.config.judgeConfiguration?.judges?.length) {
     return undefined;
   }
-  if (!existingClient()) {
+  if (!clientFor()) {
     // biome-ignore lint/suspicious/noConsole: this package has no logger abstraction
     console.error(`[LaunchDarkly] Skipping the judges of shadow request ${task.shadowRequestId}: no live client.`);
     return undefined;
@@ -322,6 +328,7 @@ async function judge(
         existingClientOnly: true,
         mapEventKey: shadowEventKey,
         judgeCallTrackData: shadowFields,
+        clientFor,
       }),
     );
     return Object.keys(judgeResults).length > 0 ? judgeResults : undefined;

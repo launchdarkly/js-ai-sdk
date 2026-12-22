@@ -272,6 +272,11 @@ export class EvaluationsModule {
 // @public
 export type EvalVerdict = 'pass' | 'fail';
 
+// Warning: (ae-internal-missing-underscore) The name "failureErrorType" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function failureErrorType(err: unknown): string;
+
 // @public @deprecated (undocumented)
 export type FDv2Mode = LaunchDarklySkillStoreMode;
 
@@ -666,6 +671,7 @@ export type LDVariationMeta = {
     mode?: 'agent' | 'completion' | 'judge';
     modelKey?: string;
     modelVersion?: number;
+    managedInCode?: boolean;
 };
 
 // Warning: (ae-internal-missing-underscore) The name "makeGraphTrackData" should be prefixed with an underscore because the declaration is marked as @internal
@@ -837,8 +843,58 @@ export function reportUsage(helper: string): void;
 // @public (undocumented)
 export function reportUsage(helper: string, packageName: string, packageVersion: string): void;
 
+// Warning: (ae-forgotten-export) The symbol "CodeDefinedArgs" needs to be exported by the entry point index.d.ts
+// Warning: (ae-forgotten-export) The symbol "CodeResolution" needs to be exported by the entry point index.d.ts
+// Warning: (ae-internal-missing-underscore) The name "resolveCodeDefinedInternal" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function resolveCodeDefinedInternal(args: CodeDefinedArgs): Promise<CodeResolution>;
+
+// @public
+export type ResolvedPrompt<P extends string | Message[] = string | Message[]> = {
+    readonly prompt: P;
+    readonly model?: string;
+    readonly provider?: string;
+    readonly parameters: Record<string, unknown>;
+    readonly source: ResolvedSource;
+    readonly variationKey?: string;
+    track<R>(call: () => R | Promise<R>, options?: {
+        input?: string;
+        history?: Message[];
+    }): Promise<R>;
+};
+
+// @public
+export type ResolvedSource = 'linked' | 'variation' | 'fallback';
+
 // @public
 export const resolveGraph: (key: string, options: GraphArgs) => Promise<GraphDefinition>;
+
+// @public
+export interface ResolveOptions {
+    captureContent?: boolean;
+    context: LDContext;
+    handlers?: ProviderHandler[];
+    key: string;
+    linkedVariation: string;
+    onJudgeTask?: (task: JudgeTask) => void;
+    onShadowTask?: (task: ShadowTask) => void;
+    runTimeoutSeconds?: number;
+    shadowTimeoutSeconds?: number;
+    skipJudges?: boolean;
+    skipShadows?: boolean;
+    variables?: Record<string, unknown>;
+}
+
+// @public
+export function resolvePrompt<P extends string | Message[]>(prompt: P, args: ResolvePromptArgs): Promise<ResolvedPrompt<P>>;
+
+// @public
+export interface ResolvePromptArgs extends ResolveOptions {
+    model?: string;
+    parameters?: Record<string, unknown>;
+    provider?: string;
+}
 
 // @public
 export type RouteResult = ProviderResponse & {
@@ -1235,7 +1291,7 @@ export type WriteSkillsOptions = {
 //
 // temp/dts/evaluations.d.ts:49:5 - (ae-forgotten-export) The symbol "Transport" needs to be exported by the entry point index.d.ts
 // temp/dts/skills-fdv2.d.ts:460:5 - (ae-forgotten-export) The symbol "Requester" needs to be exported by the entry point index.d.ts
-// temp/dts/types.d.ts:425:5 - (ae-forgotten-export) The symbol "parseGraphTopology" needs to be exported by the entry point index.d.ts
+// temp/dts/types.d.ts:430:5 - (ae-forgotten-export) The symbol "parseGraphTopology" needs to be exported by the entry point index.d.ts
 // temp/dts/utils.d.ts:44:5 - (ae-forgotten-export) The symbol "StreamHandlerInput" needs to be exported by the entry point index.d.ts
 
 // (No @packageDocumentation comment for this package)
