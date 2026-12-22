@@ -646,9 +646,10 @@ function startRun(
     ...(codeProvider !== undefined && { provider: { ...served.config.provider, name: codeProvider } }),
   };
   const modelName = runConfig.model.name;
-  // Marks the run's events as the code-defined path's, so they can be told apart from a config()
-  // run's. A fallback run is never tracked, so it never gets here.
-  const trackData: TrackData = {
+  // `resolveSource` marks the run's events as the code-defined path's, `linked` or `variation`, so
+  // they can be told apart from a config() run's. A fallback run is never tracked, so it never gets
+  // here. It stays off the public TrackData type: the events carry it, nothing reads it back.
+  const trackData: TrackData & { resolveSource: 'linked' | 'variation' } = {
     ...makeRunTrackData({ configKey: key, config: runConfig, meta: served.meta }),
     resolveSource: linked ? 'linked' : 'variation',
   };
