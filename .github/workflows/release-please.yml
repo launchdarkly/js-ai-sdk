@@ -103,7 +103,7 @@ jobs:
       package-google-adk-agents-released: ${{ steps.release.outputs['packages/google-adk-agents--release_created'] }}
       package-google-adk-agents-tag-name: ${{ steps.release.outputs['packages/google-adk-agents--tag_name'] }}
     steps:
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      - uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         id: release
 
   # --- Per-package publish jobs ---
