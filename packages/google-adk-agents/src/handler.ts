@@ -45,6 +45,7 @@ import {
 import type { Context, Span } from '@opentelemetry/api';
 import { context, SpanStatusCode, trace } from '@opentelemetry/api';
 import { withoutAdkSpans, withSpansRestored } from './adk-spans.js';
+import { takeModelError } from './model-error.js';
 import { buildGenerateContentConfig } from './model-parameters.js';
 import {
   abandonOpenSpans as abandonToolSpans,
@@ -911,11 +912,8 @@ function throwOnErrorEvent(
   signal?: AbortSignal,
 ): void {
   if (!event.errorCode) return;
-  const saved = plugin.lastModelError;
-  if (saved) {
-    plugin.lastModelError = undefined;
-    throw saved;
-  }
+  const saved = takeModelError(plugin);
+  if (saved) throw saved;
   if (isCancelledResponse(event, signal?.aborted)) {
     // As in a graph run: a cancellation response ends the run as a cancellation.
     const reason = signal?.reason;

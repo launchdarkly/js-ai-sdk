@@ -355,6 +355,43 @@ describe('real ADK runner', () => {
     });
   });
 
+  describe('graph runs where the model throws', () => {
+    const solo = () => ({
+      key: 'graph',
+      root: { key: 'solo', config: { ...config, tools: undefined }, edges: [], isTerminal: () => true },
+      getNode: () => {
+        throw new Error('no other nodes');
+      },
+    });
+    const graphSpan = () => finished().find((span) => span.name === 'launchdarkly.graph');
+
+    it('ends the graph span as cancelled when the model throws an AbortError', async () => {
+      // The message has no "abort" in it: only the error's name says it was a cancellation.
+      const stop = new DOMException('stop', 'AbortError');
+      const model = new StubModel([
+        () => {
+          throw stop;
+        },
+      ]);
+      await expect(toAdkAgents(solo() as never, { model }).call('hi')).rejects.toBe(stop);
+      expect(graphSpan()?.attributes['error.type']).toBe('cancelled');
+      expect(graphSpan()?.attributes['launchdarkly.run.cancelled']).toBe(true);
+    });
+
+    it('rethrows the original error of a failing model, as a failure', async () => {
+      const limited = Object.assign(new Error('rate limited'), { status: 429 });
+      const model = new StubModel([
+        () => {
+          throw limited;
+        },
+      ]);
+      await expect(toAdkAgents(solo() as never, { model }).call('hi')).rejects.toBe(limited);
+      expect(graphSpan()?.status.code).toBe(SpanStatusCode.ERROR);
+      expect(graphSpan()?.attributes['error.type']).not.toBe('cancelled');
+      expect(graphSpan()?.attributes['launchdarkly.run.cancelled']).toBeUndefined();
+    });
+  });
+
   it('marks a tool span cancelled, not tool_error, when the run is aborted during the tool', async () => {
     const RUN_REPORT_KEY = Symbol.for('@launchdarkly/ai-server:run-report');
     const controller = new AbortController();

@@ -29,6 +29,7 @@ import {
   resolveModel,
   resolveVertex,
 } from './handler.js';
+import { ModelErrorPlugin, takeModelError } from './model-error.js';
 import { buildGenerateContentConfig } from './model-parameters.js';
 import { isCancelledResponse, usageCounts } from './spans.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
@@ -440,7 +441,8 @@ async function runAgent(
   onUsage?: (delta: Usage) => void,
   abortSignal?: AbortSignal,
 ): Promise<{ response: string; usage: Usage }> {
-  const runner = new InMemoryRunner({ agent, appName: 'launchdarkly' });
+  const modelErrors = new ModelErrorPlugin();
+  const runner = new InMemoryRunner({ agent, appName: 'launchdarkly', plugins: [modelErrors] });
   const session = await runner.sessionService.createSession({
     appName: 'launchdarkly',
     userId: 'graph',
@@ -475,6 +477,9 @@ async function runAgent(
       total: usage.total + delta.total,
     };
     if (typed.errorCode) {
+      // The model call's own error, not one rebuilt from the event, so a status or an AbortError survives.
+      const original = takeModelError(modelErrors);
+      if (original) throw original;
       const code = String(typed.errorCode);
       // Model abort often arrives as an errorCode event, not AbortError.
       if (isCancelledResponse(typed, abortSignal?.aborted)) {
