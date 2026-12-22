@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.2.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-langchain-agents-1.1.0...@launchdarkly/ai-langchain-agents-1.2.0) (2026-12-22)
+
+
+### Features
+
+* **client:** resolve code-defined prompts and agents against their AI Config ([#277](https://github.com/launchdarkly/js-ai-sdk/issues/277)) ([51759b2](https://github.com/launchdarkly/js-ai-sdk/commit/51759b2872c888b2f8b73693694e2e9cb1fd1222))
+
+
+### Bug Fixes
+
+* **langchain-agents:** alias hyphenated tool names for Amazon Nova ([#276](https://github.com/launchdarkly/js-ai-sdk/issues/276)) ([3b366ff](https://github.com/launchdarkly/js-ai-sdk/commit/3b366ffd95b9697a9db25d038572ba88fde2ba4d))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @launchdarkly/ai-server bumped from ^1.3.0 to ^1.4.0
+
 ## [1.1.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-langchain-agents-1.0.2...@launchdarkly/ai-langchain-agents-1.1.0) (2026-12-17)
 
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.4](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-typesafe-1.0.3...@launchdarkly/ai-typesafe-1.0.4) (2026-12-22)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @launchdarkly/ai-server bumped from ^1.3.0 to ^1.4.0
+
 ## [1.0.3](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-typesafe-1.0.2...@launchdarkly/ai-typesafe-1.0.3) (2026-12-17)
 
 

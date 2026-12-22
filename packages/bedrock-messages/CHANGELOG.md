@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.1](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-bedrock-messages-0.2.0...@launchdarkly/ai-bedrock-messages-0.2.1) (2026-12-22)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @launchdarkly/ai-server bumped from ^1.3.0 to ^1.4.0
+
 ## [0.2.0](https://github.com/launchdarkly/js-ai-sdk/compare/@launchdarkly/ai-bedrock-messages-0.1.0...@launchdarkly/ai-bedrock-messages-0.2.0) (2026-12-17)
 
 
