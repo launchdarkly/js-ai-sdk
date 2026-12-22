@@ -1179,14 +1179,14 @@
     "@langchain/protocol" "^0.0.16"
     "@standard-schema/spec" "1.1.0"
 
-"@langchain/openai@^1.4.7":
-  version "1.4.7"
-  resolved "https://registry.yarnpkg.com/@langchain/openai/-/openai-1.4.7.tgz#8af279497ead6f5ac3a97dd0f4f5faccf2b31614"
-  integrity sha512-i1YLV4pWbGC6W8m0ZNpLObJuf1nyU4o8aWyX4AF9fHn7eM67HfIJWQ5n5XzcCpuSa41otrxA9jvH5XRKwI1qDA==
+"@langchain/openai@^1.8.8":
+  version "1.8.8"
+  resolved "https://registry.yarnpkg.com/@langchain/openai/-/openai-1.8.8.tgz#07fb3c3298dc8353c2b17e142de35ddd4499ace9"
+  integrity sha512-CtExSqsZlGMunFaPlLA9uraXRRsahSmbKJkAa8X7LIrWz/nlH8OyfWobaISp7c3GsksjypfopZ4HYBGTKJHPfg==
   dependencies:
     js-tiktoken "^1.0.12"
-    openai "^6.37.0"
-    zod "^3.25.76 || ^4"
+    openai "^7.47.0"
+    zod "^4.6.6"
 
 "@langchain/protocol@^0.0.16":
   version "0.0.16"
@@ -3941,10 +3941,15 @@ one-time@^1.0.0:
   dependencies:
     fn.name "1.x.x"
 
-openai@^6.35.0, openai@^6.37.0, openai@^6.42.0:
+openai@^6.35.0, openai@^6.42.0:
   version "6.42.0"
   resolved "https://registry.yarnpkg.com/openai/-/openai-6.42.0.tgz#497bb98294a2aadcc90a655736c1d43c32ffd5d9"
   integrity sha512-1WFEt/uXMXOLhYRNkgJWo08Y2YNvNwpVU72K7ibrWgWpNOXd4VojXLbe6SQ4bLiUQ3Y8jz4IiyVkylJCL1DtZg==
+
+openai@^7.47.0:
+  version "7.81.0"
+  resolved "https://registry.yarnpkg.com/openai/-/openai-7.81.0.tgz#e6bf87e460919dfe18c957c41b65d661eb8585fc"
+  integrity sha512-rctniRK4fzOiFhx5Gr8BncmeUOyeSdh6r4nF+yyGO9QSJnVv7eQjOlPhdB/srJ+89cu8W/OxOCYbQvUydsEhlw==
 
 p-finally@^1.0.0:
   version "1.0.0"
@@ -4940,7 +4945,7 @@ zod-to-json-schema@^3.25.1:
   resolved "https://registry.yarnpkg.com/zod-to-json-schema/-/zod-to-json-schema-3.25.2.tgz#3fa799a7badd554541472fb65843fdc460b2e5aa"
   integrity sha512-O/PgfnpT1xKSDeQYSCfRI5Gy3hPf91mKVDuYLUHZJMiDFptvP41MSnWofm8dnCm0256ZNfZIM7DSzuSMAFnjHA==
 
-"zod@^3.25 || ^4.0", "zod@^3.25.76 || ^4", zod@^4.2.0, zod@^4.2.1, zod@^4.5.4, zod@^4.6.7:
+"zod@^3.25 || ^4.0", "zod@^3.25.76 || ^4", zod@^4.2.0, zod@^4.2.1, zod@^4.5.4, zod@^4.6.6, zod@^4.6.7:
   version "4.6.7"
   resolved "https://registry.yarnpkg.com/zod/-/zod-4.6.7.tgz#e806cf64a7f4e37635ce9f2f52c04c3766f75e5b"
   integrity sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==
