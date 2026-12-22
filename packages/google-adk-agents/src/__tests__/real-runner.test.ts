@@ -4,7 +4,7 @@
  * its own spans, how it reads seeded history, and what it yields on a model error.
  */
 import { BaseLlm, FunctionTool, InMemoryRunner, LlmAgent } from '@google/adk';
-import { context, SpanStatusCode, trace } from '@opentelemetry/api';
+import { context, createContextKey, SpanStatusCode, trace } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -139,6 +139,23 @@ describe('real ADK runner', () => {
       },
     });
     expect(finished().map((span) => span.name)).toContain('inside-tool');
+  });
+
+  it('leaves a span a tool handler starts unrecorded when the caller suppressed tracing', async () => {
+    const model = new StubModel([toolCall, answer]);
+    const handler = createGoogleAdkAgentsHandler({ model });
+    const suppressed = context
+      .active()
+      .setValue(createContextKey('OpenTelemetry SDK Context Key SUPPRESS_TRACING'), true);
+    await context.with(suppressed, () =>
+      handler(config as never, 'weather?', {
+        get_weather: async () => {
+          trace.getTracer('app').startSpan('inside-tool').end();
+          return { temp: 21 };
+        },
+      }),
+    );
+    expect(finished().map((span) => span.name)).not.toContain('inside-tool');
   });
 
   it('seeds an earlier assistant turn as a model turn, not "For context:" user text', async () => {
