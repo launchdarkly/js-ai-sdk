@@ -134,7 +134,11 @@ const spans = vi.hoisted(() => ({
   abandonOpenSpans: vi.fn(),
 }));
 
-vi.mock('../spans.js', () => spans);
+// The cancellation test is pure, so the real one is used.
+vi.mock('../spans.js', async () => ({
+  ...spans,
+  isCancelledResponse: (await vi.importActual<typeof import('../spans.js')>('../spans.js')).isCancelledResponse,
+}));
 
 import { createGoogleAdkAgentsHandler, historyContents } from '../handler.js';
 

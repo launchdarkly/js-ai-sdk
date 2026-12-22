@@ -208,7 +208,11 @@ describe('real ADK runner', () => {
   it('ends the chat span as cancelled, not failed, when the model responds with a CANCELLED errorCode', async () => {
     const model = new StubModel([() => ({ errorCode: 'CANCELLED', errorMessage: 'stopped', usageMetadata: usage })]);
     const handler = createGoogleAdkAgentsHandler({ model });
-    await expect(handler({ ...config, tools: undefined } as never, 'hi')).rejects.toThrow();
+    // The run itself ends as a cancellation too, as in a graph run.
+    await expect(handler({ ...config, tools: undefined } as never, 'hi')).rejects.toMatchObject({
+      name: 'AbortError',
+      message: 'stopped',
+    });
 
     const chat = finished().find((span) => span.name.startsWith('chat '));
     expect(chat?.status.code).toBe(SpanStatusCode.ERROR);

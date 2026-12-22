@@ -391,7 +391,7 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
             if (signal?.aborted) throw signal.reason;
             continue;
           }
-          throwOnErrorEvent(event as { errorCode?: unknown; errorMessage?: unknown }, plugin);
+          throwOnErrorEvent(event as { errorCode?: unknown; errorMessage?: unknown }, plugin, signal);
           usage = addUsage(usage, event.usageMetadata);
           spentUsage = usage;
           // Final-only turns (e.g. post-tool) never streamed partials — emit and append once.
@@ -531,7 +531,7 @@ async function collect(
     }),
   )) {
     if (event.partial) continue;
-    throwOnErrorEvent(event as { errorCode?: unknown; errorMessage?: unknown }, plugin);
+    throwOnErrorEvent(event as { errorCode?: unknown; errorMessage?: unknown }, plugin, signal);
     usage = addUsage(usage, event.usageMetadata);
     onUsage?.(usage);
     if (isFinalResponse(event)) output = eventText(event);
@@ -897,12 +897,20 @@ function eventText(event: { content?: { parts?: Array<{ text?: string }> } }): s
 function throwOnErrorEvent(
   event: { errorCode?: unknown; errorMessage?: unknown },
   plugin: LaunchDarklyTelemetryPlugin,
+  signal?: AbortSignal,
 ): void {
   if (!event.errorCode) return;
   const saved = plugin.lastModelError;
   if (saved) {
     plugin.lastModelError = undefined;
     throw saved;
+  }
+  if (isCancelledResponse(event, signal?.aborted)) {
+    // As in a graph run: a cancellation response ends the run as a cancellation.
+    const reason = signal?.reason;
+    const error = new Error(reason instanceof Error ? reason.message : String(event.errorMessage ?? event.errorCode));
+    error.name = 'AbortError';
+    throw error;
   }
   throw new Error(modelErrorText(event));
 }
