@@ -30,7 +30,7 @@ import {
   resolveVertex,
 } from './handler.js';
 import { buildGenerateContentConfig } from './model-parameters.js';
-import { usageCounts } from './spans.js';
+import { isCancelledResponse, usageCounts } from './spans.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
 const TRACER = '@launchdarkly/ai-google-adk-agents';
@@ -469,12 +469,7 @@ async function runAgent(
     if (typed.errorCode) {
       const code = String(typed.errorCode);
       // Model abort often arrives as an errorCode event, not AbortError.
-      if (
-        abortSignal?.aborted ||
-        code === 'CANCELLED' ||
-        code === 'canceled' ||
-        /abort/i.test(String(typed.errorMessage ?? ''))
-      ) {
+      if (isCancelledResponse(typed, abortSignal?.aborted)) {
         const reason = abortSignal?.reason;
         const err = new Error(reason instanceof Error ? reason.message : String(typed.errorMessage ?? code));
         err.name = 'AbortError';

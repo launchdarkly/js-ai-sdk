@@ -74,6 +74,15 @@ export function succeedSpan(span: Span | undefined): void {
   span.end();
 }
 
+/**
+ * Whether an ADK response that carries an `errorCode` is a cancellation, not a model failure: the
+ * code says so, the message says it was aborted, or the caller already aborted the run.
+ */
+export function isCancelledResponse(event: { errorCode?: unknown; errorMessage?: unknown }, aborted = false): boolean {
+  const code = String(event.errorCode ?? '');
+  return aborted || code === 'CANCELLED' || code === 'canceled' || /abort/i.test(String(event.errorMessage ?? ''));
+}
+
 export function finishModelSpan(
   span: Span | undefined,
   config: AiConfigRep,

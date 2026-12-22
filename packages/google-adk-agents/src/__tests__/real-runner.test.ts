@@ -201,7 +201,19 @@ describe('real ADK runner', () => {
 
     const chat = finished().find((span) => span.name.startsWith('chat '));
     expect(chat?.status.code).toBe(SpanStatusCode.ERROR);
+    expect(chat?.attributes['error.type']).not.toBe('cancelled');
     expect(chat?.attributes['gen_ai.usage.input_tokens']).toBe(10);
+  });
+
+  it('ends the chat span as cancelled, not failed, when the model responds with a CANCELLED errorCode', async () => {
+    const model = new StubModel([() => ({ errorCode: 'CANCELLED', errorMessage: 'stopped', usageMetadata: usage })]);
+    const handler = createGoogleAdkAgentsHandler({ model });
+    await expect(handler({ ...config, tools: undefined } as never, 'hi')).rejects.toThrow();
+
+    const chat = finished().find((span) => span.name.startsWith('chat '));
+    expect(chat?.status.code).toBe(SpanStatusCode.ERROR);
+    expect(chat?.attributes['error.type']).toBe('cancelled');
+    expect(chat?.attributes['launchdarkly.run.cancelled']).toBe(true);
   });
 
   describe('graph runs', () => {

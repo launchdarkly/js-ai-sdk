@@ -52,6 +52,7 @@ import {
   finishModelSpan,
   finishReasonOf,
   finishRootSpan,
+  isCancelledResponse,
   startModelSpan,
   startRootSpan,
   startToolSpan,
@@ -150,7 +151,7 @@ class LaunchDarklyTelemetryPlugin extends BasePlugin {
       this.ldConfig,
       toSpanUsage(readUsage(llmResponse?.usageMetadata)),
       finishReasonOf(llmResponse),
-      llmResponse?.errorCode || llmResponse?.errorMessage ? new Error(modelErrorText(llmResponse)) : undefined,
+      llmResponse?.errorCode || llmResponse?.errorMessage ? modelFailure(llmResponse, this.runAborted) : undefined,
     );
     return undefined;
   }
@@ -904,6 +905,13 @@ function throwOnErrorEvent(
     throw saved;
   }
   throw new Error(modelErrorText(event));
+}
+
+/** The error a chat span ends with for an error response: an `AbortError` when it was a cancellation. */
+function modelFailure(event: { errorCode?: unknown; errorMessage?: unknown }, aborted: boolean): Error {
+  const error = new Error(modelErrorText(event));
+  if (isCancelledResponse(event, aborted)) error.name = 'AbortError';
+  return error;
 }
 
 function modelErrorText(event: { errorCode?: unknown; errorMessage?: unknown }): string {
