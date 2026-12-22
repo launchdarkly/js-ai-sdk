@@ -395,7 +395,7 @@ function visit(
   // nodes with local tools keep their structured output.
   const outputSchema =
     targets.length === 0 && node.config?.outputFormat
-      ? geminiSchema(node.config.outputFormat as Record<string, unknown>)
+      ? geminiSchema(node.config.outputFormat as Record<string, unknown>, true)
       : undefined;
   assertStructuredOutputFits(options, vertex, !!outputSchema, tools.length, node.config?.model?.name);
   agents.set(

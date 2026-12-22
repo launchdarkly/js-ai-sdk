@@ -36,9 +36,11 @@ vi.mock('@google/adk', () => {
   class FunctionTool {
     name: string;
     execute: () => unknown;
-    constructor(config: { name: string; execute: () => unknown }) {
+    parameters: unknown;
+    constructor(config: { name: string; execute: () => unknown; parameters?: unknown }) {
       this.name = config.name;
       this.execute = config.execute;
+      this.parameters = config.parameters;
       created.tools.push(this);
     }
   }
@@ -201,6 +203,27 @@ describe('usage of an error event', () => {
     created.errorEvent = { errorCode: 'INTERNAL', partial: true, usageMetadata } as never;
     await toAdkAgents(graphDef() as never).call('hi', { context: { kind: 'user', key: 'user-1' } });
     expect(value('$ld:ai:tokens:input')).not.toBe(17);
+  });
+});
+
+describe('tool parameter schemas', () => {
+  it('keeps an optional node tool parameter optional', async () => {
+    const def = graphDef();
+    const root = def.root as { config: Record<string, unknown> };
+    root.config.tools = {
+      lookup: {
+        name: 'lookup',
+        description: 'look it up',
+        parameters: {
+          type: 'object',
+          properties: { q: { type: 'string' }, limit: { type: 'integer' } },
+          required: ['q'],
+        },
+      },
+    };
+    await toAdkAgents(def as never, { toolHandlers: { lookup: () => 'x' } }).call('hi');
+    const lookup = created.tools.find((tool) => tool.name === 'lookup');
+    expect(lookup?.parameters).toMatchObject({ required: ['q'] });
   });
 });
 

@@ -565,7 +565,7 @@ async function openRun(
     model: resolveModel(ldConfig, options, vertex) as string,
     instruction: instructionOf(ldConfig, variables),
     tools: tools as never,
-    ...(outputSchema ? { outputSchema: geminiSchema(outputSchema as Record<string, unknown>) as never } : {}),
+    ...(outputSchema ? { outputSchema: geminiSchema(outputSchema as Record<string, unknown>, true) as never } : {}),
     ...(generateContentConfig ? { generateContentConfig: generateContentConfig as never } : {}),
   });
   const runner = new InMemoryRunner({ agent, appName: APP_NAME, plugins: [plugin] });
@@ -744,7 +744,11 @@ const GEMINI_CONSTRAINTS = [
   'maxProperties',
 ] as const;
 
-export function geminiSchema(schema: Record<string, unknown>): Record<string, unknown> {
+/**
+ * Converts a JSON Schema to the Gemini schema ADK accepts. `allRequired` is for output schemas,
+ * where every property is required; tool parameters keep the `required` list they were authored with.
+ */
+export function geminiSchema(schema: Record<string, unknown>, allRequired = false): Record<string, unknown> {
   // Only Gemini Schema fields — spreading JSON Schema keywords ($schema, $defs,
   // additionalProperties, …) into responseSchema breaks Gemini's legacy path.
   const result: Record<string, unknown> = {};
@@ -799,7 +803,7 @@ export function geminiSchema(schema: Record<string, unknown>): Record<string, un
     const nonNull = branches.filter((branch) => branch !== nullBranch);
     const only = nonNull.length === 1 ? nonNull[0] : undefined;
     if (nullBranch && only) {
-      const converted = geminiSchema(only);
+      const converted = geminiSchema(only, allRequired);
       converted.nullable = true;
       return converted;
     }
@@ -807,21 +811,26 @@ export function geminiSchema(schema: Record<string, unknown>): Record<string, un
       if (String(branch.type ?? '').toLowerCase() === 'null') {
         return { type: 'null' };
       }
-      return geminiSchema(branch);
+      return geminiSchema(branch, allRequired);
     });
   }
 
   const properties = schema.properties;
   if (properties && typeof properties === 'object') {
     const entries = Object.entries(properties as Record<string, Record<string, unknown>>);
-    result.properties = Object.fromEntries(entries.map(([key, value]) => [key, geminiSchema(value)]));
-    // Every property is required; an authored partial `required` list is replaced.
-    result.required = entries.map(([key]) => key);
+    result.properties = Object.fromEntries(entries.map(([key, value]) => [key, geminiSchema(value, allRequired)]));
+    if (allRequired) {
+      // An authored partial `required` list is replaced.
+      result.required = entries.map(([key]) => key);
+    } else if (Array.isArray(schema.required)) {
+      const required = schema.required.filter((key): key is string => typeof key === 'string' && key in properties);
+      if (required.length > 0) result.required = required;
+    }
   }
 
   const items = schema.items;
   if (items && typeof items === 'object' && !Array.isArray(items)) {
-    result.items = geminiSchema(items as Record<string, unknown>);
+    result.items = geminiSchema(items as Record<string, unknown>, allRequired);
   }
 
   return result;

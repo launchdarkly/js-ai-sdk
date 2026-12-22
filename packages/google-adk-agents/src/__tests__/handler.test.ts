@@ -483,6 +483,47 @@ describe('run, tools, and telemetry', () => {
     });
   });
 
+  it('keeps an optional tool parameter optional', async () => {
+    await createGoogleAdkAgentsHandler()(
+      {
+        ...baseConfig,
+        tools: {
+          lookup: {
+            name: 'lookup',
+            description: 'find',
+            parameters: {
+              type: 'object',
+              properties: { q: { type: 'string' }, limit: { type: 'integer' } },
+              required: ['q'],
+            },
+          },
+        },
+      },
+      'hello',
+      { lookup: vi.fn(() => 'ok') },
+    );
+    expect(created.tools[0]?.config.parameters).toMatchObject({ required: ['q'] });
+    expect(created.tools[0]?.config.parameters).not.toMatchObject({ required: ['q', 'limit'] });
+  });
+
+  it('leaves a tool with no required list without one', async () => {
+    await createGoogleAdkAgentsHandler()(
+      {
+        ...baseConfig,
+        tools: {
+          lookup: {
+            name: 'lookup',
+            description: 'find',
+            parameters: { type: 'object', properties: { q: { type: 'string' } } },
+          },
+        },
+      },
+      'hello',
+      { lookup: vi.fn(() => 'ok') },
+    );
+    expect(created.tools[0]?.config.parameters).not.toHaveProperty('required');
+  });
+
   it('keeps a distinct call id for overlapping tool calls', async () => {
     await createGoogleAdkAgentsHandler()(baseConfig, 'hello');
     const plugin = created.runners[0]?.plugins[0] as { beforeToolCallback: (args: unknown) => Promise<unknown> };
@@ -640,10 +681,13 @@ describe('geminiSchema', () => {
   it('handles nullable type array inside properties', async () => {
     const { geminiSchema } = await import('../handler.js');
     expect(
-      geminiSchema({
-        type: 'object',
-        properties: { name: { type: ['string', 'null'], description: 'optional name' } },
-      }),
+      geminiSchema(
+        {
+          type: 'object',
+          properties: { name: { type: ['string', 'null'], description: 'optional name' } },
+        },
+        true,
+      ),
     ).toEqual({
       type: 'OBJECT',
       properties: { name: { type: 'STRING', nullable: true, description: 'optional name' } },
