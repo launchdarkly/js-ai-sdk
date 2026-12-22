@@ -1,5 +1,6 @@
 import { createSdkMcpServer, type HookInput, query, tool } from '@anthropic-ai/claude-agent-sdk';
 import {
+  addCachedTokensToInput,
   type GraphDefinition,
   type GraphNode,
   getClient,
@@ -158,10 +159,17 @@ const runQuery = async (
     }
   }
 
-  const inputTokens = Number(rawUsage.input_tokens ?? rawUsage.input ?? 0);
-  const outputTokens = Number(rawUsage.output_tokens ?? rawUsage.output ?? 0);
+  return { output, usage: billedUsage(rawUsage) };
+};
 
-  return { output, usage: { input: inputTokens, output: outputTokens, total: inputTokens + outputTokens } };
+/** One usage bag as billed: `input` counts uncached, cache-read and cache-creation tokens. */
+const billedUsage = (bag: Record<string, unknown>): { input: number; output: number; total: number } => {
+  const { input, output } = addCachedTokensToInput({
+    ...bag,
+    input_tokens: bag.input_tokens ?? bag.input,
+    output_tokens: bag.output_tokens ?? bag.output,
+  });
+  return { input, output, total: input + output };
 };
 
 /** What one node has spent: the CLI's run total once a `result` arrives, else each response's usage. */
@@ -170,8 +178,9 @@ type NodeSpend = { result?: Record<string, unknown>; responses?: Record<string, 
 const spentUsage = (spent: NodeSpend): { input: number; output: number; total: number } | undefined => {
   const bags = spent.result ? [spent.result] : Object.values(spent.responses ?? {});
   if (bags.length === 0) return undefined;
-  const input = bags.reduce((sum, bag) => sum + Number(bag.input_tokens ?? bag.input ?? 0), 0);
-  const output = bags.reduce((sum, bag) => sum + Number(bag.output_tokens ?? bag.output ?? 0), 0);
+  const billed = bags.map(billedUsage);
+  const input = billed.reduce((sum, usage) => sum + usage.input, 0);
+  const output = billed.reduce((sum, usage) => sum + usage.output, 0);
   return { input, output, total: input + output };
 };
 

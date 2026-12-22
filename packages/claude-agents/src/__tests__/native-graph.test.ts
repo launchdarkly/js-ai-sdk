@@ -921,6 +921,59 @@ describe('toClaudeAgents', () => {
     expect(eventNames).toContain('$ld:ai:tokens:input');
     expect(eventNames).toContain('$ld:ai:tokens:output');
   });
+  describe('a response that reads from or writes to the prompt cache', () => {
+    const ctx = { kind: 'user' as const, key: 'user-1' };
+    // 10 uncached + 200 read + 30 written = 240 input tokens; 5 output.
+    const cached = {
+      input_tokens: 10,
+      output_tokens: 5,
+      cache_read_input_tokens: 200,
+      cache_creation_input_tokens: 30,
+    };
+    const tracked = (event: string, key?: string) =>
+      mockTrack.mock.calls
+        .filter((c: unknown[]) => c[0] === event && (!key || (c[2] as { configKey?: string }).configKey === key))
+        .map((c: unknown[]) => c[3]);
+
+    it('counts the cached tokens as input in the node, graph and returned totals', async () => {
+      mockQuery.mockImplementation(makeResultMessage('ok', cached as never));
+
+      const res = await toClaudeAgents(Promise.resolve(makeGraphDef()), { context: ctx }).invoke('hello');
+
+      expect(res.usage).toEqual({ input: 240, output: 5, total: 245 });
+      expect(tracked('$ld:ai:tokens:input', 'root')).toEqual([240]);
+      expect(tracked('$ld:ai:tokens:output', 'root')).toEqual([5]);
+      expect(tracked('$ld:ai:tokens:total', 'root')).toEqual([245]);
+      expect(tracked('$ld:ai:graph:total_tokens')).toEqual([245]);
+      expect(mockGraphSpan.setAttribute).toHaveBeenCalledWith('gen_ai.usage.input_tokens', 240);
+    });
+
+    it('counts them for a failed node that only reported per-response usage', async () => {
+      mockQuery.mockImplementation(async function* () {
+        yield { type: 'assistant', message: { id: 'msg_1', usage: cached, content: [] } };
+        throw new Error('overloaded');
+      });
+
+      await expect(toClaudeAgents(Promise.resolve(makeGraphDef()), { context: ctx }).invoke('hello')).rejects.toThrow(
+        'overloaded',
+      );
+
+      expect(tracked('$ld:ai:tokens:input', 'root')).toEqual([240]);
+      expect(tracked('$ld:ai:tokens:total', 'root')).toEqual([245]);
+    });
+
+    it("counts them in the run total of a failed node's error result", async () => {
+      mockQuery.mockImplementation(async function* () {
+        yield { type: 'result', subtype: 'error_max_turns', is_error: true, errors: ['limit'], usage: cached };
+      });
+
+      await expect(toClaudeAgents(Promise.resolve(makeGraphDef()), { context: ctx }).invoke('hello')).rejects.toThrow();
+
+      expect(tracked('$ld:ai:tokens:input', 'root')).toEqual([240]);
+      expect(tracked('$ld:ai:tokens:total', 'root')).toEqual([245]);
+    });
+  });
+
   describe('a node that fails or is cancelled', () => {
     const ctx = { kind: 'user' as const, key: 'user-1' };
     const nodeEvents = (key: string) =>
