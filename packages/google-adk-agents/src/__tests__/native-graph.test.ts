@@ -178,6 +178,32 @@ describe('graph usage events', () => {
   });
 });
 
+describe('usage of an error event', () => {
+  const usageMetadata = {
+    promptTokenCount: 10,
+    toolUsePromptTokenCount: 7,
+    candidatesTokenCount: 5,
+    thoughtsTokenCount: 20,
+  };
+  const value = (event: string) => track.mock.calls.find((c) => c[0] === event)?.[3];
+
+  it('counts it in the usage reported for a failed node', async () => {
+    created.errorEvent = { errorCode: 'INTERNAL', errorMessage: 'fail', usageMetadata } as never;
+    await expect(
+      toAdkAgents(graphDef() as never).call('hi', { context: { kind: 'user', key: 'user-1' } }),
+    ).rejects.toThrow(/INTERNAL/);
+    expect(value('$ld:ai:tokens:input')).toBe(17);
+    expect(value('$ld:ai:tokens:output')).toBe(25);
+    expect(value('$ld:ai:tokens:total')).toBe(42);
+  });
+
+  it('does not count a partial event, which is skipped', async () => {
+    created.errorEvent = { errorCode: 'INTERNAL', partial: true, usageMetadata } as never;
+    await toAdkAgents(graphDef() as never).call('hi', { context: { kind: 'user', key: 'user-1' } });
+    expect(value('$ld:ai:tokens:input')).not.toBe(17);
+  });
+});
+
 describe('toAdkAgents', () => {
   it('accepts a Promise from resolveGraph', async () => {
     const result = await toAdkAgents(Promise.resolve(graphDef() as never)).call('hi');

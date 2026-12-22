@@ -768,6 +768,54 @@ describe('model error events', () => {
     });
   });
 
+  describe('usage of an error event', () => {
+    const usageEvent = {
+      promptTokenCount: 10,
+      toolUsePromptTokenCount: 7,
+      candidatesTokenCount: 5,
+      thoughtsTokenCount: 20,
+    };
+    const errorEvent = (extra: object = {}) => ({
+      final: false,
+      partial: false,
+      errorCode: 'INTERNAL',
+      errorMessage: 'fail',
+      content: undefined,
+      usageMetadata: usageEvent,
+      ...extra,
+    });
+    const counted = { input: 17, output: 25, cacheRead: 0, cacheCreation: 0 };
+
+    it('counts it in the usage reported for a failed blocking run', async () => {
+      created.events = [errorEvent()];
+      const rootSpan = recordingSpan();
+      spans.startRootSpan.mockReturnValue(rootSpan);
+      await expect(createGoogleAdkAgentsHandler()(baseConfig, 'hello')).rejects.toThrow(/INTERNAL/);
+      expect(spans.finishRootSpan).toHaveBeenCalledWith(rootSpan, baseConfig, counted);
+    });
+
+    it('counts it in the usage reported for a failed stream', async () => {
+      created.events = [errorEvent()];
+      const rootSpan = recordingSpan();
+      spans.startRootSpan.mockReturnValue(rootSpan);
+      await expect(async () => {
+        for await (const _event of createGoogleAdkAgentsHandler().stream(baseConfig, 'hello')) {
+          // drain
+        }
+      }).rejects.toThrow(/INTERNAL/);
+      expect(spans.finishRootSpan).toHaveBeenCalledWith(rootSpan, baseConfig, counted);
+    });
+
+    it('does not count a partial event, which is skipped', async () => {
+      created.events = [
+        errorEvent({ partial: true }),
+        finalEvent('ok', { promptTokenCount: 1, candidatesTokenCount: 2, totalTokenCount: 3 }),
+      ];
+      const result = await createGoogleAdkAgentsHandler()(baseConfig, 'hello');
+      expect(result.usage).toEqual({ input: 1, output: 2, total: 3 });
+    });
+  });
+
   it('marks tool spans as tool_error via onToolErrorCallback', async () => {
     await createGoogleAdkAgentsHandler()(baseConfig, 'hello');
     const plugin = created.runners[0]?.plugins[0] as {

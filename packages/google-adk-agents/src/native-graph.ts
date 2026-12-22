@@ -465,7 +465,15 @@ async function runAgent(
     }),
   )) {
     if (event.partial) continue;
+    // Count the event's own usage first, so a failing event is still reported as spent.
     const typed = event as { errorCode?: unknown; errorMessage?: unknown };
+    const delta = usageCounts((event as { usageMetadata?: unknown }).usageMetadata);
+    onUsage?.(delta);
+    usage = {
+      input: usage.input + delta.input,
+      output: usage.output + delta.output,
+      total: usage.total + delta.total,
+    };
     if (typed.errorCode) {
       const code = String(typed.errorCode);
       // Model abort often arrives as an errorCode event, not AbortError.
@@ -477,13 +485,6 @@ async function runAgent(
       }
       throw new Error(`ADK model error ${typed.errorCode}${typed.errorMessage ? `: ${typed.errorMessage}` : ''}`);
     }
-    const delta = usageCounts((event as { usageMetadata?: unknown }).usageMetadata);
-    onUsage?.(delta);
-    usage = {
-      input: usage.input + delta.input,
-      output: usage.output + delta.output,
-      total: usage.total + delta.total,
-    };
     // Real ADK ends an aborted run quietly (empty output, no throw).
     // Check after each event so the run ends as cancelled, not success.
     if (abortSignal?.aborted) throw abortSignal.reason;

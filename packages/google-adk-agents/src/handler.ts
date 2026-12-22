@@ -391,9 +391,10 @@ export function createGoogleAdkAgentsHandlerInternal(options: GoogleAdkAgentsOpt
             if (signal?.aborted) throw signal.reason;
             continue;
           }
-          throwOnErrorEvent(event as { errorCode?: unknown; errorMessage?: unknown }, plugin, signal);
+          // Count the event's own usage first, so a failing event is still reported as spent.
           usage = addUsage(usage, event.usageMetadata);
           spentUsage = usage;
+          throwOnErrorEvent(event as { errorCode?: unknown; errorMessage?: unknown }, plugin, signal);
           // Final-only turns (e.g. post-tool) never streamed partials — emit and append once.
           if (isFinalResponse(event) && text && !turnHadPartials) {
             yield { type: 'chunk', text };
@@ -531,9 +532,10 @@ async function collect(
     }),
   )) {
     if (event.partial) continue;
-    throwOnErrorEvent(event as { errorCode?: unknown; errorMessage?: unknown }, plugin, signal);
+    // Count the event's own usage first, so a failing event is still reported as spent.
     usage = addUsage(usage, event.usageMetadata);
     onUsage?.(usage);
+    throwOnErrorEvent(event as { errorCode?: unknown; errorMessage?: unknown }, plugin, signal);
     if (isFinalResponse(event)) output = eventText(event);
     // Real ADK ends an aborted run quietly (empty output, no throw).
     // Check after each event so the run ends as cancelled, not success.
