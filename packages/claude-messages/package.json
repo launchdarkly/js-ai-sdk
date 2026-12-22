@@ -52,7 +52,7 @@
     "api:update": "tsc --emitDeclarationOnly --declarationMap false --outDir temp/dts && api-extractor run --local"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.103.0",
+    "@anthropic-ai/sdk": "^1.21.0",
     "@launchdarkly/ai-server": "^1.4.0"
   },
   "peerDependencies": {
