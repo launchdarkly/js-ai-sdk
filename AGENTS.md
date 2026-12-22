@@ -676,7 +676,7 @@ by default and read `handler.captureContent` at the start of each run, so a
 - `gen_ai.input.messages` / `gen_ai.output.messages` — the canonical
   `[{ role, parts }]` JSON from the OTel GenAI semconv
 - `gen_ai.tool.definitions` — the catalog as offered to the model, not as
-  configured
+  configured, except that Bedrock Nova aliases are recorded under their configured keys
 - `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result` — on `execute_tool`
   spans. A string is written as is and anything else as JSON. A value that
   encodes to nothing (`null`, `undefined`, or an object whose `toJSON()` returns

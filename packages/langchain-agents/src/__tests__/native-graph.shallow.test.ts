@@ -380,6 +380,133 @@ describe('toLangGraph — hand-offs through a real StateGraph', () => {
     expect(sent(models.butler)).toContainEqual(['human', '[Tool result] transfer_to_butler: Handed off to butler.']);
   });
 
+  async function boundNames(provider: string, model: string, keys: string[], offered = keys) {
+    const def = makeHandoffDef(
+      [],
+      Object.fromEntries(keys.map((key) => [key, { description: key, parameters: { type: 'object' } }])),
+    );
+    def.root.config.provider = { name: provider };
+    def.root.config.model = { name: model };
+    const { modelFactory, models } = scriptedModels({ router: [new AIMessage('done')] });
+    await toLangGraph(Promise.resolve(def), {
+      modelFactory,
+      toolHandlers: Object.fromEntries(offered.map((key) => [key, vi.fn()])),
+    }).invoke('hi');
+    return Object.fromEntries(
+      models.router.bindTools.mock.calls[0][0].map(({ name, description }: { name: string; description: string }) => [
+        description,
+        name,
+      ]),
+    );
+  }
+
+  it.each([
+    ['a.b', 'a-b', 'a_b'],
+    ['a-b', 'a_b', 'a_b'],
+    ['get.slots', 'get-slots', 'get_slots'],
+  ])('does not reserve unoffered names (%s / %s)', async (offered, unoffered, alias) => {
+    expect(await boundNames('Bedrock', 'amazon.nova-pro-v1:0', [offered, unoffered], [offered])).toEqual({
+      [offered]: alias,
+    });
+  });
+
+  it.each([
+    ['amazon.nova-pro-v1:0', 'get_slots'],
+    ['us.amazon.nova-pro-v1:0', 'get_slots'],
+    ['eu.amazon.nova-pro-v1:0', 'get_slots'],
+    ['apac.amazon.nova-pro-v1:0', 'get_slots'],
+    ['global.amazon.nova-pro-v1:0', 'get_slots'],
+    ['arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-pro-v1:0', 'get_slots'],
+    ['arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.nova-pro-v1:0', 'get_slots'],
+    ['amazon.titan-text-express-v1', 'get-slots'],
+    ['anthropic.claude-3-haiku-20240307-v1:0', 'get-slots'],
+    ['supernova', 'get-slots'],
+    ['amazon.novacustom', 'get-slots'],
+  ])('binds the expected tool name for Bedrock model %s', async (model, name) => {
+    expect(await boundNames('Bedrock', model, ['get-slots'])).toEqual({ 'get-slots': name });
+  });
+
+  it.each([
+    { 'get-available-slots': 'get_available_slots' },
+    { 'a.b.c': 'a_b_c', 'get slots': 'get_slots', '1-tool': '1_tool' },
+    { 'café-lookup': 'caf__lookup', 'emoji😀x': 'emoji_x' },
+    { '': 'tool' },
+    { ['a'.repeat(70)]: 'a'.repeat(64), [`${'a'.repeat(70)}-x`]: `${'a'.repeat(62)}_2` },
+    { 'Get-Slots': 'Get_Slots', 'get-slots': 'get_slots' },
+    { 'get-slots': 'get_slots_2', get_slots: 'get_slots' },
+    { 'a b': 'a_b_3', 'a-b': 'a_b_4', 'a.b': 'a_b_5', a_b: 'a_b', a_b_2: 'a_b_2' },
+    { 'x.y': 'x_y_2', 'x-y': 'x_y' },
+    { 'a😀': 'a__2', 'a\uFFFF': 'a_' },
+  ])('binds stable Nova aliases for %j', async (expected) => {
+    const keys = Object.keys(expected);
+    for (const order of [keys, [...keys].reverse()]) {
+      expect(await boundNames('Bedrock', 'amazon.nova-pro-v1:0', order)).toEqual(expected);
+    }
+  });
+
+  it.each([
+    ['Bedrock', 'amazon.nova-pro-v1:0', 'customer-support', 'get_slots', 'transfer_to_customer_support'],
+    [
+      'Bedrock',
+      'anthropic.claude-3-haiku-20240307-v1:0',
+      'customer-support',
+      'get-slots',
+      'transfer_to_customer-support',
+    ],
+    ['OpenAI', 'amazon.nova-pro-v1:0', 'customer-support', 'get-slots', 'transfer_to_customer-support'],
+    ['Bedrock', 'amazon.nova-pro-v1:0', 'n😀de', 'get_slots', 'transfer_to_n_de'],
+  ])('binds and routes %s model %s handoff to %s', async (provider, model, target, name, handoff) => {
+    const def = makeHandoffDef([target], {
+      'get-slots': { description: 'look up', parameters: { type: 'object' } },
+    });
+    def.root.config.provider = { name: provider };
+    def.root.config.model = { name: model };
+    const { modelFactory, models } = scriptedModels({
+      router: [toolCallMsg([[handoff, 'handoff']])],
+      [target]: [new AIMessage('answer')],
+    });
+    const result = await toLangGraph(Promise.resolve(def), {
+      modelFactory,
+      toolHandlers: { 'get-slots': vi.fn() },
+    }).invoke('hi');
+    expect(models.router.bindTools.mock.calls[0][0].map(({ name }: { name: string }) => name)).toEqual([name, handoff]);
+    expect(result.response).toBe('answer');
+    const original = target === 'n😀de' ? 'n_de' : target;
+    expect(sent(models[target])).toContainEqual(['ai', `[Tool call] transfer_to_${original} {}`]);
+  });
+
+  it('reserves Nova handoff aliases before regular tools regardless of edge order', async () => {
+    const long = 'x'.repeat(70);
+    const targets = ['a-b', 'a_b', long, `${long}-x`];
+    const prefix = `transfer_to_${'x'.repeat(52)}`;
+    const expected = {
+      'look up': 'transfer_to_a_b_3',
+      'Transfer control to the a-b agent': 'transfer_to_a_b_2',
+      'Transfer control to the a_b agent': 'transfer_to_a_b',
+      [`Transfer control to the ${long} agent`]: prefix,
+      [`Transfer control to the ${long}-x agent`]: `${prefix.slice(0, 62)}_2`,
+    };
+    for (const order of [targets, [...targets].reverse()]) {
+      const def = makeHandoffDef(order, {
+        transfer_to_a_b: { description: 'look up', parameters: { type: 'object' } },
+      });
+      def.root.config.provider = { name: 'Bedrock' };
+      def.root.config.model = { name: 'amazon.nova-pro-v1:0' };
+      const { modelFactory, models } = scriptedModels({ router: [new AIMessage('done')] });
+      await toLangGraph(Promise.resolve(def), {
+        modelFactory,
+        toolHandlers: { transfer_to_a_b: vi.fn() },
+      }).invoke('hi');
+      expect(
+        Object.fromEntries(
+          models.router.bindTools.mock.calls[0][0].map(
+            ({ name, description }: { name: string; description: string }) => [description, name],
+          ),
+        ),
+      ).toEqual(expected);
+    }
+  });
+
   it("keeps a node's own tool loop native", async () => {
     // Only the history from before a node was entered is rewritten: its own tool call and
     // result reach its next model call unchanged.

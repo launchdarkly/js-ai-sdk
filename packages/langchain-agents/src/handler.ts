@@ -1,6 +1,5 @@
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { AIMessage, type BaseMessage, HumanMessage } from '@langchain/core/messages';
-import { tool } from '@langchain/core/tools';
 import { ChatOpenAI } from '@langchain/openai';
 import {
   type AiConfigRep,
@@ -12,7 +11,6 @@ import {
   createHandlerInternal,
   createRunUsage,
   endSpanOnce,
-  isFunctionTool,
   type LDContext,
   langChainContentText,
   langChainFinishReasons,
@@ -36,7 +34,6 @@ import {
   type ToolDefinitionInput,
   type ToolHandlerFn,
   toHandlerUsage,
-  toolResultString,
 } from '@launchdarkly/ai-server';
 import { type Context, context, type Span, SpanStatusCode, trace } from '@opentelemetry/api';
 import { createAgent } from 'langchain';
@@ -44,6 +41,7 @@ import { adaptGeminiModel, geminiApiKey } from './gemini.js';
 import { toLangChainMessages } from './messages.js';
 import { type LangChainModelClass, modelConstructorParameters } from './model-parameters.js';
 import { libraryToolKeys, novaToolAliases } from './tool-names.js';
+import { buildAgentTools, offeredToolEntries } from './tools.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
 const TRACER_NAME = '@launchdarkly/ai-langchain-agents';
@@ -379,28 +377,6 @@ export async function resolveBaseModel(aiConfig: AiConfigRep, llm?: LangChainMod
   return new ChatOpenAI(modelConstructorArgs(invocation, 'gpt-4o', 'openai') as any);
 }
 
-const buildAgentTools = (
-  configTools: Record<string, Tool>,
-  toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
-  aliases: ReadonlyMap<string, string>,
-) =>
-  Object.entries(configTools)
-    .filter(([name]) => Object.hasOwn(toolHandlers, name) && isFunctionTool(name, toolHandlers[name]))
-    .map(([name, toolConfig]) =>
-      tool(
-        async (args: Record<string, unknown>) => {
-          const result = await (toolHandlers[name] as (...args: unknown[]) => unknown)(args);
-          return toolResultString(result);
-        },
-        {
-          name: aliases.get(name) ?? name,
-          description: toolConfig.description ?? '',
-          // biome-ignore lint/suspicious/noExplicitAny: LangChain tool schema type does not accept Record<string, unknown>
-          schema: toolConfig.parameters as any,
-        },
-      ),
-    );
-
 const extractSystemPrompt = (config: AiConfigRep, variables: Record<string, unknown>): string | undefined => {
   if (config.instructions) {
     return parseTemplate(config.instructions, variables);
@@ -511,7 +487,12 @@ export function createLangChainAgentsHandlerInternal(
           });
         }
 
-        const aliases = novaToolAliases(config);
+        const offered = offeredToolEntries(config.tools, toolHandlers);
+        const aliases = novaToolAliases(
+          config,
+          [],
+          offered.map(([name]) => name),
+        );
         const spanCallbacks = buildSpanCallbacks(
           config,
           parentContext,
@@ -523,7 +504,7 @@ export function createLangChainAgentsHandlerInternal(
         try {
           // Inside the try so a missing provider package or key fails and ends the root span.
           const baseModel = await resolveBaseModel(config, llm);
-          const tools = config.tools ? buildAgentTools(config.tools, toolHandlers, aliases) : [];
+          const tools = buildAgentTools(offered, toolHandlers, aliases);
           const agent = createAgent({ model: baseModel, tools, ...(systemPrompt ? { systemPrompt } : {}) });
           const result = await agent.invoke(
             { messages: initialMessages },
@@ -591,7 +572,12 @@ export function createLangChainAgentsHandlerInternal(
         });
       }
 
-      const aliases = novaToolAliases(config);
+      const offered = offeredToolEntries(config.tools, toolHandlers);
+      const aliases = novaToolAliases(
+        config,
+        [],
+        offered.map(([name]) => name),
+      );
       const spanCallbacks = buildSpanCallbacks(
         config,
         parentContext,
@@ -602,7 +588,7 @@ export function createLangChainAgentsHandlerInternal(
       );
       try {
         const baseModel = await resolveBaseModel(config, llm);
-        const tools = config.tools ? buildAgentTools(config.tools, toolHandlers, aliases) : [];
+        const tools = buildAgentTools(offered, toolHandlers, aliases);
         const agent = createAgent({ model: baseModel, tools, ...(systemPrompt ? { systemPrompt } : {}) });
 
         const runUsage = createRunUsage();

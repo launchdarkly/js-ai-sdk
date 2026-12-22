@@ -334,6 +334,35 @@ describe('createLangChainAgentsHandler', () => {
     expect(output).not.toContain(alias);
   });
 
+  it.each([
+    ['a.b', 'a-b', 'a_b'],
+    ['a-b', 'a_b', 'a_b'],
+    ['get.slots', 'get-slots', 'get_slots'],
+  ])('does not reserve an alias for unoffered %s / %s', async (offered, unoffered, alias) => {
+    const definition = { type: 'function' as const, parameters: { type: 'object' } };
+    const config = {
+      ...baseConfig,
+      provider: { name: 'Bedrock' },
+      model: { name: 'us.amazon.nova-pro-v1:0' },
+      tools: Object.fromEntries([offered, unoffered].map((name) => [name, { ...definition, name }])),
+    };
+    mockCreateAgent.mockReturnValue({
+      ...makeMockAgent(),
+      stream: async function* () {
+        yield { agent: { messages: [new AIMessage('done')] } };
+      },
+    });
+    const handler = createLangChainAgentsHandler({} as any);
+    const handlers = { [offered]: vi.fn() };
+    await handler(config, 'q', handlers);
+    await collectStream(handler.stream?.(config, 'q', handlers, {}));
+
+    expect(mockCreateAgent.mock.calls.map(([{ tools }]) => tools.map(({ name }: { name: string }) => name))).toEqual([
+      [alias],
+      [alias],
+    ]);
+  });
+
   it('filters out config.tools entries that have no matching toolHandlers entry', async () => {
     const agent = makeMockAgent();
     mockCreateAgent.mockReturnValue(agent);

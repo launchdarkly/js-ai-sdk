@@ -8,7 +8,6 @@ import {
   type GraphDefinition,
   type GraphNode,
   getClient,
-  isFunctionTool,
   type LDContext,
   type Message,
   makeGraphTrackData,
@@ -20,18 +19,18 @@ import {
   reportUsage,
   setLdSpanAttributes,
   type ToolHandlerFn,
-  toolResultString,
 } from '@launchdarkly/ai-server';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import { z } from 'zod';
 import { resolveBaseModel } from './handler.js';
 import { toLangChainMessages } from './messages.js';
 import { libraryToolKeys, novaToolAliases } from './tool-names.js';
+import { buildAgentTools, offeredToolEntries } from './tools.js';
 import { LD_AI_PACKAGE_NAME, LD_AI_PACKAGE_VERSION } from './version.js';
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
-const sanitizeName = (key: string) => key.replace(/[^a-z0-9_-]/gi, '_');
+const sanitizeName = (key: string) => key.replace(/[^a-z0-9_-]/giu, '_');
 
 const HANDOFF_IGNORED = 'Ignored: only the first transfer in a turn routes.';
 
@@ -121,30 +120,6 @@ const buildSystemPrompt = (node: GraphNode, variables: Record<string, unknown>):
     }
   }
   return undefined;
-};
-
-const buildNodeTools = (
-  node: GraphNode,
-  toolHandlers: Record<string, ToolHandlerFn | NativeTool>,
-  aliases: ReadonlyMap<string, string>,
-) => {
-  if (!node.config.tools) return [];
-  return Object.entries(node.config.tools)
-    .filter(([name]) => Object.hasOwn(toolHandlers, name) && isFunctionTool(name, toolHandlers[name]))
-    .map(([name, toolConfig]) =>
-      tool(
-        async (args: Record<string, unknown>) => {
-          const result = await (toolHandlers[name] as (...args: unknown[]) => unknown)(args);
-          return toolResultString(result);
-        },
-        {
-          name: aliases.get(name) ?? name,
-          description: toolConfig.description ?? '',
-          // biome-ignore lint/suspicious/noExplicitAny: LangChain tool schema type does not accept Record<string, unknown>
-          schema: toolConfig.parameters as any,
-        },
-      ),
-    );
 };
 
 const trackNode = (
@@ -270,9 +245,14 @@ export const toLangGraph = (
           const handoffKeys = outgoing.map((edge) => `transfer_to_${sanitizeName(edge.targetKey)}`);
           const handoffAliases = novaToolAliases(node.config, [], handoffKeys);
           const handoffNames = new Set(handoffKeys.map((key) => handoffAliases.get(key) ?? key));
-          const aliases = novaToolAliases(node.config, handoffNames);
+          const offered = offeredToolEntries(node.config.tools, toolHandlers);
+          const aliases = novaToolAliases(
+            node.config,
+            handoffNames,
+            offered.map(([name]) => name),
+          );
           const toolKeys = new Map([...libraryToolKeys(aliases), ...libraryToolKeys(handoffAliases)]);
-          const regularTools = buildNodeTools(node, toolHandlers, aliases);
+          const regularTools = buildAgentTools(offered, toolHandlers, aliases);
 
           // The node's last model call sets `first` (its first hand-off call id);
           // the tools step sets `handedOff` when that call routes.
