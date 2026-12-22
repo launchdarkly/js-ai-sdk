@@ -1248,6 +1248,91 @@ describe('a final response the CLI writes after Stop', () => {
       ).toEqual([10, 40, 300]);
     });
 
+    it("keeps a failed run's late response when a third run stops while the failed run still waits for an earlier one", async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      // Run 1 holds its settle for the whole bound; runs 2 and 3 both wait on it.
+      setStopPollMsForTesting(300);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      // Run 2 fails with nothing of its own written, so its first read is empty.
+      await fire(copy, 'StopFailure', { error: 'rate_limit' });
+      await fire(copy, 'UserPromptSubmit', { prompt: 'Third.' });
+      line({ type: 'user', uuid: 'u3', parentUuid: 'aB', message: { content: 'Third.' } });
+      linkedAssistant('aB', 'u2', 'mB', { input_tokens: 40, output_tokens: 4 }, [{ type: 'text', text: 'B.' }]);
+      linkedAssistant('aC', 'u3', 'mC', { input_tokens: 300, output_tokens: 3 }, [{ type: 'text', text: 'C.' }]);
+      // Run 3 stops at once, without waiting for run 2's error event.
+      await fire(copy, 'Stop', { stop_hook_active: false, last_assistant_message: 'C.' });
+      await vi.waitFor(() => expect(successes()).toBe(2), { timeout: 3000 });
+      await vi.waitFor(() => expect(names(client)).toContain('$ld:ai:generation:error'), { timeout: 3000 });
+      await waitForCodeRunsForTesting();
+      expect(
+        inputTokens()
+          .map(([, v]) => v)
+          .sort((a, b) => a - b),
+      ).toEqual([10, 40, 300]);
+    });
+
+    it("keeps a failed run's late response when shutdown() ends a later run while the failed run still waits for an earlier one", async () => {
+      await serve(variation('code'));
+      const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
+      // Run 1 holds its settle; run 2 (failed, nothing of its own written yet) waits on it.
+      setStopPollMsForTesting(300);
+      await linkedRunToStop(copy);
+      await nextPrompt(copy);
+      await fire(copy, 'StopFailure', { error: 'rate_limit' });
+      await fire(copy, 'UserPromptSubmit', { prompt: 'Third.' });
+      line({ type: 'user', uuid: 'u3', parentUuid: 'aB', message: { content: 'Third.' } });
+      linkedAssistant('aB', 'u2', 'mB', { input_tokens: 40, output_tokens: 4 }, [{ type: 'text', text: 'B.' }]);
+      linkedAssistant('aC', 'u3', 'mC', { input_tokens: 300, output_tokens: 3 }, [{ type: 'text', text: 'C.' }]);
+      // Run 3 never reports an end: shutdown() ends it through the fallback.
+      await shutdown();
+      await waitForCodeRunsForTesting();
+      expect(
+        inputTokens()
+          .map(([, v]) => v)
+          .sort((a, b) => a - b),
+      ).toEqual([10, 40, 300]);
+    });
+
+    describe('maxTurns with a late response of an earlier run in the transcript', () => {
+      /** Run 3's prompt and its own tool turn, after run 2's late response (40 in) was written behind it. */
+      const runThreeToolTurn = async (copy: Options) => {
+        await fire(copy, 'UserPromptSubmit', { prompt: 'Third.' });
+        line({ type: 'user', uuid: 'u3', parentUuid: 'aB', message: { content: 'Third.' } });
+        linkedAssistant('aB', 'u2', 'mB', { input_tokens: 40, output_tokens: 4 }, [{ type: 'text', text: 'B.' }]);
+        linkedAssistant('aC', 'u3', 'mC', { input_tokens: 300, output_tokens: 3 }, [
+          { type: 'tool_use', id: 't3', name: 'Read', input: {} },
+        ]);
+        await fire(copy, 'PreToolUse', { tool_name: 'Read', tool_input: {}, tool_use_id: 't3' });
+        await fire(copy, 'PostToolUse', { tool_name: 'Read', tool_input: {}, tool_response: 'ok', tool_use_id: 't3' });
+        // Past the settle window and the background count that ends a failed run: a wrong verdict would show by now.
+        await new Promise((r) => setTimeout(r, 1500));
+      };
+      const maxTurnsErrors = () => roots().filter((s) => s.attributes['error.type'] === 'error_max_turns');
+
+      it("does not count a superseded run's late response toward the next run's maxTurns", async () => {
+        await serve(variation('code'));
+        const copy = await resolveClaudeAgentOptions({ ...codeOptions(), maxTurns: 2 }, ARGS);
+        setStopPollMsForTesting(300);
+        await linkedRunToStop(copy);
+        await nextPrompt(copy);
+        await runThreeToolTurn(copy);
+        expect(maxTurnsErrors()).toHaveLength(0);
+      });
+
+      it("does not count a failed run's late response toward the next run's maxTurns", async () => {
+        await serve(variation('code'));
+        const copy = await resolveClaudeAgentOptions({ ...codeOptions(), maxTurns: 2 }, ARGS);
+        setStopPollMsForTesting(300);
+        await linkedRunToStop(copy);
+        await nextPrompt(copy);
+        await fire(copy, 'StopFailure', { error: 'rate_limit' });
+        await runThreeToolTurn(copy);
+        expect(maxTurnsErrors()).toHaveLength(0);
+      });
+    });
+
     it("lets an earlier run claim its final first when shutdown() ends a later failed run's count", async () => {
       await serve(variation('code'));
       const copy = await resolveClaudeAgentOptions(codeOptions(), ARGS);
