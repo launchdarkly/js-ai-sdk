@@ -102,7 +102,7 @@ Tier 0 — Core Client           (@launchdarkly/ai-server)
 
 ### Versioning
 
-Packages are versioned independently, so their version numbers can differ. Each package depends on `@launchdarkly/ai-server` within the same major (`^1.x`), and a breaking change in any package is a new major for all of them. Names exported from `@launchdarkly/ai-server/experimental` are the exception: they may change in a minor release.
+Packages are versioned independently, so their version numbers can differ. Each package depends on `@launchdarkly/ai-server` within the same major (`^1.x`), and a breaking change in a package is a new major for that package only (a package still at 0.x, such as `@launchdarkly/ai-bedrock-agents` or `@launchdarkly/ai-bedrock-messages`, bumps its minor instead). Names exported from `@launchdarkly/ai-server/experimental` are the exception: they may change in a minor release.
 
 
 <!-- experimental-features:start (generated; do not edit by hand) -->
