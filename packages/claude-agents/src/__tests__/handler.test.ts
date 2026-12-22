@@ -61,6 +61,8 @@ import {
   NativeTool,
   type ProviderHandler,
   shutdown,
+  type Tool,
+  type ToolHandlerFn,
 } from '@launchdarkly/ai-server';
 import { buildPrompt, buildToolMCP, createClaudeAgentsHandler, partitionTools } from '../handler.js';
 import { expectNoNeverForwardedValue, NEVER_FORWARDED_PARAMETERS } from './never-forwarded.js';
@@ -178,6 +180,59 @@ describe('partitionTools', () => {
     const fn = vi.fn();
     const { userConfigTools } = partitionTools(configTools, { search: fn });
     expect(userConfigTools).toHaveProperty('search');
+  });
+
+  it('files tools named __proto__ and constructor as own entries, without polluting anything', () => {
+    const protoTool = { name: '__proto__', type: 'function' as const, parameters: {} };
+    const constructorTool = { name: 'constructor', type: 'function' as const, parameters: {} };
+    // defineProperty, so the fixtures carry `__proto__` as an own key: an
+    // object literal `{ __proto__: ... }` would set its prototype instead,
+    // which is the very trap the partition must survive.
+    const configTools: Record<string, unknown> = {};
+    Object.defineProperty(configTools, '__proto__', {
+      value: protoTool,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(configTools, 'constructor', {
+      value: constructorTool,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    // A null-prototype handler map, as the wrapped handlers the handler and the
+    // native graph pass in are: own keys only, so the lookups below see only
+    // what this variation was offered.
+    const handlers = Object.create(null) as Record<string, () => void>;
+    Object.defineProperty(handlers, '__proto__', {
+      value: vi.fn(),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(handlers, 'constructor', {
+      value: vi.fn(),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    const { userConfigTools } = partitionTools(
+      configTools as Record<string, Tool>,
+      handlers as Record<string, ToolHandlerFn>,
+    );
+    expect(Object.keys(userConfigTools)).toEqual(['__proto__', 'constructor']);
+    // biome-ignore lint/suspicious/noProto: reading the own `__proto__` entry is the point of the test
+    // biome-ignore lint/complexity/useLiteralKeys: dot access would hit the inherited `__proto__` accessor
+    expect((userConfigTools as Record<string, unknown>)['__proto__']).toEqual(protoTool);
+    // biome-ignore lint/complexity/useLiteralKeys: the quoted key keeps this an explicit own-key read
+    expect((userConfigTools as Record<string, unknown>)['constructor']).toEqual(constructorTool);
+    // The record's prototype is still null, and Object.prototype was not touched.
+    expect(Object.getPrototypeOf(userConfigTools)).toBe(null);
+    // biome-ignore lint/suspicious/noProto: asserting Object.prototype was not polluted
+    // biome-ignore lint/complexity/useLiteralKeys: dot access would hit the inherited `__proto__` accessor
+    expect(({} as Record<string, unknown>)['__proto__']).not.toEqual(protoTool);
+    expect(({} as { constructor?: unknown }).constructor).toBe(Object);
   });
 });
 

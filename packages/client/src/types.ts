@@ -221,6 +221,13 @@ export type Skill = {
   readonly name: string | null;
   /** Description from LaunchDarkly metadata; never parsed from the content. */
   readonly description: string | null;
+  /**
+   * The tool definitions this skill version pins, in the order the author set;
+   * empty when it has none. Frozen, and each accessor call returns fresh copies,
+   * so nothing a caller does reaches the store. Not covered by `contentHash`, and
+   * never written to disk by `writeSkills`.
+   */
+  readonly tools: ReadonlyArray<Tool>;
 };
 
 /**
@@ -306,6 +313,7 @@ export type RawSkillObject = {
   contentHash?: unknown;
   name?: unknown;
   description?: unknown;
+  tools?: unknown;
   [field: string]: unknown;
 };
 
@@ -416,6 +424,24 @@ export function createSkillReference(init: { key: string; version: number }): Sk
 }
 
 /**
+ * Freezes `value` and everything it reaches. Throws on a cycle, which
+ * `structuredClone` keeps but JSON cannot carry, so the caller drops the tool.
+ *
+ * @internal Shared by the envelope path (`skillTools`) and `createSkill`, so
+ * both freeze tool definitions to the same depth.
+ */
+export function deepFreeze<T>(value: T, ancestors: Set<object> = new Set()): T {
+  if (typeof value === 'object' && value !== null) {
+    if (ancestors.has(value)) throw new TypeError('cyclic tool definition');
+    ancestors.add(value);
+    for (const child of Object.values(value)) deepFreeze(child, ancestors);
+    ancestors.delete(value);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/**
  * Builds a frozen {@link Skill}.
  *
  * Does **not** verify the content; `writeSkills` re-verifies every skill before
@@ -428,9 +454,11 @@ export function createSkill(init: {
   contentHash: string;
   name?: string | null;
   description?: string | null;
+  tools?: ReadonlyArray<Tool>;
 }): Skill {
   // Only the wrapper is frozen (a TypedArray can't be); `content` shares the
-  // caller's bytes.
+  // caller's bytes. Each tool definition is a deep-frozen copy, like the
+  // envelope path's, so the caller's own objects stay mutable.
   return Object.freeze({
     key: init.key,
     version: init.version,
@@ -438,6 +466,7 @@ export function createSkill(init: {
     contentHash: init.contentHash,
     name: init.name ?? null,
     description: init.description ?? null,
+    tools: Object.freeze((init.tools ?? []).map((tool) => deepFreeze(structuredClone(tool)))),
   });
 }
 
@@ -505,7 +534,8 @@ export function isValidSkillVersion(version: unknown): version is number {
   return typeof version === 'number' && Number.isInteger(version) && version >= 1;
 }
 
-function parseTool(raw: unknown, key: string): string | null {
+/** Why `raw` is not a valid tool definition, or `null`; `key` names it in the message. */
+export function parseTool(raw: unknown, key: string): string | null {
   if (!isObject(raw)) return `tools.${key} must be an object`;
   if (typeof raw.name !== 'string') return `tools.${key}.name must be a string`;
   if (raw.type !== 'function') return `tools.${key}.type must be "function"`;
