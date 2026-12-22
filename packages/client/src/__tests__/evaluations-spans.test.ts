@@ -693,7 +693,7 @@ const yieldsThenAnswers: Impl = async () => {
 };
 
 describe('tracer flush', () => {
-  it('runs, and the row roots end, when the evaluation phase throws', async () => {
+  it('runs, and the row roots end, when the final flush throws', async () => {
     let flushes = 0;
     client.flush.mockImplementation(async () => {
       log.push('flush');
@@ -703,7 +703,7 @@ describe('tracer flush', () => {
     await expect(runWith({ handlers: [plain('OpenAI', callsTool), judgeHandler()] })).rejects.toThrow('flush');
     expect(log.at(-1)).toBe('forceFlush');
     expect(named('launchdarkly.dataset_row')).toHaveLength(1);
-    expect(named('evaluate accuracy')).toEqual([]);
+    expect(named('evaluate accuracy')).toHaveLength(1);
   });
 
   it('exports every row root of a large run through a batch span processor', async () => {
